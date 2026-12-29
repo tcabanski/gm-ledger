@@ -1,0 +1,52 @@
+# Implementation handoff
+
+**M0 and M1 are complete locally; stop for review before M2.** See the [parity inventory](docs/parity-inventory.json) for the pinned reference behavior and the [README](README.md#try-the-slice-locally) to try the synthetic slice. This is the permanent application checkout; the M0/M1 checkpoint is recorded here without claiming that a commit or push has occurred. No production data, database conversion, Sync, or deployment is involved.
+
+1. Read [README](README.md) and [architecture](ARCHITECTURE.md). Follow the README links to the contract and migration documents. Treat older standalone-product recommendations as source history, not the new design.
+2. Inspect [pinned baselines](docs/port-map.md) in the original sibling checkouts first. Verify both commit and tree IDs. Never run their installers or tests there. Report differences, do not adopt new revisions silently. If supplied only a ZIP, obtain access to the original sources before deriving any implementation.
+3. Start [M0 and M1](docs/migration.md) on synthetic inputs only when asked to implement. Deliver an end-to-end thin slice, not another design, not a combined dump of two repositories. The [acceptance gates](docs/acceptance.md) distinguish engineering evidence from actual compatibility.
+4. Stop at the authorized milestone. Leave a short, factual handoff here even for partial work. Do not mark a skipped or blocked check as passed.
+
+## Milestone ledger
+
+| Stage | State | Evidence needed to advance |
+| --- | --- | --- |
+| M0 Reference contracts | Complete for pinned local references | Verified sources, machine-readable port inventory and synthetic baseline vectors |
+| M1 First slice | Complete on disposable synthetic data | Built browser, server and worker verified against socket-only PostgreSQL; see below |
+| M2 Schedule and community | Not started | Scheduler behavior, API, role and browser parity |
+| M3 Private editorial work | Not started | Worker engine and secure review parity with fake providers |
+| M4 Safe file publication | Not started | Disposable folder round trip, conflicts, restart and simulated delivery |
+| M5 Rehearsal | Not authorized | Separate test vault, isolated conversion, restored backups and operator sign-off |
+| M6 Production | Not authorized | Explicit cutover, one writer, reconciliation and rollback evidence |
+
+## M0 reference evidence
+
+M0 added `docs/parity-inventory.json`. M0 and M1 are recorded as a local checkpoint without claiming that a commit or push has occurred. Both sibling HEADs, tree IDs and tracked path counts match [the pins](docs/port-map.md); both remained clean on `main`, with the same ignored-path status before and after. Only `git --no-optional-locks` checks and pinned archive exports accessed the originals. No ignored files were copied or opened; no original builds, Git writes or counter updates. No baseline application code was reused.
+
+Checks ran in disposable exports with separate caches and browser profiles. Runtime tests used a loopback-only Bubblewrap network namespace, local Chromium, fake peers and, for Scheduler, a private PostgreSQL 18.3 Unix socket (no TCP). The test database identified itself as `scheduler_reference`, role `ledger_test`, Unix connection. No production deployment identity or external API consumer was probed.
+
+| Reference check | Result |
+| --- | --- |
+| Scheduler, Node 26.15.0: `npm ci --no-audit --no-fund` | Passed; Prisma Client 6.19.3 generated. npm blocked three dependency lifecycle scripts but the root generation succeeded. |
+| Scheduler: `npm run test:all` with explicit `TEST_DATABASE_URL` | First run: 143 passed, 91 failed during Prisma test setup; coverage gates failed. Reproduced migration in the disposable database after adding a read-only `/etc/os-release` to the sandbox; all four migrations passed. Full rerun with that mount: **234 passed, 0 failed/skipped**, exit 0. Backend 98.63% lines/93.26% branches; scheduling 100%/99.23%; frontend 96.47%/92.70%. PostgreSQL 18.3 was used, not the packaged 18.7 image. |
+| Chronicler web: `npm ci --ignore-scripts --no-audit --no-fund`, `node node_modules/typescript/bin/tsc --noEmit`, `node node_modules/vite/bin/vite.js build` with a scratch `GM_CHRONICLER_BUILD_COUNTER` | Passed; Vite ignored dependency `use client` directives. |
+| Chronicler browser: `node --test --test-concurrency=2 test/*.test.mjs` | **9 passed, 0 failed/skipped**. |
+| Chronicler Go: `CGO_ENABLED=0 go test -json -count=1 ./...` and `CGO_ENABLED=0 go vet ./...` | Both exit 0; **302 top-level tests**, 1,086 passes including subtests, no skips. Initial sandbox wrapper could not resolve Fedora's `go` symlink; using the real toolchain directory exposed a missing external linker. Pure-Go rerun passed without changing the source. |
+
+## M1 implementation and evidence
+
+OpenCode MCP wrote the application and harness in bounded edits after the initial generic handoff error; no alternate coding route was used. Changed paths: `cmd/{server,worker}/main.go`, `internal/ledger/` (SQL, store, auth, configuration and queue), `go.mod`, `go.sum`, `web/` (JSX/CSS, embedded Vite assets, manifest/lock and notices), `integration/{run.sh,provider.py,check.mjs}`, `README.md` and this handoff. `web/dist/` and `web/node_modules/` are ignored build products.
+
+| Acceptance | Verified observation |
+| --- | --- |
+| M1.1 | Missing/wrong marker and unmigrated serve refused. Migration and worker registration each ran twice. Real OAuth code flow with the loopback fake provider. Campaign, folder, two string cast IDs, completed UTC slot and login reopened after server relaunch. |
+| M1.2 | Anonymous `401`, signed-in outsider `403`, foreign cast/path ID rejected, wrong CSRF `403`, stale two-tab save `409` with unsaved text retained, wrong worker folder `422`. Rejected changes did not mutate the campaign. |
+| M1.3–M1.4 | With the actual worker stopped, the browser queued work and the same job survived a server restart. Concurrent claims produced `200`/`204`; identical request IDs replayed. Wrong token `401`, mixed environment `403`. The harness discarded the first event acknowledgement body, replayed the same event with `200` and no duplicate, and rejected sequence 2. Expired lease event/settle both returned `409`; the real worker claimed attempt 2. Identical settle replay `200`, divergent settle `409`, post-terminal event `409`. Database: one job, one verified result and two progress rows (one per attempt); browser shows only the current attempt's row. |
+| M1.3 no source writes | Worker operated on an OS read-only bind mount. A write probe failed; before/after path, mode and byte-hash manifests matched. Inspection reported glossary/notes presence and a consistent authoritative roster of two, not source contents. |
+| M1.5 | Built Chromium checks at 320, 390 and 1440 px: no horizontal overflow, retained values on reload, Back navigation, visible keyboard focus and no page errors. |
+
+Exact gates: `npm ci --offline --ignore-scripts --no-audit --no-fund`, `npm run build`, `cmp web/public/THIRD_PARTY_NOTICES.txt web/dist/THIRD_PARTY_NOTICES.txt`, `gofmt -l cmd internal web/assets.go` (no output), `CGO_ENABLED=0 go test ./...` (compile only; no Go test files), `CGO_ENABLED=0 go vet ./...`, `bash -n integration/run.sh`, `node --check integration/check.mjs`, Python AST parse of `integration/provider.py`, and `LEDGER_TEST_RO=1 CHROME_BIN=/usr/bin/chromium-browser bash integration/run.sh check` all passed. The last gate ran inside a loopback-only Bubblewrap network namespace on ports 18721/18722 with fresh default-durability PostgreSQL 18.3 on a private Unix socket, Go 1.27.5, Node 26.15.0 and Chromium 159. The initial pgx configuration failed (lookup panic, then empty service-name lookup); the corrected Unix-only configuration passed. Early browser checks also exposed a fake-provider CSP redirect refusal and an ambiguous queued-state locator; both were corrected and the full gate reran. The first M1 isolated launcher failed before testing because `/trial` did not exist in the read-only OS view; the corrected launcher used a scratch bind at `/tmp`. No test services were left running.
+
+**Scope limits:** Synthetic local sign-in, single designated worker/folder, manual completed slot, polling, 8-second test leases and read-only inspection. No live OAuth, recurrence/attendance, Discord, editorial work, real file access, or effect delivery. No production outage or database power-loss simulation. **Next after review:** M2 — port roles and campaign validation, then calendar behavior and legacy read contracts against the pinned Scheduler vectors, keeping worker-independent scheduling.
+
+Next entry format: milestone, changed paths, revision or uncommitted state, exact checks and outcomes, known gaps, decision needed, next runnable task. Do not put installation names, private logs or credentials here.

@@ -1,0 +1,35 @@
+# Local installation and private data. Prefer storage outside this checkout.
+.env
+.env.*
+!.env.example
+*.local.toml
+/config.toml
+/models.toml
+admins.json
+/secrets/
+/local/
+/private/
+/vault/
+/state/
+/backups/
+/recordings/
+/reports/
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.dump
+*.pem
+*.key
+*.log
+# Build/test outputs
+node_modules/
+.cache/
+.build-counter
+dist/
+coverage/
+playwright-report/
+test-results/
+/bin/
+*.test
+*.out

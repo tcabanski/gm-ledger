@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"gm-ledger/internal/ledger"
+	"gm-ledger/web"
+)
+
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 60 * time.Second
+	shutdownTimeout   = 10 * time.Second
+	maxHeaderBytes    = 64 << 10
+)
+
+type fatalError struct {
+	category string
+	message  string
+}
+
+func (e *fatalError) Error() string { return e.category + ": " + e.message }
+
+func fail(category, message string) error {
+	return &fatalError{category: category, message: message}
+}
+
+func requireEnv(name string) (string, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return "", fail("config", "missing "+name)
+	}
+	return v, nil
+}
+
+func loopbackAddr(raw string) (string, bool) {
+	const prefix = "http://"
+	if !strings.HasPrefix(raw, prefix) {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(raw, prefix))
+	if err != nil || host != "127.0.0.1" {
+		return "", false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		return "", false
+	}
+	if raw != prefix+host+":"+port {
+		return "", false
+	}
+	return host + ":" + port, true
+}
+
+func run(ctx context.Context, cmd string) error {
+	root, err := requireEnv("LEDGER_SANDBOX")
+	if err != nil {
+		return err
+	}
+	environment, err := requireEnv("LEDGER_ENV")
+	if err != nil {
+		return err
+	}
+	role, err := requireEnv("LEDGER_DB_USER")
+	if err != nil {
+		return err
+	}
+
+	if cmd == "migrate" {
+		store, err := ledger.Open(ctx, root, environment, role, true)
+		if err != nil {
+			return fail("database", fmt.Sprintf("migrate failed: %v; verify the synthetic sandbox marker/0700 directories, environment, database role and PostgreSQL socket", err))
+		}
+		defer func() { _ = store.DB.Close() }()
+		return nil
+	}
+
+	if cmd == "register-worker" {
+		tokenHash, err := requireEnv("LEDGER_WORKER_TOKEN_HASH")
+		if err != nil {
+			return err
+		}
+		if !ledger.ValidDigest(tokenHash) {
+			return fail("config", "LEDGER_WORKER_TOKEN_HASH must be 64 lowercase hex")
+		}
+		store, err := ledger.Open(ctx, root, environment, role, false)
+		if err != nil {
+			return fail("database", fmt.Sprintf("open failed: %v; verify the synthetic sandbox, environment, database role, PostgreSQL socket and prior `server migrate`", err))
+		}
+		defer func() { _ = store.DB.Close() }()
+		if err := ledger.RegisterWorker(ctx, store, tokenHash); err != nil {
+			return fail("worker", fmt.Sprintf("register failed: %v", err))
+		}
+		return nil
+	}
+
+	origin, err := requireEnv("LEDGER_ORIGIN")
+	if err != nil {
+		return err
+	}
+	provider, err := requireEnv("LEDGER_PROVIDER_ORIGIN")
+	if err != nil {
+		return err
+	}
+	addr, ok := loopbackAddr(origin)
+	if !ok {
+		return fail("config", "LEDGER_ORIGIN must be a canonical http://127.0.0.1:<port> origin")
+	}
+	if _, ok := loopbackAddr(provider); !ok {
+		return fail("config", "LEDGER_PROVIDER_ORIGIN must be a canonical http://127.0.0.1:<port> origin")
+	}
+	if origin == provider {
+		return fail("config", "LEDGER_ORIGIN and LEDGER_PROVIDER_ORIGIN must differ")
+	}
+	workerFolderID, err := requireEnv("LEDGER_WORKER_FOLDER_ID")
+	if err != nil {
+		return err
+	}
+	if !ledger.ValidDigest(workerFolderID) {
+		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	}
+
+	store, err := ledger.Open(ctx, root, environment, role, false)
+	if err != nil {
+		return fail("database", fmt.Sprintf("open failed: %v; verify the synthetic sandbox, environment, database role, PostgreSQL socket and prior `server migrate`", err))
+	}
+	defer func() { _ = store.DB.Close() }()
+
+	assets, err := web.Assets()
+	if err != nil {
+		return fail("application", "web assets are missing; build the web client before starting the server")
+	}
+	app := &ledger.App{Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets}
+	handler, err := app.Handler()
+	if err != nil {
+		return fail("application", "handler setup failed; check LEDGER_ORIGIN and LEDGER_PROVIDER_ORIGIN")
+	}
+
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return fail("listen", "cannot bind loopback "+addr+"; check port availability")
+	}
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+		ErrorLog:          log.New(os.Stderr, "server: http: ", log.LstdFlags|log.LUTC),
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fail("serve", "HTTP server stopped unexpectedly")
+		}
+		return nil
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+			return fail("shutdown", "graceful shutdown timed out; connections were closed")
+		}
+		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fail("serve", "HTTP server stopped unexpectedly")
+		}
+		return nil
+	}
+}
+
+func main() {
+	if len(os.Args) != 2 || (os.Args[1] != "migrate" && os.Args[1] != "register-worker" && os.Args[1] != "serve") {
+		fmt.Fprintln(os.Stderr, "usage: server <migrate|register-worker|serve>")
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	if err := run(ctx, os.Args[1]); err != nil {
+		var fatal *fatalError
+		if errors.As(err, &fatal) {
+			fmt.Fprintf(os.Stderr, "server: %s: %s\n", fatal.category, fatal.message)
+		} else {
+			fmt.Fprintln(os.Stderr, "server: internal: startup failed")
+		}
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package ledger
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxJSONBytes = 16 << 10
+
+type App struct {
+	Store            *Store
+	Origin, Provider string
+	WorkerFolderID   string
+	Assets           fs.FS
+}
+
+func (a *App) Handler() (http.Handler, error) {
+	if a == nil || a.Store == nil {
+		return nil, errors.New("ledger: app store is required")
+	}
+	if a.Assets == nil {
+		return nil, errors.New("ledger: web assets are required")
+	}
+	info, err := fs.Stat(a.Assets, "index.html")
+	if err != nil || info.IsDir() {
+		return nil, errors.New("ledger: web assets are missing index.html")
+	}
+	host, err := validateOrigin(a.Origin)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := validateOrigin(a.Provider); err != nil {
+		return nil, err
+	}
+	if a.Origin == a.Provider {
+		return nil, errors.New("ledger: Origin and Provider must differ")
+	}
+
+	app := *a
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		send(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /{$}", app.index)
+	mux.HandleFunc("GET /campaigns/{id}", app.index)
+	mux.HandleFunc("GET /assets", http.NotFound)
+	mux.HandleFunc("GET /assets/{path...}", app.asset)
+	mux.HandleFunc("GET /THIRD_PARTY_NOTICES.txt", app.notices)
+	mux.HandleFunc("GET /auth/login", app.login)
+	mux.HandleFunc("GET /auth/callback", app.callback)
+	mux.HandleFunc("POST /auth/logout", app.logout)
+	mux.HandleFunc("GET /api/me", app.me)
+	mux.HandleFunc("GET /api/campaigns", app.listCampaigns)
+	mux.HandleFunc("POST /api/campaigns", app.createCampaign)
+	mux.HandleFunc("GET /api/campaigns/{id}", app.getCampaign)
+	mux.HandleFunc("PUT /api/campaigns/{id}", app.updateCampaign)
+	mux.HandleFunc("GET /api/campaigns/{id}/inspection", app.getInspection)
+	mux.HandleFunc("POST /api/campaigns/{id}/inspection", app.enqueueInspection)
+	mux.HandleFunc("GET /api/folders", app.listFolders)
+	mux.HandleFunc("POST /api/worker/v1/heartbeat", app.heartbeat)
+	mux.HandleFunc("POST /api/worker/v1/claim", app.claim)
+	mux.HandleFunc("GET /api/worker/v1/jobs/{id}", app.getWorkerJob)
+	mux.HandleFunc("POST /api/worker/v1/jobs/{id}/renew", app.renewWorkerJob)
+	mux.HandleFunc("POST /api/worker/v1/jobs/{id}/events", app.postWorkerEvent)
+	mux.HandleFunc("POST /api/worker/v1/jobs/{id}/settle", app.settleWorkerJob)
+	return guard(mux, host), nil
+}
+
+func (a *App) index(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	serveFile(w, r, a.Assets, "index.html")
+}
+
+func (a *App) asset(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("path")
+	name = "assets/" + name
+	if !fs.ValidPath(name) || strings.HasSuffix(name, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	serveFile(w, r, a.Assets, name)
+}
+
+func (a *App) notices(w http.ResponseWriter, r *http.Request) {
+	serveFile(w, r, a.Assets, "THIRD_PARTY_NOTICES.txt")
+}
+
+func serveFile(w http.ResponseWriter, r *http.Request, content fs.FS, name string) {
+	info, err := fs.Stat(content, name)
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(content, name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+}
+
+func validateOrigin(raw string) (string, error) {
+	const prefix = "http://"
+	if !strings.HasPrefix(raw, prefix) {
+		return "", errors.New("ledger: origin must be http://127.0.0.1:<port>")
+	}
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(raw, prefix))
+	if err != nil || host != "127.0.0.1" {
+		return "", errors.New("ledger: origin must be http://127.0.0.1:<port>")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		return "", errors.New("ledger: origin port must be numeric 1-65535")
+	}
+	if raw != prefix+host+":"+port {
+		return "", errors.New("ledger: origin must be canonical")
+	}
+	return host + ":" + port, nil
+}
+
+func guard(next http.Handler, host string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'; script-src 'self'")
+		p := r.URL.Path
+		if p == "/api" || strings.HasPrefix(p, "/api/") ||
+			p == "/auth" || strings.HasPrefix(p, "/auth/") {
+			h.Set("Cache-Control", "no-store")
+		}
+		if r.Host != host {
+			fail(w, http.StatusBadRequest, "invalid_host")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("ledger: unexpected trailing JSON")
+		}
+		return err
+	}
+	return nil
+}
+
+func send(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, code string) {
+	send(w, status, map[string]string{"error": code})
+}
+
+func id() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func digest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}

@@ -1,0 +1,18 @@
+{
+  "name": "gm-ledger-web",
+  "private": true,
+  "version": "0.0.0",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "playwright-core": "1.58.2",
+    "vite": "7.3.1"
+  }
+}

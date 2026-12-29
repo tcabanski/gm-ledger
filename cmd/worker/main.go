@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	markerName      = ".gm-ledger-synthetic"
+	heartbeatPeriod = time.Second
+	pollPeriod      = 250 * time.Millisecond
+	requestTimeout  = 4 * time.Second
+	dialTimeout     = time.Second
+	retryAttempts   = 3
+	maxJSONBody     = 64 << 10
+	maxMarkerBytes  = 1 << 10
+)
+
+var environmentPattern = regexp.MustCompile(`^synthetic-[a-z0-9-]{1,40}$`)
+
+type workerHeartbeat struct {
+	FolderID string `json:"folderId"`
+	Label    string `json:"label"`
+}
+
+type workerClaim struct {
+	RequestID string `json:"requestId"`
+}
+
+type workerJob struct {
+	ID      string          `json:"id"`
+	Attempt int64           `json:"attempt"`
+	Input   json.RawMessage `json:"input"`
+}
+
+type workerEventRequest struct {
+	Attempt int64  `json:"attempt"`
+	Seq     int64  `json:"seq"`
+	Stage   string `json:"stage"`
+}
+
+type inspectionResultInput struct {
+	GlossaryPresent  *bool `json:"glossaryPresent"`
+	NotesPresent     *bool `json:"notesPresent"`
+	RosterConsistent *bool `json:"rosterConsistent"`
+	CastCount        *int  `json:"castCount"`
+}
+
+type workerSettleRequest struct {
+	Attempt int64                  `json:"attempt"`
+	Result  *inspectionResultInput `json:"result"`
+}
+
+type campaignInput struct {
+	FolderID string       `json:"folderId"`
+	Cast     []castMember `json:"cast"`
+}
+
+type castMember struct {
+	ID        string  `json:"id"`
+	Character string  `json:"character"`
+	DiscordID *string `json:"discordId"`
+}
+
+type worker struct {
+	base     string
+	token    string
+	env      string
+	label    string
+	folderID string
+	root     *os.Root
+	client   *http.Client
+	logger   *log.Logger
+}
+
+type fatalError struct {
+	category string
+	message  string
+}
+
+func (e *fatalError) Error() string { return e.category + ": " + e.message }
+
+func fail(category, message string) error {
+	return &fatalError{category: category, message: message}
+}
+
+func requireEnv(name string) (string, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return "", fail("config", "missing "+name)
+	}
+	return v, nil
+}
+
+func loopbackAddr(raw string) (string, bool) {
+	const prefix = "http://"
+	if !strings.HasPrefix(raw, prefix) {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(raw, prefix))
+	if err != nil || host != "127.0.0.1" {
+		return "", false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		return "", false
+	}
+	if raw != prefix+host+":"+port {
+		return "", false
+	}
+	return host + ":" + port, true
+}
+
+func validLabel(s string) bool {
+	if s == "" || !utf8.ValidString(s) || len([]rune(s)) > 120 ||
+		strings.Trim(s, " ") != s || s == "." || s == ".." || strings.HasPrefix(s, ".") {
+		return false
+	}
+	for _, r := range s {
+		if r == '/' || r == '\\' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func requireOwnerOnly(info os.FileInfo, label string) error {
+	if info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("%s must be owner-only (0700)", label)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s must be owned by the current user", label)
+	}
+	return nil
+}
+
+func validateRoot(raw, environment string) (string, error) {
+	if raw == "" || !filepath.IsAbs(raw) || raw == string(filepath.Separator) || filepath.Clean(raw) != raw {
+		return "", fail("config", "LEDGER_SANDBOX must be absolute and canonical")
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil || resolved != raw {
+		return "", fail("config", "LEDGER_SANDBOX must not contain symlinks")
+	}
+	info, err := os.Lstat(raw)
+	if err != nil {
+		return "", fail("config", "cannot inspect LEDGER_SANDBOX")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fail("config", "LEDGER_SANDBOX must be a directory, not a symlink")
+	}
+	if err := requireOwnerOnly(info, "sandbox root"); err != nil {
+		return "", fail("config", err.Error())
+	}
+	markerPath := filepath.Join(raw, markerName)
+	markerInfo, err := os.Lstat(markerPath)
+	if err != nil {
+		return "", fail("config", "synthetic marker is missing")
+	}
+	if markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
+		return "", fail("config", "synthetic marker must be a regular file")
+	}
+	marker, err := os.ReadFile(markerPath)
+	if err != nil || len(marker) > maxMarkerBytes || strings.TrimRight(string(marker), "\r\n") != environment {
+		return "", fail("config", "synthetic marker does not match LEDGER_ENV")
+	}
+	return raw, nil
+}
+
+func validateFolder(root *os.Root, label string) error {
+	sourceInfo, err := root.Lstat("source")
+	if err != nil {
+		return fail("source", "source directory is missing")
+	}
+	if sourceInfo.Mode()&os.ModeSymlink != 0 || !sourceInfo.IsDir() {
+		return fail("source", "source must be a directory, not a symlink")
+	}
+	folderRel := path.Join("source", label)
+	folderInfo, err := root.Lstat(folderRel)
+	if err != nil {
+		return fail("source", "configured folder is missing")
+	}
+	if folderInfo.Mode()&os.ModeSymlink != 0 || !folderInfo.IsDir() {
+		return fail("source", "configured folder must be a directory, not a symlink")
+	}
+	return nil
+}
+
+func presentRegular(root *os.Root, name string) (bool, error) {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, errors.New("symlink not allowed")
+	}
+	if !info.Mode().IsRegular() {
+		return false, errors.New("not a regular file")
+	}
+	return true, nil
+}
+
+func rosterConsistent(cast []castMember) bool {
+	if len(cast) == 0 {
+		return false
+	}
+	ids := make(map[string]bool, len(cast))
+	names := make(map[string]bool, len(cast))
+	for _, member := range cast {
+		if member.ID == "" || len([]rune(member.ID)) > 128 || ids[member.ID] {
+			return false
+		}
+		ids[member.ID] = true
+		name := strings.TrimSpace(member.Character)
+		if name == "" || len([]rune(name)) > 120 {
+			return false
+		}
+		key := strings.ToLower(name)
+		if names[key] {
+			return false
+		}
+		names[key] = true
+	}
+	return true
+}
+
+func (w *worker) inspect(cast []castMember) (*inspectionResultInput, error) {
+	if err := validateFolder(w.root, w.label); err != nil {
+		return nil, err
+	}
+	folderRel := path.Join("source", w.label)
+	glossary, err := presentRegular(w.root, path.Join(folderRel, "Glossary.md"))
+	if err != nil {
+		return nil, err
+	}
+	notes, err := presentRegular(w.root, path.Join(folderRel, "Session Notes.md"))
+	if err != nil {
+		return nil, err
+	}
+	consistent := rosterConsistent(cast)
+	count := len(cast)
+	glossaryPresent, notesPresent := glossary, notes
+	return &inspectionResultInput{
+		GlossaryPresent:  &glossaryPresent,
+		NotesPresent:     &notesPresent,
+		RosterConsistent: &consistent,
+		CastCount:        &count,
+	}, nil
+}
+
+func newRequestID() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func digest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func (w *worker) do(ctx context.Context, method, requestPath string, payload []byte) (int, []byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < retryAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt*attempt) * 100 * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		status, body, err := w.doOnce(ctx, method, requestPath, payload)
+		if err == nil && !transientStatus(status) {
+			return status, body, nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, nil, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		lastErr = fmt.Errorf("transient HTTP status %d", status)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("request failed")
+	}
+	return 0, nil, lastErr
+}
+
+func transientStatus(status int) bool {
+	switch status {
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+func (w *worker) doOnce(ctx context.Context, method, requestPath string, payload []byte) (int, []byte, error) {
+	var body io.Reader
+	if payload != nil {
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, w.base+requestPath, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+w.token)
+	req.Header.Set("X-Ledger-Environment", w.env)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONBody+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(data) > maxJSONBody {
+		return 0, nil, errors.New("response too large")
+	}
+	return resp.StatusCode, data, nil
+}
+
+func (w *worker) heartbeat(ctx context.Context) error {
+	payload, err := json.Marshal(workerHeartbeat{FolderID: w.folderID, Label: w.label})
+	if err != nil {
+		return err
+	}
+	status, _, err := w.do(ctx, http.MethodPost, "/api/worker/v1/heartbeat", payload)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusNoContent {
+		return fmt.Errorf("heartbeat status %d", status)
+	}
+	return nil
+}
+
+func (w *worker) claim(ctx context.Context) (*workerJob, error) {
+	requestID, err := newRequestID()
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(workerClaim{RequestID: requestID})
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := w.do(ctx, http.MethodPost, "/api/worker/v1/claim", payload)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNoContent {
+		return nil, nil
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("claim status %d", status)
+	}
+	var job workerJob
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&job); err != nil || job.ID == "" || len(job.ID) > 128 || job.Attempt < 1 || len(job.Input) == 0 {
+		return nil, errors.New("invalid claim response")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("invalid claim response")
+	}
+	return &job, nil
+}
+
+func (w *worker) processJob(ctx context.Context, job *workerJob) {
+	var input campaignInput
+	if err := json.Unmarshal(job.Input, &input); err != nil {
+		w.logger.Printf("job rejected: invalid input")
+		return
+	}
+	if input.FolderID != w.folderID {
+		w.logger.Printf("job rejected: folder mismatch")
+		return
+	}
+	jobPath := "/api/worker/v1/jobs/" + url.PathEscape(job.ID)
+	eventPayload, err := json.Marshal(workerEventRequest{Attempt: job.Attempt, Seq: 1, Stage: "inspect"})
+	if err != nil {
+		return
+	}
+	status, _, err := w.do(ctx, http.MethodPost, jobPath+"/events", eventPayload)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Printf("event delivery failed")
+		}
+		return
+	}
+	if status == http.StatusConflict {
+		w.logger.Printf("generation stopped: conflict")
+		return
+	}
+	if status != http.StatusOK {
+		w.logger.Printf("event rejected: status %d", status)
+		return
+	}
+
+	result, err := w.inspect(input.Cast)
+	if err != nil {
+		w.logger.Printf("inspection rejected: unsafe or unavailable source")
+		return
+	}
+	settlePayload, err := json.Marshal(workerSettleRequest{Attempt: job.Attempt, Result: result})
+	if err != nil {
+		return
+	}
+	status, _, err = w.do(ctx, http.MethodPost, jobPath+"/settle", settlePayload)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Printf("settle delivery failed")
+		}
+		return
+	}
+	if status == http.StatusConflict {
+		w.logger.Printf("generation stopped: conflict")
+		return
+	}
+	if status != http.StatusOK {
+		w.logger.Printf("settle rejected: status %d", status)
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func run(ctx context.Context) error {
+	rootPath, err := requireEnv("LEDGER_SANDBOX")
+	if err != nil {
+		return err
+	}
+	environment, err := requireEnv("LEDGER_ENV")
+	if err != nil {
+		return err
+	}
+	if !environmentPattern.MatchString(environment) {
+		return fail("config", "LEDGER_ENV must be synthetic-<lowercase>")
+	}
+	label, err := requireEnv("LEDGER_FOLDER_LABEL")
+	if err != nil {
+		return err
+	}
+	if !validLabel(label) {
+		return fail("config", "LEDGER_FOLDER_LABEL must be a single safe path component")
+	}
+	origin, err := requireEnv("LEDGER_ORIGIN")
+	if err != nil {
+		return err
+	}
+	addr, ok := loopbackAddr(origin)
+	if !ok {
+		return fail("config", "LEDGER_ORIGIN must be a canonical http://127.0.0.1:<port> origin")
+	}
+	token, err := requireEnv("LEDGER_WORKER_TOKEN")
+	if err != nil {
+		return err
+	}
+	if strings.ContainsAny(token, " \t\r\n") {
+		return fail("config", "LEDGER_WORKER_TOKEN must not contain whitespace")
+	}
+	if _, err := validateRoot(rootPath, environment); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return fail("config", "cannot open sandbox root")
+	}
+	defer func() { _ = root.Close() }()
+	if err := validateFolder(root, label); err != nil {
+		return err
+	}
+
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if (network != "tcp" && network != "tcp4") || address != addr {
+				return nil, errors.New("unexpected dial target")
+			}
+			dialer := net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+			return dialer.DialContext(ctx, "tcp4", addr)
+		},
+		TLSHandshakeTimeout:   requestTimeout,
+		ResponseHeaderTimeout: requestTimeout,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          2,
+		MaxIdleConnsPerHost:   2,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   requestTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	w := &worker{
+		base:     origin,
+		token:    token,
+		env:      environment,
+		label:    label,
+		folderID: digest(environment + "\n" + label),
+		root:     root,
+		client:   client,
+		logger:   log.New(os.Stderr, "worker: ", log.LstdFlags|log.LUTC),
+	}
+
+	hbCtx, cancelHeartbeat := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := w.heartbeat(hbCtx); err != nil && hbCtx.Err() == nil {
+			w.logger.Printf("heartbeat failed")
+		}
+		ticker := time.NewTicker(heartbeatPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if err := w.heartbeat(hbCtx); err != nil && hbCtx.Err() == nil {
+					w.logger.Printf("heartbeat failed")
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancelHeartbeat()
+		wg.Wait()
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		job, err := w.claim(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			w.logger.Printf("claim failed")
+			if !sleepContext(ctx, pollPeriod) {
+				return nil
+			}
+			continue
+		}
+		if job == nil {
+			if !sleepContext(ctx, pollPeriod) {
+				return nil
+			}
+			continue
+		}
+		w.processJob(ctx, job)
+		if !sleepContext(ctx, pollPeriod) {
+			return nil
+		}
+	}
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	if err := run(ctx); err != nil {
+		var fatal *fatalError
+		if errors.As(err, &fatal) {
+			fmt.Fprintf(os.Stderr, "worker: %s: %s\n", fatal.category, fatal.message)
+		} else {
+			fmt.Fprintln(os.Stderr, "worker: internal: startup failed")
+		}
+		os.Exit(1)
+	}
+}

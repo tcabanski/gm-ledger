@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package ledger
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const (
+	oauthClientID   = "gm-ledger"
+	stateCookieName = "ledger_oauth_state"
+	sessionCookie   = "ledger_session"
+	stateTTL        = 10 * time.Minute
+	sessionTTL      = 12 * time.Hour
+	providerTimeout = 5 * time.Second
+)
+
+var (
+	errNoSession = errors.New("ledger: no session")
+	oauthHTTP    = &http.Client{
+		Timeout: providerTimeout,
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         (&net.Dialer{Timeout: providerTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout: providerTimeout,
+			IdleConnTimeout:     30 * time.Second,
+			MaxIdleConns:        2,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+)
+
+type sessionInfo struct {
+	actor    string
+	name     string
+	csrf     string
+	operator bool
+}
+
+func (a App) authConfig() (redirectURI, providerBase string, err error) {
+	if _, err := validateOrigin(a.Origin); err != nil {
+		return "", "", err
+	}
+	host, err := validateOrigin(a.Provider)
+	if err != nil {
+		return "", "", err
+	}
+	providerBase = "http://" + host
+	if a.Origin == providerBase {
+		return "", "", errors.New("ledger: Origin and Provider must differ")
+	}
+	return a.Origin + "/auth/callback", providerBase, nil
+}
+
+func (a App) login(w http.ResponseWriter, r *http.Request) {
+	redirectURI, providerBase, err := a.authConfig()
+	if err != nil || a.Store == nil || a.Store.DB == nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+
+	state := id()
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	expires := time.Now().UTC().Add(stateTTL)
+	if _, err := a.Store.DB.ExecContext(ctx,
+		`insert into oauth_state (state_hash, expires_at) values ($1, $2)`,
+		digest(state), expires,
+	); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     stateCookieName,
+		Value:    state,
+		Path:     "/auth/callback",
+		Expires:  expires,
+		MaxAge:   int(stateTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	q := url.Values{}
+	q.Set("response_type", "code")
+	q.Set("client_id", oauthClientID)
+	q.Set("redirect_uri", redirectURI)
+	q.Set("state", state)
+	http.Redirect(w, r, providerBase+"/authorize?"+q.Encode(), http.StatusFound)
+}
+
+func (a App) callback(w http.ResponseWriter, r *http.Request) {
+	redirectURI, providerBase, err := a.authConfig()
+	if err != nil || a.Store == nil || a.Store.DB == nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+
+	q := r.URL.Query()
+	states, codes := q["state"], q["code"]
+
+	cookie, cookieErr := r.Cookie(stateCookieName)
+	http.SetCookie(w, expiredCookie(stateCookieName, "/auth/callback"))
+	if cookieErr != nil || len(states) != 1 || len(codes) != 1 ||
+		states[0] == "" || codes[0] == "" ||
+		subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(states[0])) != 1 {
+		fail(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	var consumed string
+	err = a.Store.DB.QueryRowContext(ctx,
+		`delete from oauth_state where state_hash = $1 and expires_at > now() returning state_hash`,
+		digest(states[0]),
+	).Scan(&consumed)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+
+	accessToken, err := exchangeCode(ctx, providerBase, codes[0], redirectURI)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "oauth_failed")
+		return
+	}
+	accountID, name, err := fetchUser(ctx, providerBase, accessToken)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "oauth_failed")
+		return
+	}
+	if accountID != "fixture-operator" && accountID != "fixture-outsider" {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if name == "" || len([]rune(name)) > 200 {
+		fail(w, http.StatusBadGateway, "oauth_failed")
+		return
+	}
+
+	token, csrf := id(), id()
+	expires := time.Now().UTC().Add(sessionTTL)
+	tx, err := a.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err = tx.ExecContext(ctx,
+		`insert into account (id, name) values ($1, $2)
+		 on conflict (id) do update set name = excluded.name`,
+		accountID, name,
+	); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if old, err := r.Cookie(sessionCookie); err == nil && old.Value != "" {
+		if _, err = tx.ExecContext(ctx,
+			`delete from login_session where token_hash = $1`,
+			digest(old.Value),
+		); err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+	}
+	if _, err = tx.ExecContext(ctx,
+		`insert into login_session (token_hash, account_id, csrf, expires_at) values ($1, $2, $3, $4)`,
+		digest(token), accountID, csrf, expires,
+	); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/",
+		Expires:  expires,
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, a.Origin+"/", http.StatusSeeOther)
+}
+
+func (a App) logout(w http.ResponseWriter, r *http.Request) {
+	if _, ok := a.authorize(w, r, false, true); !ok {
+		return
+	}
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil || cookie.Value == "" || a.Store == nil || a.Store.DB == nil {
+		fail(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	if _, err := a.Store.DB.ExecContext(ctx,
+		`delete from login_session where token_hash = $1`,
+		digest(cookie.Value),
+	); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	http.SetCookie(w, expiredCookie(sessionCookie, "/"))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a App) me(w http.ResponseWriter, r *http.Request) {
+	s, err := a.loadSession(r)
+	if errors.Is(err, errNoSession) {
+		fail(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	send(w, http.StatusOK, map[string]any{
+		"account": map[string]any{
+			"id":       s.actor,
+			"name":     s.name,
+			"operator": s.operator,
+		},
+		"csrf": s.csrf,
+	})
+}
+
+func (a App) authorize(w http.ResponseWriter, r *http.Request, operator, mutation bool) (string, bool) {
+	s, err := a.loadSession(r)
+	if errors.Is(err, errNoSession) {
+		fail(w, http.StatusUnauthorized, "unauthorized")
+		return "", false
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return "", false
+	}
+	if operator && !s.operator {
+		fail(w, http.StatusForbidden, "forbidden")
+		return "", false
+	}
+	if mutation && (r.Header.Get("Origin") != a.Origin || !secureEqual(csrfFromRequest(r), s.csrf)) {
+		fail(w, http.StatusForbidden, "forbidden")
+		return "", false
+	}
+	return s.actor, true
+}
+
+func (a App) loadSession(r *http.Request) (sessionInfo, error) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil || cookie.Value == "" {
+		return sessionInfo{}, errNoSession
+	}
+	if a.Store == nil || a.Store.DB == nil {
+		return sessionInfo{}, errors.New("ledger: store unavailable")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	var s sessionInfo
+	err = a.Store.DB.QueryRowContext(ctx, `
+		select s.account_id, a.name, s.csrf,
+			exists (select 1 from operator_grant g where g.account_id = s.account_id)
+		from login_session s
+		join account a on a.id = s.account_id
+		where s.token_hash = $1
+			and s.expires_at > now()
+			and s.account_id in ('fixture-operator', 'fixture-outsider')`,
+		digest(cookie.Value),
+	).Scan(&s.actor, &s.name, &s.csrf, &s.operator)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sessionInfo{}, errNoSession
+	}
+	if err != nil {
+		return sessionInfo{}, err
+	}
+	return s, nil
+}
+
+func csrfFromRequest(r *http.Request) string {
+	for _, name := range []string{"X-CSRF-Token", "X-CSRF", "X-CSRFToken"} {
+		if v := r.Header.Get(name); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func secureEqual(got, want string) bool {
+	if got == "" || want == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(digest(got)), []byte(digest(want))) == 1
+}
+
+func expiredCookie(name, path string) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     path,
+		Expires:  time.Unix(1, 0).UTC(),
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
+func exchangeCode(ctx context.Context, providerBase, code, redirectURI string) (string, error) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", redirectURI)
+	form.Set("client_id", oauthClientID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		providerBase+"/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := oauthHTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", errors.New("ledger: token exchange failed")
+	}
+	var body struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := decodeBounded(resp.Body, &body); err != nil {
+		return "", err
+	}
+	if body.AccessToken == "" {
+		return "", errors.New("ledger: missing access token")
+	}
+	return body.AccessToken, nil
+}
+
+func fetchUser(ctx context.Context, providerBase, token string) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		providerBase+"/userinfo", nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	resp, err := oauthHTTP.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", errors.New("ledger: userinfo failed")
+	}
+	var body struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := decodeBounded(resp.Body, &body); err != nil {
+		return "", "", err
+	}
+	return body.ID, body.Name, nil
+}
+
+func decodeBounded(body io.Reader, dst any) error {
+	data, err := io.ReadAll(io.LimitReader(body, maxJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxJSONBytes {
+		return errors.New("ledger: provider response too large")
+	}
+	return json.Unmarshal(data, dst)
+}
