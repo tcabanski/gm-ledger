@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"syscall"
 	"unicode/utf8"
 
@@ -63,6 +64,17 @@ func editorialJournalPath(runID string) (string, bool) {
 		return "", false
 	}
 	return path.Join(editorialStateDir, runID+".json"), true
+}
+
+func editorialAttemptJournalPath(runID string, attempt int64) (string, bool) {
+	rel, ok := editorialJournalPath(runID)
+	if !ok || attempt < 1 {
+		return "", false
+	}
+	if attempt == 1 {
+		return rel, true
+	}
+	return path.Join(editorialStateDir, runID+"-"+strconv.FormatInt(attempt, 10)+".json"), true
 }
 
 func requirePrivateEditorialFile(info os.FileInfo) error {
@@ -143,8 +155,8 @@ func writeEditorialFile(file *os.File, data []byte) error {
 }
 
 func (w *worker) createEditorialReservation(runID string, attempt int64) error {
-	rel, ok := editorialJournalPath(runID)
-	if !ok || attempt < 1 {
+	rel, ok := editorialAttemptJournalPath(runID, attempt)
+	if !ok {
 		return errors.New("invalid editorial reservation")
 	}
 	record := editorialJournal{RunID: runID, Attempt: attempt, State: editorialReserved}
@@ -157,6 +169,7 @@ func (w *worker) createEditorialReservation(runID string, attempt int64) error {
 		return err
 	}
 	if err := writeEditorialFile(file, data); err != nil {
+		_ = w.root.Remove(rel)
 		return err
 	}
 	return syncEditorialStateDir(w.root)

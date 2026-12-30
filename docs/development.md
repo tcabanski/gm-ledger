@@ -1,8 +1,13 @@
 # Development guide
 
-Local setup, the synthetic demo flow and license scope are in the [root README](../README.md#try-it-locally). See the [documentation map](README.md) for architecture and design documents. Use disposable synthetic databases, folders and credentials for every command below. Extracted PostgreSQL packages may also need `PG_SHARE` and `LD_LIBRARY_PATH`.
+Local setup, the synthetic demo flow and license scope are in the [root README](../README.md#try-it-locally). The [documentation map](README.md) links the architecture and design documents. Use disposable synthetic databases, folders and credentials only. Extracted PostgreSQL packages may also need `PG_SHARE` or `LD_LIBRARY_PATH`.
 
-## Build the web client
+## Prerequisites
+
+- Go, Node, npm and Python 3.
+- PostgreSQL server binaries (`initdb`, `pg_ctl`, `postgres`, `createdb`, `psql`) on `PATH`, or set `PGBIN`. The integration harness runs PostgreSQL on a private Unix socket and must not run as root.
+- Chromium for browser checks, passed as `CHROME_BIN=/path/to/chromium`.
+- A built web client before any integration check:
 
 ```sh
 (cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
@@ -10,41 +15,55 @@ Local setup, the synthetic demo flow and license scope are in the [root README](
 
 ## Run automated checks
 
-The integration harness creates disposable PostgreSQL and Chromium environments. Build the web client first, then run one harness at a time. In the M1 and optional old fake M3 checks, `LEDGER_TEST_RO=1` gives the worker an OS read-only source mount through `bwrap` (bubblewrap), which must be installed. The M2 and dedicated model checks do not use `LEDGER_TEST_RO`; the dedicated model check uses a fake loopback model provider, not live model inference:
+The integration harness creates disposable PostgreSQL and Chromium environments under a private temporary directory, builds fresh server and worker binaries, and uses a fake loopback provider. It runs one check mode at a time; `LEDGER_CHECK_M2`, `LEDGER_CHECK_M3`, `LEDGER_CHECK_MODEL` and `LEDGER_CHECK_MANAGED` cannot be combined. `LEDGER_CHECK_MODEL` and `LEDGER_CHECK_MANAGED` select `integration/check-model.mjs` with fake loopback providers, not live model inference. `LEDGER_TEST_RO=1` adds an OS read-only source mount through `bwrap` (bubblewrap) for the M1 and old fake M3 checks.
 
 ```sh
+# Go tests (unit and package tests)
+CGO_ENABLED=0 go test ./... -count=1
+
 # M1 restart/browser/database check
 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 
 # M2 local synthetic scheduler check
 LEDGER_CHECK_M2=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 
+# Optional old fake editorial path (check-only automatic fixture; no M3 demo)
+LEDGER_CHECK_M3=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+
 # Dedicated single-slot model browser check (fake loopback provider)
 LEDGER_CHECK_MODEL=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 
-# Optional old fake editorial path (check-only automatic fixture; no M3 demo)
-LEDGER_CHECK_M3=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+# Managed M3 browser check (fake loopback model and Drive providers)
+LEDGER_CHECK_MANAGED=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 ```
+
+The managed check exercises worker-local inbox scanning, immutable recording selection, model routing display, private preview, browser private edit, scan policy, manual oldest-eligible selection and lease recovery. The latest managed browser pass exercised private edit with one pinned reviewer call, same run document revision 2→3, no-store identical reopen and no source writes; the other check modes are unchanged. Engine tests cover positive safe-checkpoint resume; the browser verifies unsafe-resume denial only. Drive discovery/refresh and opt-in daily discovery scheduling are covered by separate mocked Go/DB checks, not the browser check. It does not prove live validation/provider behavior, publication or full M3.
+
+`integration/run.sh demo` runs the local synthetic browser demo. It is separate from the managed editorial check.
 
 ## Try the dedicated single-slot model browser path
 
-`LEDGER_MODEL_EDITORIAL=1` on both server and worker enables the dedicated single-slot model path. It is mutually exclusive with `LEDGER_SYNTHETIC_EDITORIAL=1`, which selects the optional old fake deterministic check path.
+`LEDGER_MODEL_EDITORIAL=1` on both server and worker enables the dedicated single-slot model path. It is mutually exclusive with `LEDGER_SYNTHETIC_EDITORIAL=1`, which selects the optional old fake deterministic check path. Managed editorial additionally requires `LEDGER_MODEL_EDITORIAL=1` and `LEDGER_MANAGED_EDITORIAL=1`; see [Editorial operations](editorial.md).
 
-The worker reads worker-local owner-only `editorial-model.json` (an owner-only regular file, no symlinks) with fields `campaignId`, `slotId`, `folder`, `archivePath`, `archiveSha256`, `vaultDir`, `modelsPath`, and `mapping`. It claims only that configured campaign/slot and requires launcher approval env `LEDGER_EDITORIAL_MODEL_ENDPOINT` and `LEDGER_EDITORIAL_CREDENTIAL_ENV` (an environment variable name, never a secret). Leases renew every 5 seconds; failed renewal cancels in-flight engine work without settlement, and expired or uncertain leases are held, not replayed.
+The worker reads worker-local owner-only `editorial-model.json` (an owner-only regular file, no symlinks) with fields `campaignId`, `slotId`, `folder`, `archivePath`, `archiveSha256`, `vaultDir`, `modelsPath` and `mapping`. It claims only that configured campaign/slot and requires launcher approval env `LEDGER_EDITORIAL_MODEL_ENDPOINT` and `LEDGER_EDITORIAL_CREDENTIAL_ENV` (an environment variable name, never a secret). Leases renew every 5 seconds; failed renewal cancels in-flight engine work without settlement, and expired or uncertain leases are held, not replayed.
 
-Browser previews return all six formats bounded in memory with `Cache-Control: no-store`, a live role recheck and no server draft storage; private state and result JSON stay worker-local, with no vault write or publication. Captions may be sent to the configured model provider. This is not general upload, publication or deployment. Migration `005` extends the `editorial_run` reason constraint to allow `model_rejected` and records its checksum.
+Browser previews return all six formats bounded in memory with `Cache-Control: no-store`, a live role recheck and no server draft storage; private state and result JSON stay worker-local, with no vault write or publication. Browser private edit allows a live GM/schedule admin to change a selected document of a ready managed run: server replacement text stays only in transient process memory and is never stored in PostgreSQL, the worker owns the durable private revision and independent-review receipt in worker-local state, and uncertain/timeout outcomes are reported ambiguous without blind retry or resend; worker-local `PrivateEdit` remains a separate explicit manifest path. Captions may be sent to the configured model provider. This is not general browser media upload, publication or deployment. Migration `005` extends the `editorial_run` reason constraint to allow `model_rejected` and records its checksum.
+
+## Managed editorial setup
+
+The bounded managed M3 slice uses `LEDGER_MANAGED_EDITORIAL=1` with `LEDGER_MODEL_EDITORIAL=1` on the server and worker, a worker-local owner-only `editorial-managed.json` binding campaigns to a local inbox and/or Drive, per-campaign scan policy, and migration `006`. It requires `LEDGER_WORKER_FOLDER_ID` on the server and uses the designated worker/folder grant. The server schedules at most one oldest eligible slot per campaign and day; manual scan requests and candidate selection remain bounded. Full setup, config schema, behavior and gaps are documented in [Editorial operations](editorial.md).
 
 ## Run the explicit editorial worker
 
-`worker editorial /abs/manifest.json` is the explicit entry point for the pinned Chronicler engine. It is nonpublishing, persists private SQLite state and the new result JSON, and never writes the vault. No browser, demo or check path invokes it implicitly; normal runs call the real engine after launcher approval. `LEDGER_EDITORIAL_PREFLIGHT=1` validates the marked sandbox, private snapshot paths, hash-verified ZIP, completed session venue/timing and confirmed speaker mapping without inference (no model call or output write).
+`worker editorial /abs/manifest.json` is the explicit entry point for the pinned Chronicler engine. It is nonpublishing, persists private SQLite state and the new result JSON, and never writes the vault. It also supports the separate explicit `PrivateCaptions: true` worker-side private SRT/VTT import and optional worker-local `PrivateEdit`; neither is managed discovery, browser upload or browser editing. No browser, demo or check path invokes the manifest path implicitly; normal runs call the real engine after launcher approval. `LEDGER_EDITORIAL_PREFLIGHT=1` validates the marked sandbox, private snapshot paths, hash-verified ZIP, completed session venue/timing and confirmed speaker mapping without inference (no model call or output write).
 
 The manifest is owner-only canonical absolute strict JSON inside the sandbox (no unknown or duplicate fields) containing the exact `chronicler.Spec` fields plus required `output`: `RunID`, `CampaignID`, `Campaign`, `Folder`, `SlotID`, `Number`, `Start` (RFC3339), `DurationMinutes`, `GuildID`, `RecordingChannelID`, `Timezone`, `ArchivePath`, `ArchiveSHA256`, `StateDir`, `VaultDir`, `ModelsPath`, `ModelEndpoint`, `CredentialEnv`, `Cast` (`character`, `discordId`, `isGm`), `Mapping`, and `output`. Paths must stay symlink-free in the sandbox, the archive must pass the synthetic Craig ZIP source checks, and `output` must be a new non-overlapping result JSON path (`status`, optional `reason`, `runId`, `modelRevision`, `documents`, `events`, `receipts`, `modelReceipts`, optional `evidence`).
 
-[config/editorial-models.example.toml](../config/editorial-models.example.toml) shows configurable defaults: `writing` sol/high, `analysis_review` astra/high, enabled `[verifier]`, a local placeholder exact `/chat/completions` endpoint, bounded budgets, and source-default 0.8 creative temperature when blank (writer effort is not overridden).
+[config/editorial-models.example.toml](../config/editorial-models.example.toml) shows configurable defaults: `writing` sol/high, `analysis_review` astra/high, an empty `[verifier]` table enabling independent verification by inheriting the writing route, a local placeholder exact `/chat/completions` endpoint, bounded budgets, and source-default 0.8 creative temperature when blank (writer effort is not overridden).
 
 `LEDGER_ENV=synthetic-<lowercase>` must match the `.gm-ledger-synthetic` marker in the absolute canonical owner-only (0700) `LEDGER_SANDBOX`. A normal run requires launcher approval env `LEDGER_EDITORIAL_MODEL_ENDPOINT` and `LEDGER_EDITORIAL_CREDENTIAL_ENV` to exactly equal manifest `ModelEndpoint` and `CredentialEnv` (an environment variable name, never a secret). No credentials or real data belong here. Unknown or uncertain editorial work is held, never replayed.
 
-Recorded synthetic evidence: scripted tests exercise the actual engine against a loopback mock provider, not live model inference. `TestLedgerGenerateReachesAnalystAndDoesNotReplay` passed the single astra/high analyst request with no temperature and held no-replay on repeat; `TestLedgerGenerateCompletesSuccessFlowWithoutPublishing` passed six formats (full, snarky, limerick, dramatic, campaign so far, teaser) with review status, no publication receipts, unchanged vault, high effort, 0.8 only on creative writer/limerick calls, and no replay. Tests cover Sol exact-span correction and no replay. Detailed evidence is in the [implementation handoff](../HANDOFF.md).
+Scripted tests exercise the actual engine against a loopback mock provider, not live model inference. The [implementation handoff](../HANDOFF.md) records the synthetic model and editorial evidence; this guide does not claim live provider results or full M3 completion.
 
 ## Generate Scheduler parity vectors
 
@@ -69,7 +88,7 @@ On success it writes only the canonical JSON report to stdout. It rejects unknow
 
 ## Inspect notifications and legacy compatibility
 
-Notification execution is fake-sender-only in tests. The injected PostgreSQL notification integration test passed dispatch, independent retry, held/no resend, redaction and privacy checks. To run it, use the dedicated environment and a fresh socket-only database (the test refuses non-empty tables and verifies a Unix-only connection):
+Notification execution is fake-sender-only in tests. To run the injected PostgreSQL notification integration test, use the dedicated environment and a fresh socket-only database; the test refuses non-empty tables and verifies a Unix-only connection:
 
 ```sh
 LEDGER_NOTIFY_TEST=1 LEDGER_ENV=synthetic-notify-test LEDGER_SANDBOX=/absolute/path/to/synthetic-sandbox LEDGER_DB_USER=ledger_test go test ./internal/ledger -run TestSchedulerNotifyIntegration -count=1
@@ -79,12 +98,20 @@ The normal server's `POST /api/scheduler/notifications/dispatch` returns `503 no
 
 ## Migrations and schema upgrades
 
-Current migrations are embedded as `001.sql`–`005.sql` and applied/checksum-verified by `server migrate` on disposable synthetic databases only. Migration `005` extends the `editorial_run` reason constraint to allow `model_rejected` and records its checksum in migration metadata. Historical verification of the earlier migrations: fresh database setup and repeat runs passed, including guarded migration `004`.
+Current migrations are embedded as `001.sql`–`006.sql` and are applied and checksum-verified by `server migrate` on disposable synthetic databases only. Run `server migrate` twice to verify repeat migration behavior. Migration `005` extends the `editorial_run` reason constraint to allow `model_rejected` and records its checksum in migration metadata. Migration `006` adds `editorial_scan`, `editorial_recording`, `editorial_scan_policy` and `editorial_scan_day` for the bounded managed editorial slice.
 
-Historical verification, not a deployment or real-data migration claim: the M1→M2 Ledger schema upgrade was checked with the actual previously published M1 binary on fresh socket-only PostgreSQL 18.3. With a synthetic preexisting campaign and manual slot, M2 serve refused the old schema, two `server migrate` runs succeeded, and the original campaign owner/assigned GM, slot identity and numbered content persisted. A measured M2→M3 check on a fresh Unix-socket synthetic database ran the actual previously published M2 binary, seeded a fixture campaign and manual slot, observed M3 serve refuse the old schema, and saw two M3 `server migrate` runs leave both rows byte-identical with no editorial runs and checksum `004` recorded. These are Ledger schema checks, not legacy Scheduler data import, backup/restore, deployment, real-data migration or full M3.
+The optional managed scan schedule PostgreSQL test needs a fresh guarded synthetic database with `LEDGER_ENV=synthetic-editorial-scan-test`, `LEDGER_SANDBOX`, `LEDGER_DB_USER` and `LEDGER_EDITORIAL_SCAN_TEST=1`:
+
+```sh
+LEDGER_EDITORIAL_SCAN_TEST=1 LEDGER_ENV=synthetic-editorial-scan-test LEDGER_SANDBOX=/absolute/path/to/synthetic-sandbox LEDGER_DB_USER=ledger_test go test ./internal/ledger -run TestManagedEditorialScanScheduleIntegration -count=1
+```
+
+The [implementation handoff](../HANDOFF.md) records earlier synthetic schema checks. These are Ledger schema checks, not legacy Scheduler data import, backup/restore, deployment, real-data migration or full M3; migration `006` is not a claim of production readiness.
 
 ## Synthetic boundaries and limits
 
 The local demo uses a loopback synthetic OAuth provider, not live OAuth. Discord coverage is limited to signed synthetic `in`/`out` commands (with their options) and moderation skip/restore preview/confirm buttons; command registration and other Discord controls are unported, with no real Discord connection or delivery. Notification execution is synthetic/fake-only in tests, with no live delivery. Fake-provider checks run with synthetic data only.
 
-Typed companions are preserved; older string-only companions default to `Other`. The Scheduler importer is dry-run only and performs no actual legacy live import. It holds prep delivery and recording-cleanup-only execution for review, does not admit uncertified multipart recordings, and leaves installation-specific account/role mapping and external-consumer settings for review; it does not seed historical worker state into PostgreSQL. No automatic scan/upload, production deployment, backup restore, production data conversion, live legacy Scheduler data import, or exact Scheduler parity is claimed. The [handoff](../HANDOFF.md) records detailed evidence and remaining gaps.
+Typed companions are preserved; older string-only companions default to `Other`. The Scheduler importer is dry-run only and performs no actual legacy live import. It holds prep delivery and recording-cleanup-only execution for review, does not admit uncertified multipart recordings, and leaves installation-specific account/role mapping and external-consumer settings for review; it does not seed historical worker state into PostgreSQL.
+
+Managed editorial is a bounded local synthetic slice, not full M3. Browser private edit of ready managed runs is implemented and tested (separate from worker-local `PrivateEdit`); explicit worker-side private SRT/VTT import exists via `PrivateCaptions: true`, while managed discovery remains Craig ZIP-only; Drive supports worker-only out-of-band refresh credentials with an in-memory token cache; and opt-in daily 03:00 discovery with durable day dedupe exists. Remaining limits against written M3 are: no general browser media upload (per protocol deferral), no live validation, no browser model settings writes (approved-routing display is read-only), no evidence-management parity, and a configured text-only library (`.md`, `.markdown`, `.txt`); automatic retry/requeue of held states other than explicit safe-stop resume is not implemented. Publication and deployment are separate and excluded: no vault/inbox writes, publication approval/receipts, Discord delivery, production deployment, backup/restore or production data conversion, and no automatic production scan/publication service. The [handoff](../HANDOFF.md) records detailed evidence and remaining gaps.

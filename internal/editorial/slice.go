@@ -28,18 +28,19 @@ type CastMember struct {
 }
 
 type Input struct {
-	GMID               string       `json:"gmID"`
-	GuildID            string       `json:"guildID"`
-	RecordingChannelID string       `json:"recordingChannelID"`
-	Start              time.Time    `json:"start"`
-	DurationMinutes    int          `json:"durationMinutes"`
-	Cast               []CastMember `json:"cast"`
-	Mode               string       `json:"mode,omitempty"`
-	CampaignID         string       `json:"campaignID,omitempty"`
-	Campaign           string       `json:"campaign,omitempty"`
-	SlotID             string       `json:"slotID,omitempty"`
-	Timezone           string       `json:"timezone,omitempty"`
-	Number             int          `json:"number,omitempty"`
+	GMID               string              `json:"gmID"`
+	GuildID            string              `json:"guildID"`
+	RecordingChannelID string              `json:"recordingChannelID"`
+	Start              time.Time           `json:"start"`
+	DurationMinutes    int                 `json:"durationMinutes"`
+	Cast               []CastMember        `json:"cast"`
+	Mode               string              `json:"mode,omitempty"`
+	CampaignID         string              `json:"campaignID,omitempty"`
+	Campaign           string              `json:"campaign,omitempty"`
+	SlotID             string              `json:"slotID,omitempty"`
+	Timezone           string              `json:"timezone,omitempty"`
+	Number             int                 `json:"number,omitempty"`
+	Recording          *RecordingSelection `json:"recording,omitempty"`
 }
 
 func (in *Input) UnmarshalJSON(data []byte) error {

@@ -6,6 +6,7 @@ type Claim struct {
 	ID      string `json:"id"`
 	Attempt int64  `json:"attempt"`
 	Input   Input  `json:"input"`
+	Resume  bool   `json:"resume,omitempty"`
 }
 
 type Settlement struct {
@@ -26,5 +27,10 @@ type PreviewResult struct {
 type LeaseRenewal struct {
 	Attempt int64 `json:"attempt"`
 }
+
+const (
+	StopHeader      = "X-Ledger-Editorial-Stop"
+	StopHeaderValue = "1"
+)
 
 const PreviewJSONBytes = 512 << 10

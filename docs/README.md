@@ -11,6 +11,7 @@ Start here when working on GM Ledger.
 | [Documents](documents.md) | Existing campaign folders, bindings, compatibility and rehearsal |
 | [Server-worker protocol](protocol.md) | Transport, queue recovery, private workbench and release effects |
 | [Chronicler pipeline](chronicler.md) | Editorial behavior to preserve from acquisition through publication |
+| [Editorial operations](editorial.md) | Bounded managed M3 scan policy, worker-local recording sources, private recap preview and model routing |
 | [Migration runbook](migration.md) | Reversible milestone gates and rollback criteria |
 | [Acceptance matrix](acceptance.md) | Required evidence and regression checks per milestone |
 | [Parity inventory](parity-inventory.json) | Machine-readable pinned reference behavior inventory |

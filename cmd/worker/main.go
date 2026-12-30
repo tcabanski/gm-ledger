@@ -493,8 +493,15 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	managedEditorial, err := managedEditorialEnabled()
+	if err != nil {
+		return err
+	}
 	if editorialActive && modelEditorial {
 		return fail("config", "LEDGER_SYNTHETIC_EDITORIAL and LEDGER_MODEL_EDITORIAL are mutually exclusive")
+	}
+	if managedEditorial && !modelEditorial {
+		return fail("config", "LEDGER_MANAGED_EDITORIAL requires LEDGER_MODEL_EDITORIAL=1")
 	}
 	rootPath, err := requireEnv("LEDGER_SANDBOX")
 	if err != nil {
@@ -582,10 +589,18 @@ func run(ctx context.Context) error {
 		}
 	}
 	var modelSetup *editorialModelSetup
+	var managedSetup *managedEditorialSetup
 	if modelEditorial {
-		modelSetup, err = w.loadEditorialModelSetup()
-		if err != nil {
-			return err
+		if managedEditorial {
+			managedSetup, err = w.loadManagedEditorialSetup()
+			if err != nil {
+				return err
+			}
+		} else {
+			modelSetup, err = w.loadEditorialModelSetup()
+			if err != nil {
+				return err
+			}
 		}
 		if err := w.initModelState(); err != nil {
 			return fail("config", "model state must be an owner-only directory without links")
@@ -620,6 +635,33 @@ func run(ctx context.Context) error {
 		wg.Wait()
 	}()
 
+	var editClaims chan *editorial.EditClaim
+	if managedEditorial {
+		scanCtx, cancelScans := context.WithCancel(ctx)
+		var scanWG sync.WaitGroup
+		scanWG.Add(1)
+		go func() {
+			defer scanWG.Done()
+			w.pollManagedScans(scanCtx, managedSetup)
+		}()
+		defer func() {
+			cancelScans()
+			scanWG.Wait()
+		}()
+		editClaims = make(chan *editorial.EditClaim)
+		editCtx, cancelEdits := context.WithCancel(ctx)
+		var editWG sync.WaitGroup
+		editWG.Add(1)
+		go func() {
+			defer editWG.Done()
+			w.pollEditorialWebEdits(editCtx, managedSetup, editClaims)
+		}()
+		defer func() {
+			cancelEdits()
+			editWG.Wait()
+		}()
+	}
+
 	var modelDone chan struct{}
 	for {
 		if ctx.Err() != nil {
@@ -629,6 +671,9 @@ func run(ctx context.Context) error {
 			w.pollEditorial(ctx)
 		} else if modelEditorial {
 			w.pollEditorialPreview(ctx)
+			if managedEditorial {
+				w.pollEditorialModelView(ctx, managedSetup, nil)
+			}
 		}
 		if modelEditorial && modelDone != nil {
 			select {
@@ -637,8 +682,28 @@ func run(ctx context.Context) error {
 			default:
 			}
 		}
+		if modelEditorial && modelDone == nil && managedEditorial && editClaims != nil {
+			select {
+			case editClaim := <-editClaims:
+				done := make(chan struct{})
+				modelDone = done
+				modelWG.Add(1)
+				go func(claim *editorial.EditClaim, done chan struct{}) {
+					defer modelWG.Done()
+					defer close(done)
+					w.processEditorialWebEdit(ctx, managedSetup, claim)
+				}(editClaim, done)
+			default:
+			}
+		}
 		if modelEditorial && modelDone == nil {
-			claim, claimErr := w.claimEditorialModelJob(ctx, modelSetup)
+			var claim *editorial.Claim
+			var claimErr error
+			if managedEditorial {
+				claim, claimErr = w.claimManagedEditorialModelJob(ctx, managedSetup)
+			} else {
+				claim, claimErr = w.claimEditorialModelJob(ctx, modelSetup)
+			}
 			if claimErr != nil {
 				if ctx.Err() != nil {
 					return nil
@@ -651,7 +716,11 @@ func run(ctx context.Context) error {
 				go func(claim *editorial.Claim, done chan struct{}) {
 					defer modelWG.Done()
 					defer close(done)
-					w.processModelEditorialClaim(ctx, modelSetup, claim)
+					if managedEditorial {
+						w.processManagedModelEditorialClaim(ctx, managedSetup, claim)
+					} else {
+						w.processModelEditorialClaim(ctx, modelSetup, claim)
+					}
 				}(claim, done)
 			}
 		}

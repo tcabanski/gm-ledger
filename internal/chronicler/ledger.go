@@ -63,18 +63,23 @@ type Spec struct {
 	CredentialEnv      string
 	Cast               []Seat
 	Mapping            map[string]string
+	StrictHistory      bool
+	Library            []LedgerLibrarySource
+	StopRequested      <-chan struct{} `json:"-"`
 }
 
 type Result struct {
-	Status        string          `json:"status"`
-	Reason        string          `json:"reason,omitempty"`
-	RunID         string          `json:"runId"`
-	ModelRevision string          `json:"modelRevision"`
-	Documents     []Document      `json:"documents"`
-	Events        []Event         `json:"events"`
-	Receipts      []Receipt       `json:"receipts"`
-	ModelReceipts []UsageReceipt  `json:"modelReceipts"`
-	Evidence      json.RawMessage `json:"evidence,omitempty"`
+	Status          string          `json:"status"`
+	Reason          string          `json:"reason,omitempty"`
+	RunID           string          `json:"runId"`
+	ModelRevision   string          `json:"modelRevision"`
+	Documents       []Document      `json:"documents"`
+	Events          []Event         `json:"events"`
+	Receipts        []Receipt       `json:"receipts"`
+	ModelReceipts   []UsageReceipt  `json:"modelReceipts"`
+	Evidence        json.RawMessage `json:"evidence,omitempty"`
+	StopUncertain   bool            `json:"stopUncertain,omitempty"`
+	ResumeAvailable bool            `json:"resumeAvailable,omitempty"`
 }
 
 func validAdapterHex(value string) bool {
@@ -284,6 +289,9 @@ func validateSpec(spec Spec) error {
 		if !validAdapterLabel(voice, 200) || !validAdapterLabel(id, 64) {
 			return errors.New("invalid speaker mapping")
 		}
+	}
+	if err := validateLedgerLibrarySpec(spec); err != nil {
+		return err
 	}
 	return nil
 }
@@ -543,6 +551,10 @@ func adapterResult(a *App, run Run) (Result, error) {
 		Events:        events,
 		Receipts:      append([]Receipt{}, run.Receipts...),
 		ModelReceipts: receipts,
+		StopUncertain: run.StopUncertain,
+	}
+	if run.Status == "stopped" && run.Private && !unknownDocument(run) && a.resumable(run) {
+		result.ResumeAvailable = true
 	}
 	if run.Private {
 		if data, err := runData(run); err == nil && len(data.Evidence) > 0 {
@@ -552,8 +564,12 @@ func adapterResult(a *App, run Run) (Result, error) {
 	return result, nil
 }
 
+func adapterCampaignID(campaignID string) string {
+	return "private-linked-" + hash([]byte(campaignID))
+}
+
 func existingResult(a *App, run Run, spec Spec) (Result, error) {
-	if run.ID != spec.RunID || run.CampaignID != spec.CampaignID || run.Campaign != spec.Campaign ||
+	if run.ID != spec.RunID || run.CampaignID != adapterCampaignID(spec.CampaignID) && run.CampaignID != spec.CampaignID || run.Campaign != spec.Campaign ||
 		run.Slot != spec.SlotID || run.Number != spec.Number || !run.Private {
 		return Result{}, errors.New("run identity conflict")
 	}
@@ -585,15 +601,64 @@ func existingResult(a *App, run Run, spec Spec) (Result, error) {
 	return adapterResult(a, run)
 }
 
+func validateAdapterVenue(source Source, guild, channel string) error {
+	if source.Info.Guild.ID != guild {
+		return errors.New("recording guild mismatch")
+	}
+	if source.Info.Channel.ID != channel {
+		return errors.New("recording channel mismatch")
+	}
+	return nil
+}
+
+func validateAdapterCueStructure(source Source) error {
+	if len(source.Cues) == 0 {
+		return errors.New("no transcript cues")
+	}
+	if len(SpeakerLabels(source.Cues)) == 0 {
+		return errors.New("no speakers found")
+	}
+	seenCues := make(map[int]bool, len(source.Cues))
+	for i, cue := range source.Cues {
+		if cue.Speaker == "" {
+			return fmt.Errorf("cue %d has unknown speaker", i+1)
+		}
+		if strings.TrimSpace(cue.Text) == "" {
+			return fmt.Errorf("cue %d has empty text", i+1)
+		}
+		number, err := strconv.Atoi(cue.Number)
+		if err != nil || number <= 0 || seenCues[number] {
+			return fmt.Errorf("invalid source cue number at cue %d", i+1)
+		}
+		seenCues[number] = true
+	}
+	return nil
+}
+
+func validateAdapterTiming(source Source, start time.Time, durationMinutes int) error {
+	startDelta := source.Info.StartTime.Sub(start)
+	if startDelta < -30*time.Minute || startDelta > 30*time.Minute {
+		return errors.New("recording start outside allowed window")
+	}
+	var maxEnd time.Duration
+	for _, cue := range source.Cues {
+		if cue.End > maxEnd {
+			maxEnd = cue.End
+		}
+	}
+	duration := time.Duration(durationMinutes) * time.Minute
+	if maxEnd < duration-startDelta-90*time.Minute || maxEnd > duration-startDelta+120*time.Minute {
+		return errors.New("last cue end outside allowed window")
+	}
+	return nil
+}
+
 func validateAdapterRecording(source Source, spec Spec, mapping map[string]string) error {
 	if len(source.Cues) == 0 {
 		return errors.New("no transcript cues")
 	}
-	if source.Info.Guild.ID != spec.GuildID {
-		return errors.New("recording guild mismatch")
-	}
-	if source.Info.Channel.ID != spec.RecordingChannelID {
-		return errors.New("recording channel mismatch")
+	if err := validateAdapterVenue(source, spec.GuildID, spec.RecordingChannelID); err != nil {
+		return err
 	}
 	labels := SpeakerLabels(source.Cues)
 	if len(labels) == 0 {
@@ -612,42 +677,17 @@ func validateAdapterRecording(source Source, spec Spec, mapping map[string]strin
 			return errors.New("speaker mapping conflicts with track match")
 		}
 	}
-	seenCues := make(map[int]bool, len(source.Cues))
-	for i, cue := range source.Cues {
-		if cue.Speaker == "" {
-			return fmt.Errorf("cue %d has unknown speaker", i+1)
-		}
-		if strings.TrimSpace(cue.Text) == "" {
-			return fmt.Errorf("cue %d has empty text", i+1)
-		}
-		number, err := strconv.Atoi(cue.Number)
-		if err != nil || number <= 0 || seenCues[number] {
-			return fmt.Errorf("invalid source cue number at cue %d", i+1)
-		}
-		seenCues[number] = true
+	if err := validateAdapterCueStructure(source); err != nil {
+		return err
 	}
-	startDelta := source.Info.StartTime.Sub(spec.Start)
-	if startDelta < -30*time.Minute || startDelta > 30*time.Minute {
-		return errors.New("recording start outside allowed window")
-	}
-	var maxEnd time.Duration
-	for _, cue := range source.Cues {
-		if cue.End > maxEnd {
-			maxEnd = cue.End
-		}
-	}
-	duration := time.Duration(spec.DurationMinutes) * time.Minute
-	if maxEnd < duration-startDelta-90*time.Minute || maxEnd > duration-startDelta+120*time.Minute {
-		return errors.New("last cue end outside allowed window")
-	}
-	return nil
+	return validateAdapterTiming(source, spec.Start, spec.DurationMinutes)
 }
 
 func adapterRun(spec Spec, source Source) Run {
 	return Run{
 		ID:         spec.RunID,
 		Campaign:   spec.Campaign,
-		CampaignID: spec.CampaignID,
+		CampaignID: adapterCampaignID(spec.CampaignID),
 		Slot:       spec.SlotID,
 		Date:       spec.Start.UTC().Format("2006-01-02"),
 		Number:     spec.Number,
@@ -771,6 +811,11 @@ func Generate(ctx context.Context, spec Spec) (Result, error) {
 	if err := app.vaultContext(&data); err != nil {
 		return Result{}, errors.New("vault context unavailable")
 	}
+	if spec.StrictHistory {
+		if err := applyStrictHistory(&data, spec.Number); err != nil {
+			return Result{}, err
+		}
+	}
 	setData(&run, data)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -790,6 +835,9 @@ func Generate(ctx context.Context, spec Spec) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
+	if err := indexLedgerLibrary(ctx, app, spec); err != nil {
+		return Result{}, err
+	}
 	if err := app.save(&run, "import", "Private source staged; speaker mapping confirmed"); err != nil {
 		return Result{}, errors.New("private run could not be saved")
 	}
@@ -807,22 +855,10 @@ func Generate(ctx context.Context, spec Spec) (Result, error) {
 		_ = app.save(&run, "attention", run.Reason)
 		return Result{}, err
 	}
-	if err := app.generate(&run); err != nil {
-		if run.Status != "interrupted" {
-			run.Status = "held"
-		}
-		run.Reason = "Editorial generation did not complete; review private checkpoint"
-		if unknownDocument(run) || unknownReceipt(run) {
-			run.Status = "interrupted"
-			run.Reason = "Editorial work requires reconciliation after an uncertain operation"
-		}
-		_ = app.save(&run, "attention", run.Reason)
-		result, resultErr := adapterResult(app, run)
-		if resultErr != nil {
-			return Result{}, errors.New("editorial generation did not complete")
-		}
-		return result, errors.New("editorial generation did not complete")
-	}
+	watch := startStopWatch(app, run.ID, spec.StopRequested)
+	defer watch.finish()
+	genErr := app.generate(&run)
+	stopRequested := watch.finish()
 	if err := ctx.Err(); err != nil {
 		if persisted, loadErr := app.load(run.ID); loadErr == nil {
 			run = persisted
@@ -840,6 +876,25 @@ func Generate(ctx context.Context, spec Spec) (Result, error) {
 			return Result{}, errors.New("editorial generation cancelled")
 		}
 		return result, errors.New("editorial generation cancelled")
+	}
+	if result, stopped, err := finishStoppedRun(app, &run, stopRequested, genErr); stopped {
+		return result, err
+	}
+	if genErr != nil {
+		if run.Status != "interrupted" {
+			run.Status = "held"
+		}
+		run.Reason = "Editorial generation did not complete; review private checkpoint"
+		if unknownDocument(run) || unknownReceipt(run) {
+			run.Status = "interrupted"
+			run.Reason = "Editorial work requires reconciliation after an uncertain operation"
+		}
+		_ = app.save(&run, "attention", run.Reason)
+		result, resultErr := adapterResult(app, run)
+		if resultErr != nil {
+			return Result{}, errors.New("editorial generation did not complete")
+		}
+		return result, errors.New("editorial generation did not complete")
 	}
 	refreshStatus(&run)
 	if err := app.save(&run, "checkpoint", run.Reason); err != nil {

@@ -23,17 +23,20 @@ import (
 const maxJSONBytes = 16 << 10
 
 type App struct {
-	Store            *Store
-	Origin, Provider string
-	WorkerFolderID   string
-	Assets           fs.FS
-	DiscordPublicKey string
-	DiscordAppID     string
-	Notify           NotificationSender
-	Editorial        bool
-	EditorialModel   bool
-	ModelEditorial   bool
-	editorialRelay   *editorialRelay
+	Store                   *Store
+	Origin, Provider        string
+	WorkerFolderID          string
+	Assets                  fs.FS
+	DiscordPublicKey        string
+	DiscordAppID            string
+	Notify                  NotificationSender
+	Editorial               bool
+	EditorialModel          bool
+	ModelEditorial          bool
+	ManagedEditorial        bool
+	editorialRelay          *editorialRelay
+	editorialModelViewRelay *editorialModelViewRelay
+	editorialEditRelay      *editorialEditRelay
 }
 
 func (a App) editorialModelMode() bool {
@@ -43,6 +46,9 @@ func (a App) editorialModelMode() bool {
 func (a *App) Handler() (http.Handler, error) {
 	if a == nil || a.Store == nil {
 		return nil, errors.New("ledger: app store is required")
+	}
+	if a.ManagedEditorial && !a.editorialModelMode() {
+		return nil, errors.New("ledger: managed editorial requires model editorial")
 	}
 	if a.Assets == nil {
 		return nil, errors.New("ledger: web assets are required")
@@ -110,6 +116,14 @@ func (a *App) Handler() (http.Handler, error) {
 	if app.Editorial || app.editorialModelMode() {
 		app.editorialRelay = newEditorialRelay()
 		app.mountEditorialQueue(mux)
+		if app.ManagedEditorial {
+			app.editorialModelViewRelay = newEditorialModelViewRelay()
+			app.editorialEditRelay = newEditorialEditRelay()
+			app.mountEditorialModelView(mux)
+			app.mountEditorialEdit(mux)
+			app.mountManagedScan(mux)
+			app.mountManagedScanSchedule(mux)
+		}
 		mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/preview", app.previewEditorial)
 		mux.HandleFunc("POST /api/worker/v1/editorial/preview/claim", app.claimEditorialPreview)
 		mux.HandleFunc("POST /api/worker/v1/editorial/preview/{request}", app.settleEditorialPreview)
@@ -202,7 +216,11 @@ func guard(next http.Handler, host string) http.Handler {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
+	return readJSONLimit(w, r, dst, maxJSONBytes)
+}
+
+func readJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {

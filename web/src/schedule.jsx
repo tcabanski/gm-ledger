@@ -9,6 +9,7 @@ import {
 } from './schedule-actions.jsx';
 import ScheduleConfigure from './schedule-configure.jsx';
 import SlotAttendance from './schedule-attendance.jsx';
+import { EditorialPanel } from './editorial.jsx';
 
 class ScheduleApiError extends Error {
   constructor(status, code) {
@@ -174,6 +175,17 @@ function sortSlots(slots) {
   });
 }
 
+function completedRecapSlot(slot, now = Date.now()) {
+  if (!slot || slot.number === null || slot.number === undefined) return false;
+  if (slot.skipped || slot.cancelled) return false;
+  if (typeof slot.start !== 'string' || !slot.start) return false;
+  if (slot.duration === null || slot.duration === undefined) return false;
+  const start = Date.parse(slot.start);
+  const duration = Number(slot.duration);
+  if (Number.isNaN(start) || !Number.isFinite(duration) || duration < 0) return false;
+  return start + duration * 60 * 1000 < now;
+}
+
 function ScheduleRows({ rows, view, viewerTz, slotActions }) {
   return (
     <ol
@@ -251,6 +263,7 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
   const [showSkipped, setShowSkipped] = useState(initialQuery.skipped);
   const [showPaused, setShowPaused] = useState(initialQuery.paused);
   const [showSetup, setShowSetup] = useState(initialQuery.setup);
+  const [openRecapSlotId, setOpenRecapSlotId] = useState(null);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -318,6 +331,10 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
       ? campaignsState.campaigns.find((campaign) => campaign.id === campaignId) || null
       : null;
   const selectedId = selected ? selected.id : null;
+
+  useEffect(() => {
+    setOpenRecapSlotId(null);
+  }, [selectedId]);
 
   const patchCampaign = useCallback((patch) => {
     if (!patch || typeof patch.id !== 'string') return;
@@ -655,6 +672,38 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
                         onRevision={updateRevision}
                         onReloadLatest={reloadSelected}
                       />
+                      {canEditSelected && completedRecapSlot(slot) && (
+                        <>
+                          <button
+                            type="button"
+                            aria-expanded={openRecapSlotId === slot.id}
+                            aria-controls={`schedule-recap-${slot.id}`}
+                            onClick={() =>
+                              setOpenRecapSlotId((current) =>
+                                current === slot.id ? null : slot.id,
+                              )
+                            }
+                          >
+                            Private recap
+                          </button>
+                          {openRecapSlotId === slot.id && (
+                            <div
+                              id={`schedule-recap-${slot.id}`}
+                              className="schedule-slot-actions"
+                              style={{ minWidth: 0 }}
+                            >
+                              <EditorialPanel
+                                key={`${selected.id}:${slot.id}`}
+                                campaign={{ ...selected, slot }}
+                                csrf={csrf}
+                                onUnauthorized={onUnauthorized}
+                                onRevision={updateRevision}
+                                managedOnly
+                              />
+                            </div>
+                          )}
+                        </>
+                      )}
                     </>
                   )}
                 />

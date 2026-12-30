@@ -93,6 +93,23 @@ func run(ctx context.Context, cmd string) error {
 	if editorialSetting == "1" && modelEditorialSetting == "1" {
 		return fail("config", "LEDGER_SYNTHETIC_EDITORIAL and LEDGER_MODEL_EDITORIAL are mutually exclusive")
 	}
+	managedEditorialSetting := os.Getenv("LEDGER_MANAGED_EDITORIAL")
+	if managedEditorialSetting != "" && managedEditorialSetting != "1" {
+		return fail("config", "LEDGER_MANAGED_EDITORIAL must be 1 when set")
+	}
+	if managedEditorialSetting == "1" && modelEditorialSetting != "1" {
+		return fail("config", "LEDGER_MANAGED_EDITORIAL requires LEDGER_MODEL_EDITORIAL=1")
+	}
+	scanZone := os.Getenv("LEDGER_EDITORIAL_SCAN_TZ")
+	if scanZone == "" {
+		scanZone = "UTC"
+	}
+	if scanZone == "Local" {
+		return fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
+	}
+	if _, err := time.LoadLocation(scanZone); err != nil {
+		return fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
+	}
 
 	if cmd == "migrate" {
 		store, err := ledger.Open(ctx, root, environment, role, true)
@@ -144,6 +161,9 @@ func run(ctx context.Context, cmd string) error {
 	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
 		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
 	}
+	if managedEditorialSetting == "1" && workerFolderID == "" {
+		return fail("config", "LEDGER_WORKER_FOLDER_ID is required with LEDGER_MANAGED_EDITORIAL")
+	}
 
 	store, err := ledger.Open(ctx, root, environment, role, false)
 	if err != nil {
@@ -159,6 +179,7 @@ func run(ctx context.Context, cmd string) error {
 		Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets,
 		Editorial:        editorialSetting == "1" || modelEditorialSetting == "1",
 		EditorialModel:   modelEditorialSetting == "1",
+		ManagedEditorial: managedEditorialSetting == "1",
 		DiscordPublicKey: os.Getenv("LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY"),
 		DiscordAppID:     os.Getenv("LEDGER_DISCORD_SYNTHETIC_APP_ID"),
 	}
@@ -169,6 +190,11 @@ func run(ctx context.Context, cmd string) error {
 
 	if err := app.RunSchedulerTick(ctx, time.Now().UTC()); err != nil {
 		log.Printf("server: scheduler tick: %v", err)
+	}
+	if managedEditorialSetting == "1" {
+		if err := app.RunManagedEditorialScanTick(ctx, time.Now().UTC(), scanZone); err != nil {
+			log.Printf("server: managed editorial scan tick: %v", err)
+		}
 	}
 	if err := app.MaterializeSchedulerNotifications(ctx, time.Now().UTC()); err != nil {
 		log.Printf("server: scheduler notification tick: %v", err)
@@ -188,6 +214,11 @@ func run(ctx context.Context, cmd string) error {
 			case <-ticker.C:
 				if err := app.RunSchedulerTick(tickCtx, time.Now().UTC()); err != nil {
 					log.Printf("server: scheduler tick: %v", err)
+				}
+				if managedEditorialSetting == "1" {
+					if err := app.RunManagedEditorialScanTick(tickCtx, time.Now().UTC(), scanZone); err != nil {
+						log.Printf("server: managed editorial scan tick: %v", err)
+					}
 				}
 			case <-notificationTicker.C:
 				if err := app.MaterializeSchedulerNotifications(tickCtx, time.Now().UTC()); err != nil {

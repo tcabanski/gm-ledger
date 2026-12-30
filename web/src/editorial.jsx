@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { EditorialEdit } from './editorial-edit.jsx';
+import { EditorialIntake } from './editorial-intake.jsx';
+import { EditorialModelView } from './editorial-model-view.jsx';
+import { EditorialScanPolicy } from './editorial-scan-policy.jsx';
 
 class EditorialError extends Error {
   constructor(status, code) {
@@ -15,6 +19,7 @@ const STATUS_LABELS = {
   none: 'Not queued',
   queued: 'Queued',
   running: 'Running',
+  stopping: 'Stopping',
   ready: 'Ready',
   held: 'Held',
 };
@@ -32,8 +37,9 @@ const PREVIEW_KINDS = [
 const PREVIEW_STATES = new Set(['accepted', 'accepted with warnings', 'held']);
 const REVIEW_VERDICTS = new Set(['clean', 'suggestion', 'minor', 'major', 'critical', 'hold']);
 
-async function editorialRequest(path, { method = 'GET', csrf, revision, signal, mode } = {}) {
+async function editorialRequest(path, { method = 'GET', csrf, revision, signal, mode, body } = {}) {
   const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (csrf) headers['X-CSRF-Token'] = csrf;
   if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
   if (method === 'POST' && mode === 'model') headers['X-Ledger-Editorial-Mode'] = 'model';
@@ -43,6 +49,7 @@ async function editorialRequest(path, { method = 'GET', csrf, revision, signal, 
     signal,
     credentials: 'same-origin',
     cache: 'no-store',
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   let data = null;
   const text = await response.text();
@@ -69,7 +76,23 @@ function normalizeView(data, fallbackMode = '') {
     status: typeof data?.status === 'string' ? data.status : 'none',
     reason: typeof data?.reason === 'string' ? data.reason : '',
     mode: rawMode === 'model' ? 'model' : rawMode === undefined ? fallbackMode : '',
+    managed: data?.managed === true,
+    stopRequested: data?.stopRequested === true,
+    resumeRequested: data?.resumeRequested === true,
+    resumeCheckpoint: data?.resumeCheckpoint === true,
+    attempt: Number.isInteger(data?.attempt) && data.attempt > 0 ? data.attempt : 0,
   };
+}
+
+function activeEditorialStatus(view) {
+  return (
+    view?.status === 'queued' ||
+    view?.status === 'running' ||
+    view?.status === 'stopping' ||
+    (view?.status === 'held' &&
+      view?.resumeCheckpoint === true &&
+      view?.resumeRequested === true)
+  );
 }
 
 function normalizeReview(review) {
@@ -168,6 +191,9 @@ function editorialErrorMessage(err, preview) {
   if (err.code === 'invalid_preview') {
     return 'The private recap preview was invalid. Try again.';
   }
+  if (err.code === 'recording_conflict') {
+    return 'That recording was already used. Refresh the recordings and confirm again.';
+  }
   if (err.status === 409) {
     return 'That change conflicts with the saved campaign. Reload the latest campaign before trying again.';
   }
@@ -175,8 +201,17 @@ function editorialErrorMessage(err, preview) {
   return `The private editorial request failed (${err.status}). Try again.`;
 }
 
-function heldReason(reason) {
+function heldReason(reason, managed = false, resumeCheckpoint = false) {
+  if (reason === 'stopped') {
+    if (resumeCheckpoint) {
+      return 'Stopped: the run was stopped at your request. No publication occurred. An in-flight model call may have finished before the run stopped; check the worker, then resume explicitly from the saved checkpoint. The run will not resume automatically.';
+    }
+    return 'Stopped: the run was stopped at your request. No publication occurred. An in-flight model call may have finished before the run stopped; stopped recaps do not resume automatically and cannot be requeued in this slice.';
+  }
   if (reason === 'source_rejected') {
+    if (managed) {
+      return 'Held: source rejected. The worker rejected the recording. No publication occurred. Check the recording and worker, then reload the latest campaign. Held recaps cannot be requeued in this slice.';
+    }
     return 'Held: source rejected. The worker rejected Private Recap Fixture.zip. No publication occurred. Check the staged fixture and worker, then reload the latest campaign. Held recaps cannot be requeued in this slice.';
   }
   if (reason === 'uncertain') {
@@ -188,7 +223,14 @@ function heldReason(reason) {
   return 'Held: the run could not finish safely. No publication occurred. Reload the latest campaign. Held recaps cannot be requeued in this slice.';
 }
 
-export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
+export function EditorialPanel({
+  campaign,
+  csrf,
+  onUnauthorized,
+  onRevision,
+  managedOnly = false,
+  showScanPolicy = true,
+}) {
   const campaignId = campaign?.id || '';
   const slotId = campaign?.slot?.id || '';
   const revision = campaign?.revision;
@@ -196,12 +238,27 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
     campaignId && slotId
       ? `/api/campaigns/${encodeURIComponent(campaignId)}/slots/${encodeURIComponent(slotId)}/editorial`
       : '';
+  const [canonicalRevision, setCanonicalRevision] = useState(revision);
+  const handleRevision = useCallback(
+    (nextRevision) => {
+      if (typeof nextRevision !== 'number') return;
+      setCanonicalRevision(nextRevision);
+      if (typeof onRevision === 'function') onRevision(nextRevision);
+    },
+    [onRevision],
+  );
+
+  useEffect(() => {
+    setCanonicalRevision(revision);
+  }, [revision]);
 
   const [hidden, setHidden] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [status, setStatus] = useState(null);
   const [queueing, setQueueing] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [actionError, setActionError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [preview, setPreview] = useState(null);
@@ -209,6 +266,10 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [reloadToken, setReloadToken] = useState(0);
+  const [selection, setSelection] = useState(null);
+  const [modelRoutingOpen, setModelRoutingOpen] = useState(false);
+  const [intakeReset, setIntakeReset] = useState(0);
+  const [actionReload, setActionReload] = useState(false);
   const actionControllers = useRef(new Set());
   const previewController = useRef(null);
   const previewHeadingRef = useRef(null);
@@ -261,12 +322,17 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
     setLoadError('');
     setStatus(null);
     setQueueing(false);
+    setStopping(false);
+    setResuming(false);
     setActionError('');
     setRefreshError('');
     setPreview(null);
     setSelectedIndex(0);
     setPreviewing(false);
     setPreviewError('');
+    setSelection(null);
+    setModelRoutingOpen(false);
+    setActionReload(false);
 
     editorialRequest(base, { signal: controller.signal })
       .then((data) => {
@@ -295,7 +361,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
     };
   }, [base, revision, reloadToken, onUnauthorized]);
 
-  const activeStatus = status?.status === 'queued' || status?.status === 'running';
+  const activeStatus = activeEditorialStatus(status);
   const statusMode = status?.mode || '';
   useEffect(() => {
     if (!loaded || hidden || loadError || !activeStatus || !base) return undefined;
@@ -316,7 +382,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
         const next = normalizeView(data, statusMode);
         setRefreshError('');
         setStatus(next);
-        if (next.status !== 'queued' && next.status !== 'running') {
+        if (!activeEditorialStatus(next)) {
           clearDraft();
           return;
         }
@@ -374,6 +440,8 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
       clearPreview();
       abortActions();
       setQueueing(false);
+      setStopping(false);
+      setResuming(false);
       setReloadToken((value) => value + 1);
     }
     function handlePageHide() {
@@ -394,19 +462,90 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
 
   async function queueRecap() {
     if (!base || queueing) return;
+    const managed = status?.managed === true;
+    if (managed && !selection) return;
     abortActions();
     const controller = beginAction();
     setQueueing(true);
     setActionError('');
+    setActionReload(false);
     setRefreshError('');
     clearDraft();
     try {
+      const body =
+        managed && selection
+          ? {
+              digest: selection.digest,
+              identity: selection.identity,
+              mapping: selection.mapping,
+            }
+          : undefined;
       const data = await editorialRequest(base, {
         method: 'POST',
         csrf,
-        revision,
+        revision: canonicalRevision,
         signal: controller.signal,
-        mode: statusMode === 'model' ? 'model' : undefined,
+        mode: managed || statusMode === 'model' ? 'model' : undefined,
+        body,
+      });
+      if (controller.signal.aborted) return;
+      setSelection(null);
+      setStatus(normalizeView(data, statusMode));
+      setLoaded(true);
+      setLoadError('');
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      if (err instanceof EditorialError && err.status === 401) {
+        clearDraft();
+        onUnauthorized();
+        return;
+      }
+      if (err instanceof EditorialError && (err.status === 403 || err.status === 404)) {
+        clearDraft();
+      }
+      if (
+        managed &&
+        err instanceof EditorialError &&
+        (err.status === 409 ||
+          err.code === 'stale_revision' ||
+          err.code === 'invalid_if_match' ||
+          err.code === 'state_unavailable' ||
+          err.code === 'recording_conflict' ||
+          err.code === 'conflict')
+      ) {
+        setSelection(null);
+        setIntakeReset((value) => value + 1);
+      }
+      setActionReload(
+        managed &&
+          err instanceof EditorialError &&
+          (err.code === 'stale_revision' ||
+            err.code === 'invalid_if_match' ||
+            err.code === 'state_unavailable' ||
+            err.code === 'conflict' ||
+            (err.status === 409 && err.code !== 'recording_conflict')),
+      );
+      setActionError(editorialErrorMessage(err, false));
+    } finally {
+      actionControllers.current.delete(controller);
+      if (!controller.signal.aborted) setQueueing(false);
+    }
+  }
+
+  async function stopRecap() {
+    if (!base || stopping || status?.managed !== true) return;
+    abortActions();
+    const controller = beginAction();
+    setStopping(true);
+    setActionError('');
+    setActionReload(false);
+    setRefreshError('');
+    try {
+      const data = await editorialRequest(`${base}/stop`, {
+        method: 'POST',
+        csrf,
+        revision: canonicalRevision,
+        signal: controller.signal,
       });
       if (controller.signal.aborted) return;
       setStatus(normalizeView(data, statusMode));
@@ -422,10 +561,78 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
       if (err instanceof EditorialError && (err.status === 403 || err.status === 404)) {
         clearDraft();
       }
+      setActionReload(
+        err instanceof EditorialError &&
+          (err.code === 'stale_revision' ||
+            err.code === 'invalid_if_match' ||
+            err.code === 'state_unavailable' ||
+            err.code === 'conflict'),
+      );
       setActionError(editorialErrorMessage(err, false));
     } finally {
       actionControllers.current.delete(controller);
-      if (!controller.signal.aborted) setQueueing(false);
+      if (!controller.signal.aborted) setStopping(false);
+    }
+  }
+
+  async function resumeRecap() {
+    if (
+      !base ||
+      resuming ||
+      status?.managed !== true ||
+      status?.status !== 'held' ||
+      status?.reason !== 'stopped' ||
+      status?.resumeCheckpoint !== true ||
+      status?.resumeRequested === true ||
+      status?.attempt < 1
+    ) {
+      return;
+    }
+    abortActions();
+    const controller = beginAction();
+    setResuming(true);
+    setActionError('');
+    setActionReload(false);
+    setRefreshError('');
+    clearDraft();
+    try {
+      const data = await editorialRequest(`${base}/resume`, {
+        method: 'POST',
+        csrf,
+        revision: canonicalRevision,
+        signal: controller.signal,
+        body: { attempt: status.attempt },
+      });
+      if (controller.signal.aborted) return;
+      setStatus(normalizeView(data, statusMode));
+      setLoaded(true);
+      setLoadError('');
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      setStatus((previous) =>
+        previous ? { ...previous, resumeCheckpoint: false } : previous,
+      );
+      if (err instanceof EditorialError && err.status === 401) {
+        clearDraft();
+        onUnauthorized();
+        return;
+      }
+      if (err instanceof EditorialError && (err.status === 403 || err.status === 404)) {
+        clearDraft();
+      }
+      setActionReload(
+        err instanceof EditorialError &&
+          (err.status === 409 ||
+            err.code === 'stale_revision' ||
+            err.code === 'stale_generation' ||
+            err.code === 'invalid_if_match' ||
+            err.code === 'state_unavailable' ||
+            err.code === 'conflict'),
+      );
+      setActionError(editorialErrorMessage(err, false));
+    } finally {
+      actionControllers.current.delete(controller);
+      if (!controller.signal.aborted) setResuming(false);
     }
   }
 
@@ -470,6 +677,50 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
     }
   }
 
+  async function refreshPreview(kind) {
+    if (!base) return null;
+    abortPreview();
+    const controller = new AbortController();
+    previewController.current = controller;
+    setPreviewing(true);
+    try {
+      const data = await editorialRequest(`${base}/preview`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || previewController.current !== controller) return null;
+      const nextPreview = normalizePreview(data);
+      const wanted = typeof kind === 'string' ? kind.toLowerCase() : '';
+      const index = nextPreview.documents.findIndex(
+        (document) => document.kind.toLowerCase() === wanted,
+      );
+      const selected = index >= 0 ? index : 0;
+      setPreview(nextPreview);
+      setSelectedIndex(selected);
+      setPreviewError('');
+      return nextPreview.documents[selected] || null;
+    } catch (err) {
+      if (
+        err?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        previewController.current !== controller
+      ) {
+        return null;
+      }
+      if (err instanceof EditorialError && err.status === 401) {
+        setPreviewError('');
+        onUnauthorized();
+        return null;
+      }
+      setPreviewError(editorialErrorMessage(err, true));
+      return null;
+    } finally {
+      if (previewController.current === controller) {
+        previewController.current = null;
+        setPreviewing(false);
+      }
+    }
+  }
+
   function hideRecap() {
     clearDraft();
   }
@@ -478,17 +729,29 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
 
   const statusValue = status?.status || 'none';
   const modelMode = status?.mode === 'model';
+  const managed = status?.managed === true;
+  const stopRequested = status?.stopRequested === true;
+  const resumeCheckpoint = status?.resumeCheckpoint === true;
+  const resumeRequested = status?.resumeRequested === true;
+  const stoppingActive =
+    statusValue === 'stopping' ||
+    ((statusValue === 'queued' || statusValue === 'running') && stopRequested);
+  if (managedOnly && loaded && !loadError && !managed) return null;
   const selectedDocument = preview?.documents?.[selectedIndex] || preview?.documents?.[0] || null;
   const findings = selectedDocument?.review?.findings || [];
 
   return (
     <section aria-labelledby="editorial-heading" className="editorial">
       <h2 id="editorial-heading">Private editorial</h2>
-      <p className="hint">
-        {modelMode
-          ? 'Private recap uses the configured model. Captions may be sent to the model provider and model quota may be used. No publication occurs.'
-          : "Private recap fixture: staged 'Private Recap Fixture.zip', simulated provider, no publication."}
-      </p>
+      {(!managedOnly || managed) && (
+        <p className="hint">
+          {managed
+            ? 'Managed private recap uses the configured model. Captions may be sent to the model provider and model quota may be used. Files stay in the worker inbox; no publication occurs.'
+            : modelMode
+              ? 'Private recap uses the configured model. Captions may be sent to the model provider and model quota may be used. No publication occurs.'
+              : "Private recap fixture: staged 'Private Recap Fixture.zip', simulated provider, no publication."}
+        </p>
+      )}
 
       {!loaded && !loadError && <p role="status">Loading private editorial…</p>}
 
@@ -504,14 +767,25 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
       {loaded && !loadError && (
         <>
           <p className="editorial-status" role="status">
-            Status: <strong>{STATUS_LABELS[statusValue] || statusValue}</strong>
+            Status:{' '}
+            <strong>
+              {stoppingActive ? STATUS_LABELS.stopping : STATUS_LABELS[statusValue] || statusValue}
+            </strong>
           </p>
 
-          {actionError && (
-            <p role="alert" className="error">
-              {actionError}
-            </p>
-          )}
+          {actionError &&
+            (actionReload ? (
+              <div role="alert" className="error">
+                <p>{actionError}</p>
+                <button type="button" onClick={() => window.location.reload()}>
+                  Reload latest campaign
+                </button>
+              </div>
+            ) : (
+              <p role="alert" className="error">
+                {actionError}
+              </p>
+            ))}
 
           {refreshError && (
             <p role="alert" className="error">
@@ -519,27 +793,70 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
             </p>
           )}
 
-          {statusValue === 'none' && (
+          {statusValue === 'none' && (!managedOnly || managed) && (
             <>
-              <p className="hint">No private recap has been queued for this completed session.</p>
-              <button type="button" onClick={queueRecap} disabled={queueing}>
-                {queueing ? 'Queueing…' : 'Queue private recap'}
-              </button>
+              {managed ? (
+                <>
+                  <EditorialIntake
+                    base={base}
+                    campaignId={campaignId}
+                    revision={canonicalRevision}
+                    csrf={csrf}
+                    onUnauthorized={onUnauthorized}
+                    onSelectionChange={setSelection}
+                    resetToken={intakeReset}
+                  />
+                  {!selection && (
+                    <p className="hint">
+                      Confirm a recording and its speaker matches before queueing the private recap.
+                    </p>
+                  )}
+                  <button type="button" onClick={queueRecap} disabled={queueing || !selection}>
+                    {queueing ? 'Queueing…' : 'Queue private recap'}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="hint">
+                    No private recap has been queued for this completed session.
+                  </p>
+                  <button type="button" onClick={queueRecap} disabled={queueing}>
+                    {queueing ? 'Queueing…' : 'Queue private recap'}
+                  </button>
+                </>
+              )}
             </>
           )}
 
-          {statusValue === 'queued' && (
+          {statusValue === 'queued' && !stoppingActive && (
             <p className="hint">
               Queued. Work waits safely while the worker is offline and starts when the worker
               reconnects.
             </p>
           )}
 
-          {statusValue === 'running' && (
+          {statusValue === 'running' && !stoppingActive && (
             <p className="hint">
               {modelMode
                 ? 'Running on the worker with the configured model. No publication occurs.'
                 : 'Running on the worker with the simulated provider. No publication occurs.'}
+            </p>
+          )}
+
+          {managed && (statusValue === 'queued' || statusValue === 'running') && (
+            <button
+              type="button"
+              onClick={stopRecap}
+              disabled={stopping || stopRequested}
+            >
+              Stop processing
+            </button>
+          )}
+
+          {managed && stoppingActive && (
+            <p className="hint" role="status">
+              Stopping: stop is cooperative, so an in-flight model call may finish before the run
+              stops. The run will not resume automatically.
             </p>
           )}
 
@@ -614,6 +931,17 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
                     </ul>
                   )}
                   <div className="editorial-draft">{selectedDocument.draft}</div>
+                  {managed && !preview.legacy && selectedDocument.kind && (
+                    <EditorialEdit
+                      key={`${base}:${selectedDocument.kind}`}
+                      base={base}
+                      csrf={csrf}
+                      campaignRevision={canonicalRevision}
+                      document={selectedDocument}
+                      onUnauthorized={onUnauthorized}
+                      onReopen={refreshPreview}
+                    />
+                  )}
                 </div>
               )}
               {preview ? (
@@ -630,8 +958,53 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
 
           {statusValue === 'held' && (
             <div role="alert" className="error">
-              <p>{heldReason(status?.reason)}</p>
+              <p>{heldReason(status?.reason, managed, resumeCheckpoint)}</p>
             </div>
+          )}
+
+          {managed &&
+            statusValue === 'held' &&
+            status?.reason === 'stopped' &&
+            resumeCheckpoint &&
+            !resumeRequested && (
+              <button type="button" onClick={resumeRecap} disabled={resuming}>
+                {resuming ? 'Resuming…' : 'Resume processing'}
+              </button>
+            )}
+
+          {managed &&
+            statusValue === 'held' &&
+            status?.reason === 'stopped' &&
+            resumeCheckpoint &&
+            resumeRequested && (
+              <p className="hint" role="status">
+                Resume requested. The worker will continue from the saved checkpoint.
+              </p>
+            )}
+
+          {managed && (
+            <>
+              {showScanPolicy && (
+                <EditorialScanPolicy
+                  campaignId={campaignId}
+                  campaign={campaign}
+                  revision={revision}
+                  csrf={csrf}
+                  onUnauthorized={onUnauthorized}
+                  onRevision={handleRevision}
+                />
+              )}
+              <button
+                type="button"
+                aria-expanded={modelRoutingOpen}
+                onClick={() => setModelRoutingOpen((open) => !open)}
+              >
+                {modelRoutingOpen ? 'Hide approved model routing' : 'Show approved model routing'}
+              </button>
+              {modelRoutingOpen && (
+                <EditorialModelView campaign={campaign} onUnauthorized={onUnauthorized} />
+              )}
+            </>
           )}
         </>
       )}

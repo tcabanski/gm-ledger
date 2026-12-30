@@ -46,7 +46,11 @@ async function startServer() {
   const child = launch(cfg.serverBin, ['serve']); await waitHealthy(`${cfg.origin}/health`, child, 'server health'); return child;
 }
 async function api(ctx, pathname, options = {}) {
-  const res = await ctx.request.fetch(`${cfg.origin}${pathname}`, { failOnStatusCode: false, maxRedirects: 0, ...options });
+  const { body, ...rest } = options;
+  const res = await ctx.request.fetch(`${cfg.origin}${pathname}`, {
+    failOnStatusCode: false, maxRedirects: 0, ...rest,
+    ...(body === undefined ? {} : { data: body }),
+  });
   return { status: res.status(), body: await res.json().catch(() => null) };
 }
 function psql(sql) {
@@ -58,33 +62,103 @@ function findChrome() {
   const found = paths.find((p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } });
   assert(found, 'no Chromium executable found; set CHROME_BIN'); return found;
 }
-async function main() {
-  const campaignId = 'model-campaign', slotId = 'model-slot';
-  const eq = `/api/campaigns/${campaignId}/slots/${slotId}/editorial`, previewUrl = `${cfg.origin}${eq}/preview`;
-  const modelDir = path.join(cfg.sandbox, 'model'), vaultDir = path.join(modelDir, 'vault');
-  fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 }); fs.chmodSync(modelDir, 0o700); fs.chmodSync(vaultDir, 0o700); fs.writeFileSync(path.join(vaultDir, 'Glossary.md'), '# Glossary\n\nSynthetic lantern.\n', { mode: 0o600 });
-  const zipRel = 'model/session.zip', zipAbs = path.join(cfg.sandbox, zipRel);
-  const made = spawnSync('python3', [path.join(here, 'model-fixture.py'), zipAbs], { encoding: 'utf8' });
-  assert(made.status === 0, `model-fixture.py failed: ${made.stderr}`);
-  const modelPort = Number(new URL(cfg.provider).port) + 1, endpoint = `http://127.0.0.1:${modelPort}/v1/chat/completions`, modelsRel = 'model/models.toml';
-  const toml = ['timeout_seconds = 120', 'max_response_bytes = 1048576', 'max_rewrites = 2', 'whole_input_bytes = 400000', '', '[models.writing]', `connection = "${endpoint}"`, 'model = "sol"', 'reasoning_effort = "high"', 'max_tokens = 16000', '', '[models.analysis_review]', `connection = "${endpoint}"`, 'model = "astra"', 'reasoning_effort = "high"', 'max_tokens = 16000', '', '[verifier]', '', '[creative_drafting]', ''].join('\n');
-  fs.writeFileSync(path.join(cfg.sandbox, modelsRel), toml, { mode: 0o600 });
-  fs.writeFileSync(path.join(cfg.sandbox, 'editorial-model.json'), JSON.stringify({ campaignId, slotId, folder: cfg.label, archivePath: zipRel, archiveSha256: sha256(fs.readFileSync(zipAbs)), vaultDir: 'model/vault', modelsPath: modelsRel, mapping: { GM: '910000000000000001', Player: '910000000000000002' } }), { mode: 0o600 });
-  const providerLog = path.join(cfg.sandbox, 'model-provider.log'); fs.rmSync(providerLog, { force: true });
-  const provider = launch('python3', [path.join(here, 'model-provider.py'), String(modelPort), providerLog], { ...process.env, MODEL_TEST_DELAY: '33' });
-  await waitHealthy(`http://127.0.0.1:${modelPort}/health`, provider, 'model provider health');
+const modelPort = Number(new URL(cfg.provider).port) + 1;
+const endpoint = `http://127.0.0.1:${modelPort}/v1/chat/completions`;
+function modelToml(endpoint) {
+  return ['timeout_seconds = 120', 'max_response_bytes = 1048576', 'max_rewrites = 2', 'whole_input_bytes = 400000', '', '[models.writing]', `connection = "${endpoint}"`, 'model = "sol"', 'reasoning_effort = "high"', 'max_tokens = 16000', '', '[models.analysis_review]', `connection = "${endpoint}"`, 'model = "astra"', 'reasoning_effort = "high"', 'max_tokens = 16000', '', '[verifier]', '', '[creative_drafting]', ''].join('\n');
+}
+function seedCampaign(campaignId, slotId, name, status = 'active') {
   psql(`insert into account (id, name) values ('910000000000000001', 'Fixture GM') on conflict do nothing;
     insert into worker_folder (worker_id, id, label) values ('fixture-worker', ${q(cfg.folderId)}, ${q(cfg.label)}) on conflict (worker_id, id) do update set label = excluded.label;
-    insert into campaign (id, owner_id, name, revision, worker_id, folder_id, gm_id, status, settings) values (${q(campaignId)}, 'fixture-operator', 'Model Lanterns', 1, 'fixture-worker', ${q(cfg.folderId)}, '910000000000000001', 'active', '{"mode":"full","guildId":"910000000000000008","recordingChannelId":"910000000000000009","timezone":"UTC"}'::jsonb);
+    insert into campaign (id, owner_id, name, revision, worker_id, folder_id, gm_id, status, settings) values (${q(campaignId)}, 'fixture-operator', ${q(name)}, 1, 'fixture-worker', ${q(cfg.folderId)}, '910000000000000001', ${q(status)}, '{"mode":"full","guildId":"910000000000000008","recordingChannelId":"910000000000000009","timezone":"UTC"}'::jsonb);
     insert into cast_member (campaign_id, id, character, discord_id, is_gm) values (${q(campaignId)}, 'gm', 'Niko Vane', '910000000000000001', true), (${q(campaignId)}, 'player', 'Mara Quill', '910000000000000002', false);
     insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual, timezone) values (${q(campaignId)}, ${q(slotId)}, 1, '2026-01-02', '2026-01-02T19:00:00Z', 30, true, 'UTC');`);
-  server = await startServer(); browser = await chromium.launch({ headless: true, executablePath: findChrome(), args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+}
+async function startModelProvider(providerLog, delay = '33') {
+  fs.rmSync(providerLog, { force: true });
+  const provider = launch('python3', [path.join(here, 'model-provider.py'), String(modelPort), providerLog], { ...process.env, MODEL_TEST_DELAY: delay });
+  await waitHealthy(`http://127.0.0.1:${modelPort}/health`, provider, 'model provider health');
+  return provider;
+}
+async function loginOperator() {
+  browser = await chromium.launch({ headless: true, executablePath: findChrome(), args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   const ctx = await browser.newContext(), page = await ctx.newPage();
   await page.goto(`${cfg.origin}/auth/login`, { waitUntil: 'domcontentloaded' });
   await page.getByRole('button', { name: 'Continue as operator' }).click(); await page.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+  return { ctx, page };
+}
+async function loginPlayer() {
+  const ctx = await browser.newContext(), page = await ctx.newPage();
+  await page.goto(`${cfg.origin}/auth/login?mode=player`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'Continue as operator' }).click(); await page.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+  await page.close(); return ctx;
+}
+async function openCampaign(page, campaignId, name) {
   await page.goto(`${cfg.origin}/?campaign=${encodeURIComponent(campaignId)}`, { waitUntil: 'domcontentloaded' });
-  await page.getByRole('link', { name: 'Model Lanterns' }).click(); await page.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
+  await page.getByRole('link', { name }).click(); await page.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
   await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+}
+function snapshotTree(root) {
+  const entries = [];
+  const record = (full, rel) => {
+    const st = fs.lstatSync(full, { bigint: true });
+    const entry = { path: rel, mode: Number(st.mode), ino: st.ino.toString(), size: st.size.toString() };
+    if (st.isDirectory()) {
+      entry.type = 'dir';
+      entries.push(entry);
+      for (const name of fs.readdirSync(full).sort()) record(path.join(full, name), rel === '.' ? name : `${rel}/${name}`);
+    } else if (st.isFile()) {
+      entry.type = 'file'; entry.sha256 = sha256(fs.readFileSync(full));
+      entries.push(entry);
+    } else {
+      throw new Error(`managed snapshot contains non-regular entry ${rel}`);
+    }
+  };
+  record(root, '.');
+  return entries;
+}
+function localModelFailure(runId) {
+  if (!/^[0-9a-f]{64}$/.test(runId || '')) return ' [local result unavailable]';
+  let saved;
+  try {
+    saved = JSON.parse(fs.readFileSync(path.join(cfg.sandbox, 'model-state', runId, 'result.json'), 'utf8'));
+  } catch {
+    return ' [local result unavailable]';
+  }
+  const safe = (value, pattern, limit) => typeof value === 'string' && value.length <= limit && pattern.test(value) ? value : null;
+  const status = safe(saved.status, /^[a-z][a-z0-9_]{0,31}$/, 32) || 'redacted';
+  const reason = safe(saved.reason, /^[A-Za-z][A-Za-z0-9 ,;._-]{0,95}$/, 96) || 'redacted';
+  const stages = [];
+  if (Array.isArray(saved.events)) {
+    for (const event of saved.events.slice(-100).reverse()) {
+      const stage = safe(event?.stage, /^[a-z][a-z0-9 _-]{0,39}$/, 40);
+      if (stage && !stages.includes(stage)) stages.unshift(stage);
+      if (stages.length === 10) break;
+    }
+  }
+  return ` [local result status=${status} reason=${reason} stages=${stages.join(',') || 'none'}]`;
+}
+async function modelMain() {
+  const campaignId = 'model-campaign', slotId = 'model-slot';
+  const eq = `/api/campaigns/${campaignId}/slots/${slotId}/editorial`, previewUrl = `${cfg.origin}${eq}/preview`;
+  const modelDir = path.join(cfg.sandbox, 'model'), vaultDir = path.join(modelDir, 'vault');
+  const campaignDir = path.join(vaultDir, 'RPG', 'Campaigns', cfg.label);
+  for (const dir of [modelDir, vaultDir, path.join(vaultDir, 'RPG'), path.join(vaultDir, 'RPG', 'Campaigns'), campaignDir]) {
+    fs.mkdirSync(dir, { recursive: true }); fs.chmodSync(dir, 0o700);
+  }
+  fs.writeFileSync(path.join(campaignDir, 'Glossary.md'), '# Glossary\n\nSynthetic lantern.\n', { mode: 0o400 });
+  const zipRel = 'model/session.zip', zipAbs = path.join(cfg.sandbox, zipRel);
+  const made = spawnSync('python3', [path.join(here, 'model-fixture.py'), zipAbs], { encoding: 'utf8' });
+  assert(made.status === 0, `model-fixture.py failed: ${made.stderr}`);
+  const modelsRel = 'model/models.toml';
+  fs.writeFileSync(path.join(cfg.sandbox, modelsRel), modelToml(endpoint), { mode: 0o600 });
+  fs.writeFileSync(path.join(cfg.sandbox, 'editorial-model.json'), JSON.stringify({ campaignId, slotId, folder: cfg.label, archivePath: zipRel, archiveSha256: sha256(fs.readFileSync(zipAbs)), vaultDir: 'model/vault', modelsPath: modelsRel, mapping: { GM: '910000000000000001', Player: '910000000000000002' } }), { mode: 0o600 });
+  const providerLog = path.join(cfg.sandbox, 'model-provider.log');
+  await startModelProvider(providerLog);
+  seedCampaign(campaignId, slotId, 'Model Lanterns');
+  server = await startServer();
+  const { ctx, page } = await loginOperator();
+  await openCampaign(page, campaignId, 'Model Lanterns');
   const ed = page.locator('.editorial'); await ed.locator('.editorial-status').getByText('Not queued', { exact: true }).waitFor({ timeout: 10000 });
   const csrf = (await api(ctx, '/api/me')).body?.csrf;
   const absentMode = await api(ctx, eq, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'If-Match': '"1"' } });
@@ -99,11 +173,16 @@ async function main() {
   const kept = await api(ctx, eq); assert(kept.status === 200 && kept.body?.status === 'queued' && kept.body?.id === runId, `queued lost on restart: ${JSON.stringify(kept.body)}`);
   const workerEnv = { ...process.env, LEDGER_EDITORIAL_MODEL_ENDPOINT: endpoint, LEDGER_EDITORIAL_CREDENTIAL_ENV: 'LEDGER_TEST_MODEL_KEY', LEDGER_TEST_MODEL_KEY: 'synthetic-loopback-secret' };
   const startWorker = () => launch(cfg.workerBin, [], workerEnv), started = Date.now(); worker = startWorker();
-  await waitUntil(async () => {
-    if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
-    const r = await api(ctx, eq); if (r.body?.status === 'held') throw fatal(`held: ${r.body.reason}`);
-    return r.status === 200 && r.body?.id === runId && r.body?.status === 'ready';
-  }, 75000, 250, 'model recap did not become ready');
+  try {
+    await waitUntil(async () => {
+      if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+      const r = await api(ctx, eq); if (r.body?.status === 'held') throw fatal(`held: ${r.body.reason}${localModelFailure(runId)}`);
+      return r.status === 200 && r.body?.id === runId && r.body?.status === 'ready';
+    }, 75000, 250, 'model recap did not become ready');
+  } catch (err) {
+    if (!err?.fatal) err.message += localModelFailure(runId);
+    throw err;
+  }
   const elapsed = Date.now() - started; assert(elapsed >= 30000, `ready before 30s lease renewal (${elapsed}ms)`);
   const calls = fs.readFileSync(providerLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse), analysts = calls.filter((c) => c.version.startsWith('whole-analysis'));
   assert(analysts.length === 1 && analysts[0].model === 'astra' && analysts[0].effort === 'high', `analyst log=${JSON.stringify(analysts)}`);
@@ -182,8 +261,703 @@ async function main() {
   assert(heldRow === 'held|1|uncertain|true', `expired lease row=${heldRow}`);
   pass('renew denied wrong attempt and expired lease; expired run held uncertain');
 }
+async function managedMain() {
+  const campaignId = 'managed-campaign', slotId = 'managed-slot';
+  const slotTwo = 'managed-slot-two', slotThree = 'managed-slot-three', slotStop = 'managed-slot-stop';
+  const eq = `/api/campaigns/${campaignId}/slots/${slotId}/editorial`;
+  const rec = `${eq}/recordings`, previewUrl = `${cfg.origin}${eq}/preview`;
+  const managedDir = path.join(cfg.sandbox, 'managed');
+  const vaultDir = path.join(managedDir, 'vault'), inboxDir = path.join(managedDir, 'inbox');
+  const fixtureDir = path.join(managedDir, 'fixture');
+  const campaignDir = path.join(vaultDir, 'RPG', 'Campaigns', cfg.label);
+  for (const dir of [
+    managedDir, vaultDir, path.join(vaultDir, 'RPG'), path.join(vaultDir, 'RPG', 'Campaigns'),
+    campaignDir, inboxDir, fixtureDir,
+  ]) {
+    fs.mkdirSync(dir, { recursive: true }); fs.chmodSync(dir, 0o700);
+  }
+  fs.writeFileSync(path.join(campaignDir, 'Glossary.md'), '# Glossary\n\nSynthetic lantern.\n', { mode: 0o400 });
+  const modelsRel = 'managed/models.toml';
+  fs.writeFileSync(path.join(cfg.sandbox, modelsRel), modelToml(endpoint), { mode: 0o600 });
+  const zipAbs = path.join(fixtureDir, 'session.zip');
+  const made = spawnSync('python3', [path.join(here, 'model-fixture.py'), zipAbs], { encoding: 'utf8' });
+  assert(made.status === 0, `model-fixture.py failed: ${made.stderr}`);
+  const fixtureDigest = sha256(fs.readFileSync(zipAbs));
+  const repackAbs = path.join(fixtureDir, 'repacked.zip');
+  const repack = 'import copy, sys, zipfile\nsrc, dst = sys.argv[1:3]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
+  const repacked = spawnSync('python3', ['-c', repack, zipAbs, repackAbs], { encoding: 'utf8' });
+  assert(repacked.status === 0, `repack fixture failed: ${repacked.stderr}`);
+  const repackedDigest = sha256(fs.readFileSync(repackAbs));
+  assert(repackedDigest !== fixtureDigest, 'repacked fixture did not change digest');
+  const stopZipAbs = path.join(fixtureDir, 'stop.zip');
+  const stopRepack = 'import copy, sys, zipfile\nsrc, dst = sys.argv[1:3]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            old = text\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: rec-model-lantern-stop")\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: 2026-01-05T19:00:00Z")\n            if text == old: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
+  const stopRepacked = spawnSync('python3', ['-c', stopRepack, zipAbs, stopZipAbs], { encoding: 'utf8' });
+  assert(stopRepacked.status === 0, `stop fixture repack failed: ${stopRepacked.stderr}`);
+  const stopZipBytes = fs.readFileSync(stopZipAbs), stopDigest = sha256(stopZipBytes), stopIdentity = sha256('rec-model-lantern-stop');
+  assert(stopDigest !== fixtureDigest && stopDigest !== repackedDigest && stopIdentity !== sha256('rec-model-lantern-check'), 'stop fixture was not distinct');
+  fs.writeFileSync(path.join(cfg.sandbox, 'editorial-managed.json'), JSON.stringify({
+    vaultDir: 'managed/vault',
+    modelsPath: modelsRel,
+    campaigns: [{ campaignId, folder: cfg.label, inboxDir: 'managed/inbox' }],
+  }), { mode: 0o600 });
+  const providerLog = path.join(cfg.sandbox, 'managed-model-provider.log');
+  let provider = await startModelProvider(providerLog);
+  const providerCallCount = () => {
+    try {
+      return fs.readFileSync(providerLog, 'utf8').trim().split('\n').filter(Boolean).length;
+    } catch {
+      return 0;
+    }
+  };
+  const providerCalls = () => {
+    const count = providerCallCount();
+    return count ? fs.readFileSync(providerLog, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+  };
+  seedCampaign(campaignId, slotId, 'Managed Lanterns');
+  psql(`insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual, timezone) values
+    (${q(campaignId)}, ${q(slotTwo)}, 2, '2026-01-03', '2026-01-03T19:00:00Z', 30, false, 'UTC'),
+    (${q(campaignId)}, ${q(slotThree)}, 3, '2026-01-04', '2026-01-04T19:00:00Z', 30, false, 'UTC'),
+    (${q(campaignId)}, ${q(slotStop)}, 4, '2026-01-05', '2026-01-05T19:00:00Z', 30, false, 'UTC');`);
+  server = await startServer();
+  const { ctx, page } = await loginOperator();
+  await openCampaign(page, campaignId, 'Managed Lanterns');
+  const ed = page.locator('.editorial');
+  await ed.locator('.editorial-status').getByText('Not queued', { exact: true }).waitFor({ timeout: 10000 });
+  assert((await ed.textContent()).includes('Managed private recap'), 'managed editorial note missing');
+  await ed.getByRole('heading', { name: 'Recording search' }).waitFor({ timeout: 10000 });
+  const attachHelp = ed.locator('.editorial-intake .hint').filter({ hasText: "Drop the approved .zip into the worker's configured recording source (inbox or Drive)." });
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const findButton = ed.getByRole('button', { name: 'Find recordings' });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `managed viewport ${width} horizontal overflow`);
+    assert(await findButton.isVisible() && await attachHelp.isVisible(), `managed viewport ${width} controls or attach help hidden`);
+    await findButton.focus(); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Tab');
+    assert(await findButton.evaluate((el) => el === document.activeElement && el.matches(':focus-visible') && getComputedStyle(el).outlineStyle !== 'none' && parseFloat(getComputedStyle(el).outlineWidth) > 0), `managed viewport ${width} controls lacked visible keyboard focus`);
+  }
+  pass('managed browser controls fit 320/390/1440 with visible keyboard focus and attach help');
+  const csrf = (await api(ctx, '/api/me')).body?.csrf;
+  assert(csrf, 'missing operator CSRF');
+  const basePost = { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'If-Match': '"1"' };
+  const [scanResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${rec}` && r.request().method() === 'POST'),
+    ed.getByRole('button', { name: 'Find recordings' }).click(),
+  ]);
+  assert(scanResp.status() === 201, `offline scan queue status=${scanResp.status()}`);
+  const queuedScan = await scanResp.json();
+  assert(queuedScan.status === 'queued', `offline scan=${JSON.stringify(queuedScan)}`);
+  pass('browser queued Find recordings offline');
 
-try { await main(); } finally {
+  await stop(server); server = await startServer();
+  const keptScan = await api(ctx, rec);
+  assert(keptScan.status === 200 && keptScan.body?.status === 'queued', `queued scan lost on restart: ${JSON.stringify(keptScan.body)}`);
+  const workerEnv = {
+    ...process.env,
+    LEDGER_MODEL_EDITORIAL: '1', LEDGER_MANAGED_EDITORIAL: '1',
+    LEDGER_EDITORIAL_MODEL_ENDPOINT: endpoint,
+    LEDGER_EDITORIAL_CREDENTIAL_ENV: 'LEDGER_TEST_MODEL_KEY',
+    LEDGER_TEST_MODEL_KEY: 'synthetic-loopback-secret',
+  };
+  const startWorker = () => launch(cfg.workerBin, [], workerEnv);
+  worker = startWorker();
+  const settledEmpty = await waitUntil(async () => {
+    if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+    const r = await api(ctx, rec);
+    return r.status === 200 && r.body?.status === 'ready' && r.body?.reason === 'no_recording' ? r.body : null;
+  }, 30000, 250, 'managed empty inbox scan did not settle');
+  assert(!settledEmpty.candidates?.length, 'empty inbox returned candidates');
+  pass('server restart kept scan queue; worker settled absent recording as no_recording');
+
+  const modelViewPath = `/api/campaigns/${campaignId}/slots/${slotId}/editorial/model-view`;
+  let modelViewRequests = 0;
+  const trackModelView = (request) => {
+    if (request.method() === 'GET' && request.url() === `${cfg.origin}${modelViewPath}`) modelViewRequests += 1;
+  };
+  page.on('request', trackModelView);
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    await ed.getByRole('heading', { name: 'Recording search' }).waitFor({ timeout: 10000 });
+    await sleep(500);
+    assert(modelViewRequests === 0, `model routing fetched before Show: ${modelViewRequests}`);
+    const callsBeforeInspect = providerCallCount();
+    const [routingResp] = await Promise.all([
+      page.waitForResponse((r) => r.url() === `${cfg.origin}${modelViewPath}` && r.request().method() === 'GET'),
+      ed.getByRole('button', { name: 'Show approved model routing' }).click(),
+    ]);
+    assert(routingResp.status() === 200, `model routing status=${routingResp.status()}`);
+    assert((routingResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'model routing missing no-store');
+    const routingTextBody = await routingResp.text();
+    const routing = JSON.parse(routingTextBody);
+    assert(routing.writing?.model === 'sol' && routing.analysisReview?.model === 'astra', `model routing=${routingTextBody}`);
+    assert(/^[0-9a-f]{64}$/.test(routing.revision || ''), `model routing revision=${routing.revision}`);
+    const routed = ed.locator('section.editorial-preview').filter({ hasText: 'Approved model routing' });
+    await routed.getByRole('heading', { name: 'Approved model routing' }).waitFor({ timeout: 10000 });
+    await waitUntil(async () => {
+      const text = await routed.textContent();
+      return text.includes('sol') && text.includes('astra') && text.includes(routing.revision);
+    }, 10000, 100, 'model routing UI did not show sol/astra');
+    const routingText = await routed.textContent();
+    for (const text of [routingTextBody, routingText]) {
+      assert(!text.includes(endpoint) && !text.includes('chat/completions') && !text.includes('managed/models.toml') &&
+        !text.includes('synthetic-loopback-secret') && !text.includes('LEDGER_TEST_MODEL_KEY'),
+        'model routing leaked endpoint, path, or credentials');
+    }
+    await sleep(500);
+    assert(modelViewRequests === 1, `model routing was not on-demand only: ${modelViewRequests} requests`);
+    assert(providerCallCount() === callsBeforeInspect, 'model routing inspection called the model provider');
+    await ed.getByRole('button', { name: 'Hide approved model routing' }).click();
+    await waitUntil(async () => (await ed.getByRole('heading', { name: 'Approved model routing' }).count()) === 0,
+      5000, 50, 'model routing stayed visible after Hide');
+    pass('managed Show approved model routing is on-demand only; no-store sol/astra without endpoint or provider calls');
+  } finally {
+    page.off('request', trackModelView);
+  }
+
+  const inboxZip = path.join(inboxDir, 'session.zip');
+  fs.copyFileSync(zipAbs, inboxZip); fs.chmodSync(inboxZip, 0o600);
+  const zipBytes = fs.readFileSync(inboxZip), zipDigest = sha256(zipBytes);
+  const immutableBefore = { vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) };
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  const findAgain = ed.getByRole('button', { name: 'Find recordings' });
+  await findAgain.waitFor({ timeout: 10000 });
+  const [rescanResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${rec}` && r.request().method() === 'POST'),
+    findAgain.click(),
+  ]);
+  assert(rescanResp.status() === 200, `rescan queue status=${rescanResp.status()}`);
+  const rescanned = await rescanResp.json();
+  assert(rescanned.status === 'queued', `rescan=${JSON.stringify(rescanned)}`);
+  const scan = await waitUntil(async () => {
+    if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+    const r = await api(ctx, rec);
+    return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 1 ? r.body : null;
+  }, 30000, 250, 'managed rescan did not find recording');
+  const candidate = scan.candidates[0], expectedIdentity = sha256('rec-model-lantern-check');
+  assert(candidate.digest === zipDigest, `candidate digest mismatch: ${candidate.digest} != ${zipDigest}`);
+  assert(candidate.identity === expectedIdentity, `candidate identity mismatch: ${candidate.identity}`);
+  assert(candidate.speakers?.length === 2 &&
+    candidate.speakers[0].label === 'GM' && candidate.speakers[0].suggestedId === '910000000000000001' &&
+    candidate.speakers[1].label === 'Player' && candidate.speakers[1].suggestedId === '910000000000000002',
+    `candidate speakers=${JSON.stringify(candidate.speakers)}`);
+  const spoolPath = path.join(cfg.sandbox, 'managed-spool', `${candidate.digest}.zip`);
+  const spool = fs.lstatSync(spoolPath);
+  assert(spool.isFile() && (spool.mode & 0o777) === 0o600 && spool.nlink === 1 && spool.size === zipBytes.length, 'managed spool metadata mismatch');
+  const spoolBytes = fs.readFileSync(spoolPath);
+  assert(sha256(spoolBytes) === candidate.digest && spoolBytes.equals(zipBytes), 'managed spool bytes mismatch');
+  pass('rescan found approved ZIP and snapshotted candidate into private spool');
+
+  const selectionBody = JSON.stringify({
+    digest: candidate.digest, identity: candidate.identity,
+    mapping: { GM: '910000000000000001', Player: '910000000000000002' },
+  });
+  const badCsrfScan = await api(ctx, rec, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': 'stale-csrf', 'If-Match': '"1"' } });
+  assert(badCsrfScan.status === 403 && badCsrfScan.body?.error === 'forbidden', `stale CSRF scan=${badCsrfScan.status} ${JSON.stringify(badCsrfScan.body)}`);
+  const badRevScan = await api(ctx, rec, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'If-Match': '"2"' } });
+  assert(badRevScan.status === 409 && badRevScan.body?.error === 'stale_revision', `stale revision scan=${badRevScan.status} ${JSON.stringify(badRevScan.body)}`);
+  const badCsrfQueue = await api(ctx, eq, { method: 'POST', headers: { ...basePost, 'X-CSRF-Token': 'stale-csrf', 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' }, body: selectionBody });
+  assert(badCsrfQueue.status === 403 && badCsrfQueue.body?.error === 'forbidden', `stale CSRF queue=${badCsrfQueue.status} ${JSON.stringify(badCsrfQueue.body)}`);
+  const badRevQueue = await api(ctx, eq, { method: 'POST', headers: { ...basePost, 'If-Match': '"2"', 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' }, body: selectionBody });
+  assert(badRevQueue.status === 409 && badRevQueue.body?.error === 'stale_revision', `stale revision queue=${badRevQueue.status} ${JSON.stringify(badRevQueue.body)}`);
+  const noModeQueue = await api(ctx, eq, { method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json' }, body: selectionBody });
+  assert(noModeQueue.status === 422 && noModeQueue.body?.error === 'invalid_request', `missing mode queue=${noModeQueue.status} ${JSON.stringify(noModeQueue.body)}`);
+  const stillNone = await api(ctx, eq);
+  assert(stillNone.status === 200 && stillNone.body?.status === 'none', `rejected requests queued a run: ${JSON.stringify(stillNone.body)}`);
+  pass('stale CSRF/revision and missing managed mode rejected without queueing');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.getByRole('heading', { name: 'Recording search' }).waitFor({ timeout: 10000 });
+  const speakerSelects = ed.locator('.editorial-speakers select');
+  await waitUntil(async () => (await speakerSelects.count()) === 2, 10000, 100, 'speaker mapping did not render');
+  await page.waitForFunction((ids) => {
+    const selects = [...document.querySelectorAll('.editorial-speakers select')];
+    return selects.length === 2 && selects[0].value === ids[0] && selects[1].value === ids[1];
+  }, ['910000000000000001', '910000000000000002'], { timeout: 10000 });
+  await speakerSelects.nth(0).selectOption('910000000000000001');
+  await speakerSelects.nth(1).selectOption('910000000000000002');
+  const queueButton = ed.getByRole('button', { name: 'Queue private recap' });
+  assert(await queueButton.isDisabled(), 'queue enabled before confirmation');
+  const confirmBox = ed.locator('.editorial-intake input[type="checkbox"]');
+  await confirmBox.check();
+  await waitUntil(() => queueButton.isEnabled(), 5000, 50, 'queue did not enable after confirmation');
+  const [queueResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${eq}` && r.request().method() === 'POST'),
+    queueButton.click(),
+  ]);
+  assert(queueResp.status() === 201, `managed queue status=${queueResp.status()}`);
+  const queued = await queueResp.json();
+  assert(queued.status === 'queued' && queued.mode === 'model' && queued.managed === true && /^[0-9a-f]{64}$/.test(queued.id || ''),
+    `managed queue=${JSON.stringify(queued)}`);
+  const runId = queued.id;
+  await ed.locator('.editorial-status').getByText('Queued', { exact: true }).waitFor({ timeout: 10000 });
+  const samePost = await api(ctx, eq, { method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' }, body: selectionBody });
+  assert(samePost.status === 200 && samePost.body?.id === runId && ['queued', 'running', 'ready'].includes(samePost.body?.status),
+    `idempotent queue=${samePost.status} ${JSON.stringify(samePost.body)}`);
+  const conflictPost = await api(ctx, eq, {
+    method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+    body: JSON.stringify({ digest: candidate.digest, identity: candidate.identity, mapping: { GM: '910000000000000002', Player: '910000000000000001' } }),
+  });
+  assert(conflictPost.status === 409 && conflictPost.body?.error === 'conflict', `conflicting selection=${conflictPost.status} ${JSON.stringify(conflictPost.body)}`);
+  pass('browser confirmed speaker mapping and queued private recap; same POST idempotent; different selection conflict');
+  const started = Date.now();
+  let ready;
+  try {
+    ready = await waitUntil(async () => {
+      if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+      const r = await api(ctx, eq);
+      if (r.body?.status === 'held') throw fatal(`managed recap held: ${r.body.reason}${localModelFailure(runId)}`);
+      return r.status === 200 && r.body?.id === runId && r.body?.status === 'ready' ? r.body : null;
+    }, 75000, 250, 'managed recap did not become ready');
+  } catch (err) {
+    if (!err?.fatal) err.message += localModelFailure(runId);
+    throw err;
+  }
+  const elapsed = Date.now() - started;
+  assert(elapsed >= 30000, `managed ready before 30s lease renewal (${elapsed}ms)`);
+  assert(ready.managed === true && ready.mode === 'model', `ready status=${JSON.stringify(ready)}`);
+  const calls = fs.readFileSync(providerLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  const analysts = calls.filter((c) => c.version.startsWith('whole-analysis'));
+  assert(analysts.length === 1 && analysts[0].model === 'astra' && analysts[0].effort === 'high', `managed analyst log=${JSON.stringify(analysts)}`);
+  assert(calls.some((c) => c.model === 'sol' && c.effort === 'high') && calls.every((c) => ['astra', 'sol'].includes(c.model)), 'managed model routes mismatch');
+  pass(`managed run ready after ${elapsed}ms with real engine calls and lease renewal`);
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  assert((await ed.locator('.editorial-preview').count()) === 0, 'preview visible before Show');
+  const show = async () => {
+    const [r] = await Promise.all([
+      page.waitForResponse((x) => x.url() === previewUrl && x.request().method() === 'GET'),
+      ed.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(r.status() === 200, `preview status=${r.status()}`);
+    assert((r.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'managed preview missing no-store');
+    return { r, text: await r.text() };
+  };
+  const first = await show();
+  await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+  const edition = JSON.parse(first.text), kinds = ['full', 'dramatic', 'snarky', 'limerick', 'campaign so far', 'teaser'];
+  assert(edition.documents?.length === 6 && kinds.every((k) => edition.documents.some((d) => d.kind === k)), 'managed preview did not have six documents');
+  assert((await ed.locator('#editorial-draft-variant option').count()) === 6, 'managed variant selector did not list six documents');
+  for (const kind of kinds) {
+    const i = edition.documents.findIndex((d) => d.kind === kind);
+    assert(i >= 0, `missing managed preview document ${kind}`);
+    await page.selectOption('#editorial-draft-variant', String(i));
+    await page.waitForFunction((text) => document.querySelector('.editorial-draft')?.textContent === text, edition.documents[i].draft);
+    assert((await ed.locator('.editorial-draft').textContent()) === edition.documents[i].draft, `${kind} rendered draft mismatch`);
+  }
+  const anon = await browser.newContext();
+  try {
+    const r = await anon.request.get(previewUrl, { failOnStatusCode: false }), body = await r.text();
+    assert(r.status() === 401, `managed anonymous preview status=${r.status()}`);
+    assert((r.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'managed anonymous preview missing no-store');
+    assert(!edition.documents.some((d) => body.includes(d.draft)), 'managed anonymous preview leaked draft text');
+  } finally { await anon.close(); }
+  const saved = JSON.parse(fs.readFileSync(path.join(cfg.sandbox, 'model-state', runId, 'result.json'), 'utf8'));
+  assert(saved.documents.length === 6 && saved.documents.every((d) => edition.documents.some((p) => p.kind === d.kind && p.draft === d.text)), 'managed result.json readback mismatch');
+  pass('managed preview no-store returned all six documents, rendered all variants, anonymous 401 no leak');
+
+  const schedulePage = await ctx.newPage();
+  schedulePage.setDefaultTimeout(8000);
+  const scheduleSlotsPath = `/api/scheduler/campaigns/${encodeURIComponent(campaignId)}/slots`;
+  let scheduleSlotsResponse = null;
+  schedulePage.on('response', (response) => {
+    if (response.request().method() === 'GET' && response.url() === `${cfg.origin}${scheduleSlotsPath}`) {
+      scheduleSlotsResponse = response;
+    }
+  });
+  const openScheduleRecap = async () => {
+    try {
+      const row = schedulePage.locator('.schedule-row').filter({ has: schedulePage.locator('.schedule-row-title', { hasText: /^Session 1\b/ }) });
+      await row.getByRole('button', { name: 'Private recap' }).click({ timeout: 8000 });
+      const panel = row.locator('.editorial');
+      await panel.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 8000 });
+      await panel.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 8000 });
+      const statusText = await panel.locator('.editorial-status').textContent();
+      assert(statusText.trim() === 'Status: Ready', `SchedulePage recap status=${JSON.stringify(statusText)}`);
+      for (const name of ['Show private recap', 'Show approved model routing']) {
+        assert(await panel.getByRole('button', { name }).isVisible(), `SchedulePage recap missing ${name}`);
+      }
+      assert(await panel.locator('summary').filter({ hasText: 'Scheduled scan policy' }).isVisible(), 'SchedulePage recap missing scan policy workbench');
+      return panel;
+    } catch (err) {
+      const status = scheduleSlotsResponse ? scheduleSlotsResponse.status() : null;
+      const slotsBody = scheduleSlotsResponse ? await scheduleSlotsResponse.json().catch(() => null) : null;
+      const slots = Array.isArray(slotsBody)
+        ? slotsBody.map((slot) => ({ id: slot.id, number: slot.number, start: slot.start, duration: slot.duration, skipped: slot.skipped, cancelled: slot.cancelled }))
+        : slotsBody;
+      const rows = await schedulePage.locator('.schedule-row-title').allTextContents().catch(() => []);
+      const errors = await schedulePage.locator('[role="alert"], .error').allTextContents().catch(() => []);
+      throw new Error(`${err.message} [schedule GET status=${status} slots=${JSON.stringify(slots)} visibleRows=${JSON.stringify(rows)} errors=${JSON.stringify(errors)}]`);
+    }
+  };
+  const assertSameSchedulePreview = async (panel) => {
+    const [r] = await Promise.all([
+      schedulePage.waitForResponse((x) => x.url() === previewUrl && x.request().method() === 'GET'),
+      panel.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(r.status() === 200 && (await r.text()) === first.text, 'SchedulePage Private recap opened a different slot or preview');
+  };
+  try {
+    await schedulePage.goto(`${cfg.origin}/schedule/${campaignId}`, { waitUntil: 'domcontentloaded' });
+    await schedulePage.getByRole('heading', { name: 'Managed Lanterns sessions' }).waitFor({ timeout: 10000 });
+    await assertSameSchedulePreview(await openScheduleRecap());
+    await schedulePage.reload({ waitUntil: 'domcontentloaded' });
+    await schedulePage.getByRole('heading', { name: 'Managed Lanterns sessions' }).waitFor({ timeout: 10000 });
+    await assertSameSchedulePreview(await openScheduleRecap());
+    pass('SchedulePage Private recap opened the same completed slot managed workbench before and after reload');
+  } finally { await schedulePage.close(); }
+
+  const playerCtx = await loginPlayer();
+  try {
+    const playerMe = await api(playerCtx, '/api/me');
+    assert(playerMe.status === 200 && playerMe.body?.mode === 'player' && playerMe.body?.operator === false, `managed player session=${JSON.stringify(playerMe.body)}`);
+    const denied = await Promise.all([
+      api(playerCtx, rec),
+      api(playerCtx, rec, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': playerMe.body.csrf, 'If-Match': '"1"' } }),
+      api(playerCtx, `${eq}/preview`),
+    ]);
+    for (const response of denied) assert(response.status === 403 && response.body?.error === 'forbidden', `managed player denial=${response.status} ${JSON.stringify(response.body)}`);
+  } finally { await playerCtx.close(); }
+  pass('managed current player role denied candidate GET/POST and preview with 403');
+
+  await stop(worker);
+  const callCount = calls.length;
+  const afterRestartCalls = () => fs.readFileSync(providerLog, 'utf8').trim().split('\n').filter(Boolean).length;
+  worker = startWorker(); await sleep(300);
+  assert(worker.exitCode === null, `restarted managed worker exited: ${worker.getLog()}`);
+  await ed.getByRole('button', { name: 'Hide private recap' }).click();
+  const second = await show();
+  await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+  assert(second.text === first.text, 'restarted managed worker preview changed');
+  assert(afterRestartCalls() === callCount, 'restarted managed worker replayed model calls');
+  pass('restarted managed worker returned identical preview without model replay');
+
+  const snap = () => ({ vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) });
+  assert(JSON.stringify(snap()) === JSON.stringify(immutableBefore), 'managed vault/inbox changed before conflict checks');
+
+  await page.bringToFront();
+  const editBaseline = snap();
+  const callsBeforeEdit = afterRestartCalls();
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  const beforeEdit = await show();
+  await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+  const oldEdition = JSON.parse(beforeEdit.text);
+  const oldFull = oldEdition.documents?.find((d) => d.kind === 'full');
+  assert(Number.isInteger(oldFull?.revision) && oldFull.revision > 0 && typeof oldFull.draft === 'string', `edit old full doc=${JSON.stringify(oldFull)}`);
+  const oldRevision = oldFull.revision;
+  const replacement = 'The lantern burns blue.\n\nThe iron door opened quietly.';
+  await ed.getByRole('button', { name: 'Edit draft' }).click();
+  const draftInput = ed.getByLabel('Draft text');
+  await draftInput.waitFor({ timeout: 10000 });
+  await draftInput.fill(replacement);
+  const editPost = page.waitForResponse((r) => r.url() === `${cfg.origin}${eq}/edit` && r.request().method() === 'POST');
+  const editPreview = page.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET');
+  await ed.getByRole('button', { name: 'Save and review' }).click();
+  const editResp = await editPost;
+  assert(editResp.status() === 202, `edit request status=${editResp.status()}`);
+  const updatedResp = await editPreview;
+  assert(updatedResp.status() === 200, `edited preview status=${updatedResp.status()}`);
+  assert((updatedResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'edited preview missing no-store');
+  const updatedText = await updatedResp.text();
+  const updatedEdition = JSON.parse(updatedText);
+  const newFull = updatedEdition.documents?.find((d) => d.kind === 'full');
+  assert(newFull?.revision === oldRevision + 1 && newFull.draft === replacement, `edited full doc=${JSON.stringify(newFull)}`);
+  assert(newFull.review?.verdict === 'clean' && newFull.state === 'accepted', `edited review=${JSON.stringify(newFull)}`);
+  await ed.getByText(`Private draft updated and independently reviewed (revision ${oldRevision + 1}). No publication occurred.`).waitFor({ timeout: 10000 });
+  await page.waitForFunction((text) => document.querySelector('.editorial-draft')?.textContent === text, replacement);
+  const editCalls = providerCalls().slice(callsBeforeEdit);
+  assert(editCalls.length === 1 && editCalls[0].version.startsWith('review') && editCalls[0].model === 'astra' && editCalls[0].effort === 'high', `edit provider calls=${JSON.stringify(editCalls)}`);
+  const sameRun = await api(ctx, eq);
+  assert(sameRun.status === 200 && sameRun.body?.id === runId && sameRun.body?.status === 'ready', `edited run changed=${JSON.stringify(sameRun.body)}`);
+  assert(psql(`select status || '|' || attempt from editorial_run where id = ${q(runId)}`) === 'ready|1', 'edited run DB row changed');
+  assert(JSON.stringify(snap()) === JSON.stringify(editBaseline), 'edited run changed managed vault or inbox');
+  await ed.getByRole('button', { name: 'Hide private recap' }).click();
+  const reopened = await show();
+  await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+  assert(reopened.text === updatedText, 'reopened edited preview differed');
+  assert(afterRestartCalls() === callsBeforeEdit + 1, 'reopening edited preview replayed model calls');
+  assert(JSON.stringify(snap()) === JSON.stringify(editBaseline), 'reopening edited preview changed managed vault or inbox');
+  pass(`managed browser edit reviewed one provider call, advanced full revision ${oldRevision}->${oldRevision + 1} no-store on same run, and reopened same preview without source changes`);
+
+  psql(`update slot set start_at = case id
+    when ${q(slotTwo)} then '2026-01-02T18:50:00Z'::timestamptz
+    when ${q(slotThree)} then '2026-01-02T19:10:00Z'::timestamptz
+    end
+    where campaign_id = ${q(campaignId)} and id in (${q(slotTwo)}, ${q(slotThree)})`);
+  for (const item of [
+    { slot: slotTwo, label: 'same file', repacked: false },
+    { slot: slotThree, label: 'repacked recording ID', repacked: true },
+  ]) {
+    if (item.repacked) {
+      fs.writeFileSync(inboxZip, fs.readFileSync(repackAbs));
+      fs.chmodSync(inboxZip, 0o600);
+    }
+    const baseline = snap();
+    const recPath = `/api/campaigns/${campaignId}/slots/${item.slot}/editorial/recordings`;
+    const eqPath = `/api/campaigns/${campaignId}/slots/${item.slot}/editorial`;
+    const queuedScan = await api(ctx, recPath, { method: 'POST', headers: basePost });
+    assert(queuedScan.status === 201 && queuedScan.body?.status === 'queued', `${item.label} scan queue=${queuedScan.status} ${JSON.stringify(queuedScan.body)}`);
+    const extraScan = await waitUntil(async () => {
+      if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+      const r = await api(ctx, recPath);
+      return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 1 ? r.body : null;
+    }, 30000, 250, `${item.label} scan did not find candidate`);
+    const extra = extraScan.candidates[0];
+    if (item.repacked) {
+      assert(extra.identity === candidate.identity && extra.digest === repackedDigest, `repacked candidate=${JSON.stringify(extra)}`);
+    } else {
+      assert(extra.digest === candidate.digest && extra.identity === candidate.identity, `same-file candidate=${JSON.stringify(extra)}`);
+      const badMapping = await api(ctx, eqPath, {
+        method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+        body: JSON.stringify({ digest: extra.digest, identity: extra.identity, mapping: { GM: '910000000000000002', Player: '910000000000000001' } }),
+      });
+      assert(badMapping.status === 409 && badMapping.body?.error === 'state_unavailable', `${item.label} stale mapping=${badMapping.status} ${JSON.stringify(badMapping.body)}`);
+    }
+    const rejected = await api(ctx, eqPath, {
+      method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+      body: JSON.stringify({ digest: extra.digest, identity: extra.identity, mapping: { GM: '910000000000000001', Player: '910000000000000002' } }),
+    });
+    assert(rejected.status === 409 && rejected.body?.error === 'recording_conflict', `${item.label} queue=${rejected.status} ${JSON.stringify(rejected.body)}`);
+    assert(JSON.stringify(snap()) === JSON.stringify(baseline), `${item.label} changed managed vault/inbox inode, mode, path, or hash`);
+  }
+  const counts = psql(`select (select count(*) from editorial_run) || '|' || (select count(*) from editorial_recording)`);
+  assert(counts === '1|1', `recording conflicts persisted state: ${counts}`);
+  const spoolAfter = fs.lstatSync(spoolPath);
+  assert(spoolAfter.isFile() && (spoolAfter.mode & 0o777) === 0o600 && spoolAfter.nlink === 1 && sha256(fs.readFileSync(spoolPath)) === candidate.digest, 'managed spool changed after conflict checks');
+  const repackedSpoolPath = path.join(cfg.sandbox, 'managed-spool', `${repackedDigest}.zip`);
+  const repackedSpool = fs.lstatSync(repackedSpoolPath);
+  assert(repackedSpool.isFile() && (repackedSpool.mode & 0o777) === 0o600 && repackedSpool.nlink === 1 && sha256(fs.readFileSync(repackedSpoolPath)) === repackedDigest, 'repacked managed spool mismatch');
+  psql(`update slot set start_at = case id
+    when ${q(slotTwo)} then '2026-01-03T19:00:00Z'::timestamptz
+    when ${q(slotThree)} then '2026-01-04T19:00:00Z'::timestamptz
+    end
+    where campaign_id = ${q(campaignId)} and id in (${q(slotTwo)}, ${q(slotThree)})`);
+  pass('same ZIP and repacked recording ID rejected with recording_conflict; vault and inbox unchanged; no publication');
+  await stop(worker);
+
+  const policyPath = `/api/campaigns/${campaignId}/editorial/scan-policy`;
+  const policy = ed.locator('.editorial-scan-policy');
+  const policySummary = policy.locator('summary');
+  await policySummary.click();
+  const cutoffInput = policy.locator('input[type="date"]');
+  await cutoffInput.waitFor({ state: 'visible', timeout: 10000 });
+  const priorRevision = Number(psql(`select revision from campaign where id = ${q(campaignId)}`));
+  await cutoffInput.fill('2026-01-02');
+  const optIn = policy.locator('input[type="checkbox"]');
+  await optIn.check();
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `managed policy viewport ${width} horizontal overflow`);
+    const saveButton = policy.getByRole('button', { name: 'Save scan policy' });
+    assert(await cutoffInput.isVisible() && await optIn.isVisible() && await saveButton.isVisible(), `managed policy viewport ${width} controls hidden`);
+    await optIn.focus(); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Tab');
+    assert(await optIn.evaluate((el) => el === document.activeElement && el.matches(':focus-visible') && getComputedStyle(el).outlineStyle !== 'none'), `managed policy viewport ${width} lacked visible keyboard focus`);
+  }
+  const [policyResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${policyPath}` && r.request().method() === 'PUT'),
+    policy.getByRole('button', { name: 'Save scan policy' }).click(),
+  ]);
+  assert(policyResp.status() === 200, `policy save status=${policyResp.status()}`);
+  const savedPolicy = await policyResp.json();
+  assert(savedPolicy.enabled === true && savedPolicy.cutoff === '2026-01-02T00:00:00Z' && savedPolicy.revision === priorRevision + 1, `saved policy=${JSON.stringify(savedPolicy)}`);
+  await policy.getByText('Scheduled scans enabled and saved for this campaign.').waitFor({ timeout: 10000 });
+  assert((await policy.textContent()).includes('Scheduled scans are enabled for this campaign at 03:00 UTC.'), 'policy enabled readback missing');
+  pass('policy UI opt-in saved enabled cutoff and updated campaign revision');
+
+  const slotTwoRec = `/api/campaigns/${campaignId}/slots/${slotTwo}/editorial/recordings`;
+  const slotTwoEq = `/api/campaigns/${campaignId}/slots/${slotTwo}/editorial`;
+  const invalidated = await api(ctx, slotTwoRec);
+  assert(invalidated.status === 200 && invalidated.body?.status === 'none' && !invalidated.body?.candidates?.length, `revision did not invalidate candidates: ${JSON.stringify(invalidated.body)}`);
+  const oldCandidateQueue = await api(ctx, slotTwoEq, {
+    method: 'POST', headers: { ...basePost, 'If-Match': `"${priorRevision + 1}"`, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+    body: selectionBody,
+  });
+  assert(oldCandidateQueue.status === 409 && oldCandidateQueue.body?.error === 'state_unavailable', `stale candidate queue=${oldCandidateQueue.status} ${JSON.stringify(oldCandidateQueue.body)}`);
+  pass('changed campaign revision invalidated prior scan candidates');
+
+  const [runResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${policyPath}/run` && r.request().method() === 'POST'),
+    policy.getByRole('button', { name: 'Find oldest eligible recording' }).click(),
+  ]);
+  assert(runResp.status() === 200, `manual scan status=${runResp.status()}`);
+  const manualRun = await runResp.json();
+  assert(manualRun.status === 'queued' && manualRun.slotId === slotTwo, `manual scan=${JSON.stringify(manualRun)}`);
+  const runStatus = policy.locator('p[role="status"]').filter({ hasText: 'Scan status:' });
+  await runStatus.waitFor({ timeout: 10000 });
+  const runText = await runStatus.textContent();
+  assert(runText.includes('Queued') && runText.includes('worker will check'), `manual scan status not visible: ${runText}`);
+  pass('manual scanning status visible in browser policy UI');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  await policySummary.click();
+  await cutoffInput.waitFor({ state: 'visible', timeout: 10000 });
+  await waitUntil(async () => (await optIn.isChecked()) && (await cutoffInput.inputValue()) === '2026-01-02', 10000, 100, 'policy UI readback missing');
+  assert((await policy.textContent()).includes('Scheduled scans are enabled for this campaign at 03:00 UTC.'), 'persisted policy UI readback missing');
+  const policyGet = await api(ctx, policyPath);
+  assert(policyGet.status === 200 && policyGet.body?.enabled === true && String(policyGet.body?.cutoff).startsWith('2026-01-02T00:00:00') && policyGet.body?.revision === priorRevision + 1, `policy GET readback=${JSON.stringify(policyGet.body)}`);
+  pass('policy UI opt-in persisted enabled and cutoff readback after reload');
+
+  const workerAuth = { Authorization: `Bearer ${process.env.LEDGER_WORKER_TOKEN}`, 'X-Ledger-Environment': process.env.LEDGER_ENV || tc.source.environment };
+  const settleScan = async (id, attempt, result) => {
+    const r = await fetch(`${cfg.origin}/api/worker/v1/editorial/scans/${id}/settle`, {
+      method: 'POST', headers: { ...workerAuth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attempt, result }),
+    });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const noRecording = { candidates: [], reason: 'no_recording' };
+  const firstClaimResp = await fetch(`${cfg.origin}/api/worker/v1/editorial/scans/claim`, { method: 'POST', headers: workerAuth });
+  assert(firstClaimResp.status === 200, `scan claim status=${firstClaimResp.status}`);
+  const firstClaim = await firstClaimResp.json();
+  assert(firstClaim.slotId === slotTwo && firstClaim.revision === priorRevision + 1 && firstClaim.attempt === 1, `first scan claim=${JSON.stringify(firstClaim)}`);
+  const wrongAttempt = await settleScan(firstClaim.id, firstClaim.attempt + 1, noRecording);
+  assert(wrongAttempt.status === 409 && wrongAttempt.body?.error === 'stale_generation', `wrong scan attempt=${wrongAttempt.status} ${JSON.stringify(wrongAttempt.body)}`);
+  psql(`update editorial_scan set deadline = clock_timestamp() - interval '1 second' where id = ${q(firstClaim.id)}`);
+  const reclaimResp = await fetch(`${cfg.origin}/api/worker/v1/editorial/scans/claim`, { method: 'POST', headers: workerAuth });
+  assert(reclaimResp.status === 200, `expired scan reclaim status=${reclaimResp.status}`);
+  const reclaimed = await reclaimResp.json();
+  assert(reclaimed.id === firstClaim.id && reclaimed.attempt === 2 && reclaimed.slotId === slotTwo, `reclaimed scan=${JSON.stringify(reclaimed)}`);
+  const staleOld = await settleScan(firstClaim.id, firstClaim.attempt, noRecording);
+  assert(staleOld.status === 409 && staleOld.body?.error === 'stale_generation', `stale scan attempt=${staleOld.status} ${JSON.stringify(staleOld.body)}`);
+  const settled = await settleScan(firstClaim.id, reclaimed.attempt, noRecording);
+  assert(settled.status === 204, `reclaimed scan settle=${settled.status} ${JSON.stringify(settled.body)}`);
+  const scanRow = psql(`select state || '|' || attempt || '|' || coalesce(results->>'reason', '') from editorial_scan where id = ${q(firstClaim.id)}`);
+  assert(scanRow === 'ready|2|no_recording', `reclaimed scan row=${scanRow}`);
+  pass('scan lease rejected stale attempts; worker stopped; expired scan safely reclaimed attempt 2 and settled');
+
+  await stop(provider);
+  provider = await startModelProvider(providerLog);
+  fs.writeFileSync(inboxZip, stopZipBytes);
+  fs.chmodSync(inboxZip, 0o600);
+  const stopBaseline = snap();
+  const stopRevision = Number(psql(`select revision from campaign where id = ${q(campaignId)}`));
+  const stopRecPath = `/api/campaigns/${campaignId}/slots/${slotStop}/editorial/recordings`;
+  const stopEqPath = `/api/campaigns/${campaignId}/slots/${slotStop}/editorial`;
+  worker = startWorker();
+  const stopScanQueue = await api(ctx, stopRecPath, { method: 'POST', headers: { ...basePost, 'If-Match': `"${stopRevision}"` } });
+  assert(stopScanQueue.status === 201 && stopScanQueue.body?.status === 'queued', `stop scan queue=${stopScanQueue.status} ${JSON.stringify(stopScanQueue.body)}`);
+  const stopScan = await waitUntil(async () => {
+    if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+    const r = await api(ctx, stopRecPath);
+    return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 1 ? r.body : null;
+  }, 30000, 250, 'stop slot scan did not find distinct recording');
+  const stopCandidate = stopScan.candidates[0];
+  assert(stopCandidate.digest === stopDigest && stopCandidate.identity === stopIdentity, `stop candidate=${JSON.stringify(stopCandidate)}`);
+  assert(stopCandidate.speakers?.length === 2, `stop candidate speakers=${JSON.stringify(stopCandidate.speakers)}`);
+  const stopSpoolPath = path.join(cfg.sandbox, 'managed-spool', `${stopDigest}.zip`);
+  const stopSpoolStat = fs.lstatSync(stopSpoolPath);
+  assert(stopSpoolStat.isFile() && stopSpoolStat.nlink === 1 && (stopSpoolStat.mode & 0o777) === 0o600 && sha256(fs.readFileSync(stopSpoolPath)) === stopDigest, 'stop recording spool mismatch');
+  const stopPage = await ctx.newPage();
+  stopPage.setDefaultTimeout(10000);
+  await stopPage.goto(`${cfg.origin}/schedule/${campaignId}`, { waitUntil: 'domcontentloaded' });
+  await stopPage.getByRole('heading', { name: 'Managed Lanterns sessions' }).waitFor({ timeout: 10000 });
+  const stopQueue = await api(ctx, stopEqPath, {
+    method: 'POST',
+    headers: { ...basePost, 'If-Match': `"${stopRevision}"`, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+    body: JSON.stringify({ digest: stopCandidate.digest, identity: stopCandidate.identity, mapping: { GM: '910000000000000001', Player: '910000000000000002' } }),
+  });
+  assert(stopQueue.status === 201 && stopQueue.body?.status === 'queued' && stopQueue.body?.mode === 'model' && stopQueue.body?.managed === true && /^[0-9a-f]{64}$/.test(stopQueue.body?.id || ''), `stop queue=${stopQueue.status} ${JSON.stringify(stopQueue.body)}`);
+  const stopRunId = stopQueue.body.id;
+  const stopRow = stopPage.locator('.schedule-row').filter({ has: stopPage.locator('.schedule-row-title', { hasText: /^Session 4\b/ }) });
+  await stopRow.getByRole('button', { name: 'Private recap' }).click();
+  const stopPanel = stopRow.locator('.editorial');
+  await stopPanel.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 10000 });
+  const stopStatus = stopPanel.locator('.editorial-status');
+  await stopStatus.getByText('Running', { exact: true }).waitFor({ timeout: 10000 });
+  const stopCalls = await waitUntil(() => {
+    if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+    const calls = providerCalls();
+    return calls.length === 1 && calls[0].version.startsWith('whole-analysis') && calls[0].model === 'astra' && calls[0].effort === 'high' ? calls : null;
+  }, 10000, 50, 'initial managed model call was not outstanding');
+  const stopRunLive = psql(`select status || '|' || attempt || '|' || stop_requested || '|' || (deadline is null) from editorial_run where id = ${q(stopRunId)}`);
+  assert(stopRunLive === 'running|1|false|false', `stop run was not live before Stop: ${stopRunLive}`);
+  const [stopResp] = await Promise.all([
+    stopPage.waitForResponse((r) => r.url() === `${cfg.origin}${stopEqPath}/stop` && r.request().method() === 'POST'),
+    stopPanel.getByRole('button', { name: 'Stop processing' }).click(),
+  ]);
+  assert(stopResp.status() === 200, `stop response status=${stopResp.status()}`);
+  const stopView = await stopResp.json();
+  assert(stopView.id === stopRunId && stopView.status === 'running' && stopView.stopRequested === true && stopView.managed === true && stopView.mode === 'model', `stop view=${JSON.stringify(stopView)}`);
+  const stopRequestedRow = psql(`select status || '|' || stop_requested || '|' || (deadline is null) from editorial_run where id = ${q(stopRunId)}`);
+  assert(stopRequestedRow === 'running|true|false', `stop request DB row=${stopRequestedRow}`);
+  await stopStatus.getByText('Stopping', { exact: true }).waitFor({ timeout: 10000 });
+  assert((await stopStatus.textContent()).trim() === 'Status: Stopping', `stop status label=${await stopStatus.textContent()}`);
+  const stopHint = stopPanel.locator('p[role="status"]').filter({ hasText: 'Stopping: stop is cooperative' });
+  await stopHint.waitFor({ timeout: 10000 });
+  const stopHintText = await stopHint.textContent();
+  assert(stopHintText.includes('Stopping: stop is cooperative, so an in-flight model call may finish before the run stops. The run will not resume automatically.'), `stop hint=${stopHintText}`);
+  assert(await stopPanel.getByRole('button', { name: 'Stop processing' }).isDisabled(), 'Stop processing button was not disabled after request');
+  const settledStop = await waitUntil(async () => {
+    if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+    const r = await api(ctx, stopEqPath);
+    return r.status === 200 && r.body?.id === stopRunId && r.body?.status === 'held' && r.body?.reason === 'uncertain' && r.body?.stopRequested === true && r.body?.managed === true && r.body?.resumeCheckpoint !== true ? r.body : null;
+  }, 75000, 250, 'managed stop did not settle held/uncertain without resume checkpoint');
+  assert(settledStop.mode === 'model', `settled stop mode=${settledStop.mode}`);
+  const callsAfterStop = providerCalls();
+  assert(callsAfterStop.length === stopCalls.length && JSON.stringify(callsAfterStop) === JSON.stringify(stopCalls), `subsequent model calls after stop: ${JSON.stringify(callsAfterStop)}`);
+  await stopStatus.getByText('Held', { exact: true }).waitFor({ timeout: 10000 });
+  const stopPanelText = await stopPanel.textContent();
+  assert((await stopStatus.textContent()).trim() === 'Status: Held' && stopPanelText.includes('Held: uncertain state. The worker could not confirm the run. No publication occurred. Check the worker, then reload the latest campaign. Held recaps cannot be requeued in this slice.'), 'held/uncertain reason not visible in browser');
+  assert((await stopPanel.getByRole('button', { name: 'Stop processing' }).count()) === 0, 'Stop button remained after settlement');
+  assert((await stopPanel.getByRole('button', { name: 'Resume processing' }).count()) === 0, 'Resume processing offered for unsafe stopped checkpoint');
+  await stopPage.close();
+  const stopRowQuery = () => psql(`select status || '|' || attempt || '|' || coalesce(reason, '') || '|' || stop_requested || '|' || (deadline is null) || '|' || resume_requested || '|' || coalesce(input->>'resumeCheckpoint' = 'true', false) from editorial_run where id = ${q(stopRunId)}`);
+  const stopRowDb = stopRowQuery();
+  assert(stopRowDb === 'held|1|uncertain|true|true|false|false', `stopped run DB row=${stopRowDb}`);
+  const stopRecordingDb = psql(`select digest || '|' || identity from editorial_recording where run_id = ${q(stopRunId)}`);
+  assert(stopRecordingDb === `${stopDigest}|${stopIdentity}`, `stopped recording row=${stopRecordingDb}`);
+  const stopStateDir = path.join(cfg.sandbox, 'model-state', stopRunId);
+  const stopStateStat = fs.lstatSync(stopStateDir);
+  assert(stopStateStat.isDirectory() && !stopStateStat.isSymbolicLink() && (stopStateStat.mode & 0o777) === 0o700, 'stop private state dir invalid');
+  const stopResultPath = path.join(stopStateDir, 'result.json');
+  const stopResultStat = fs.lstatSync(stopResultPath);
+  assert(stopResultStat.isFile() && !stopResultStat.isSymbolicLink() && stopResultStat.nlink === 1 && (stopResultStat.mode & 0o777) === 0o600, 'stop private result file invalid');
+  const savedStop = JSON.parse(fs.readFileSync(stopResultPath, 'utf8'));
+  assert(savedStop.runId === stopRunId && savedStop.status === 'stopped' && savedStop.reason === 'Stopped by operator; resume to continue saved work', `saved stop result=${JSON.stringify({ runId: savedStop.runId, status: savedStop.status, reason: savedStop.reason })}`);
+  assert(savedStop.stopUncertain !== true && savedStop.resumeAvailable !== true && !savedStop.stopResume && (savedStop.documents || []).length === 0, 'saved stopped run was uncertain, resumable, or had documents');
+  assert(savedStop.modelReceipts?.length === 1 && savedStop.modelReceipts[0].elapsed_ms >= 30000, `saved stop receipts=${JSON.stringify(savedStop.modelReceipts)}`);
+  assert(Array.isArray(savedStop.events) && savedStop.events.some((e) => e.stage === 'import') && savedStop.events.some((e) => e.stage === 'model usage') && savedStop.events.some((e) => e.stage === 'stopped'), 'saved stop checkpoint events missing');
+  assert(JSON.stringify(snap()) === JSON.stringify(stopBaseline), 'stopped run changed managed vault or inbox');
+  const stopPrivateMarkers = '(synthetic-loopback-secret|The lantern burned blue|The lantern burns blue|Beyond the Iron Door|rec-model-lantern-stop)';
+  psql(`do $scan$
+    declare r record; hits bigint;
+    begin
+      for r in select table_schema, table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' loop
+        execute format('select count(*) from %I.%I t where row_to_json(t)::text ~* %L', r.table_schema, r.table_name, ${q(stopPrivateMarkers)}) into hits;
+        if hits > 0 then raise exception 'private state in %', r.table_name; end if;
+      end loop;
+    end $scan$;`);
+  const stopResume = await api(ctx, `${stopEqPath}/resume`, {
+    method: 'POST',
+    headers: { ...basePost, 'If-Match': `"${stopRevision}"`, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+    body: JSON.stringify({ attempt: 1 }),
+  });
+  assert(stopResume.status === 409 && stopResume.body?.error === 'conflict', `unsafe stop resume accepted=${stopResume.status} ${JSON.stringify(stopResume.body)}`);
+  assert(stopRowQuery() === 'held|1|uncertain|true|true|false|false', 'refused resume mutated stopped run');
+  await stop(worker);
+  const stopClaim = await fetch(`${cfg.origin}/api/worker/v1/editorial/claim`, { method: 'POST', headers: { ...workerAuth, 'X-Ledger-Editorial-Managed': '1' } });
+  assert(stopClaim.status === 204, `stopped run direct claim status=${stopClaim.status}`);
+  assert(stopRowQuery() === 'held|1|uncertain|true|true|false|false', 'stopped run was requeued by direct claim');
+  assert(providerCalls().length === stopCalls.length, 'stopped run replayed model call on direct claim');
+  worker = startWorker();
+  await sleep(1500);
+  assert(worker.exitCode === null, `restarted worker exited: ${worker.getLog()}`);
+  const stopAfterReconnect = await api(ctx, stopEqPath);
+  assert(stopAfterReconnect.status === 200 && stopAfterReconnect.body?.id === stopRunId && stopAfterReconnect.body?.status === 'held' && stopAfterReconnect.body?.reason === 'uncertain' && stopAfterReconnect.body?.stopRequested === true && stopAfterReconnect.body?.resumeCheckpoint !== true, `stopped run changed on reconnect=${JSON.stringify(stopAfterReconnect.body)}`);
+  const callsAfterReconnect = providerCalls();
+  assert(callsAfterReconnect.length === stopCalls.length && JSON.stringify(callsAfterReconnect) === JSON.stringify(stopCalls), 'model calls replayed on reconnect');
+  assert(stopRowQuery() === 'held|1|uncertain|true|true|false|false', 'reconnect changed stopped run DB row');
+  assert(JSON.stringify(snap()) === JSON.stringify(stopBaseline), 'reconnect changed managed vault or inbox');
+  pass('managed cooperative Stop via browser finished in-flight call, settled held/uncertain without replay, refused unsafe resume, and preserved private checkpoint on reconnect');
+}
+
+try { await (process.env.LEDGER_CHECK_MANAGED === '1' ? managedMain() : modelMain()); } finally {
   try { await browser?.close(); } catch {}
   for (const child of kids) await stop(child);
 }

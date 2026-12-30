@@ -30,6 +30,22 @@ type editorialManifest struct {
 	Output *string `json:"output"`
 }
 
+type editorialPrivateEdit struct {
+	Kind             string `json:"kind"`
+	ExpectedRevision int    `json:"expectedRevision"`
+	Replacement      string `json:"replacement"`
+}
+
+type editorialManifestOptions struct {
+	privateCaptions bool
+	privateEdit     *editorialPrivateEdit
+}
+
+type editorialOutput struct {
+	chronicler.Result
+	Provenance string `json:"provenance,omitempty"`
+}
+
 func readEditorialManifest(path string, sandbox ...string) ([]byte, error) {
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsRune(path, 0) {
 		return nil, errors.New("manifest path invalid")
@@ -70,15 +86,61 @@ func readEditorialManifest(path string, sandbox ...string) ([]byte, error) {
 	return data, nil
 }
 
-func decodeEditorialManifest(data []byte) (chronicler.Spec, string, error) {
+func decodeEditorialManifestOptions(data []byte) (chronicler.Spec, string, editorialManifestOptions, error) {
+	var fields map[string]json.RawMessage
+	if err := strictEditorialJSON(data, &fields); err != nil {
+		return chronicler.Spec{}, "", editorialManifestOptions{}, err
+	}
+	var options editorialManifestOptions
+	if raw, ok := fields["PrivateCaptions"]; ok {
+		if err := strictEditorialJSON(raw, &options.privateCaptions); err != nil {
+			return chronicler.Spec{}, "", editorialManifestOptions{}, err
+		}
+		delete(fields, "PrivateCaptions")
+	}
+	if raw, ok := fields["PrivateEdit"]; ok {
+		var editFields map[string]json.RawMessage
+		if err := strictEditorialJSON(raw, &editFields); err != nil {
+			return chronicler.Spec{}, "", editorialManifestOptions{}, err
+		}
+		if len(editFields) != 3 {
+			return chronicler.Spec{}, "", editorialManifestOptions{}, errors.New("PrivateEdit invalid")
+		}
+		for _, key := range []string{"kind", "expectedRevision", "replacement"} {
+			value, ok := editFields[key]
+			if !ok || strings.TrimSpace(string(value)) == "null" {
+				return chronicler.Spec{}, "", editorialManifestOptions{}, errors.New("PrivateEdit invalid")
+			}
+		}
+		var edit editorialPrivateEdit
+		if err := strictEditorialJSON(raw, &edit); err != nil {
+			return chronicler.Spec{}, "", editorialManifestOptions{}, err
+		}
+		options.privateEdit = &edit
+		delete(fields, "PrivateEdit")
+	}
+	remaining, err := json.Marshal(fields)
+	if err != nil {
+		return chronicler.Spec{}, "", editorialManifestOptions{}, err
+	}
 	var manifest editorialManifest
-	if err := strictEditorialJSON(data, &manifest); err != nil {
-		return chronicler.Spec{}, "", err
+	if err := strictEditorialJSON(remaining, &manifest); err != nil {
+		return chronicler.Spec{}, "", editorialManifestOptions{}, err
 	}
 	if manifest.Output == nil || *manifest.Output == "" {
-		return chronicler.Spec{}, "", errors.New("output path required")
+		return chronicler.Spec{}, "", editorialManifestOptions{}, errors.New("output path required")
 	}
-	return manifest.Spec, *manifest.Output, nil
+	return manifest.Spec, *manifest.Output, options, nil
+}
+
+func decodeEditorialManifestMode(data []byte) (chronicler.Spec, string, bool, error) {
+	spec, output, options, err := decodeEditorialManifestOptions(data)
+	return spec, output, options.privateCaptions, err
+}
+
+func decodeEditorialManifest(data []byte) (chronicler.Spec, string, error) {
+	spec, output, _, err := decodeEditorialManifestMode(data)
+	return spec, output, err
 }
 
 func editorialOwner(info os.FileInfo) bool {
@@ -331,7 +393,11 @@ func editorialResultPresent(result chronicler.Result) bool {
 }
 
 func writeEditorialOutput(output string, result chronicler.Result) error {
-	data, err := json.Marshal(result)
+	return writeEditorialResult(output, result, "")
+}
+
+func writeEditorialResult(output string, result chronicler.Result, provenance string) error {
+	data, err := json.Marshal(editorialOutput{Result: result, Provenance: provenance})
 	if err != nil {
 		return err
 	}
@@ -397,13 +463,29 @@ func runEditorial(ctx context.Context, manifestPath string) error {
 	if err != nil {
 		return fail("manifest", "manifest rejected")
 	}
-	spec, outputRaw, err := decodeEditorialManifest(data)
+	spec, outputRaw, options, err := decodeEditorialManifestOptions(data)
 	if err != nil {
 		return fail("manifest", "manifest rejected")
+	}
+	if options.privateEdit != nil && options.privateCaptions {
+		return fail("manifest", "PrivateEdit cannot combine with PrivateCaptions")
+	}
+	if options.privateEdit != nil && preflight == "1" {
+		return fail("config", "PrivateEdit cannot combine with preflight")
 	}
 	spec, output, err := prepareEditorialSpec(rootPath, spec, outputRaw, manifestPath)
 	if err != nil {
 		return fail("path", "manifest paths rejected")
+	}
+	provenance := ""
+	if options.privateCaptions {
+		prepared, cleanup, prepareErr := prepareEditorialCaptions(rootPath, spec)
+		if prepareErr != nil {
+			return fail("input", "private captions rejected")
+		}
+		spec = prepared
+		defer cleanup()
+		provenance = editorialCaptionsProvenance
 	}
 	// Preflight validates paths, archive, recording, and mapping without model calls or writes.
 	if preflight == "1" {
@@ -416,6 +498,19 @@ func runEditorial(ctx context.Context, manifestPath string) error {
 		os.Getenv("LEDGER_EDITORIAL_CREDENTIAL_ENV") != spec.CredentialEnv {
 		return fail("config", "model endpoint and credential reference must be approved by launcher")
 	}
+	if options.privateEdit != nil {
+		result, editErr := chronicler.EditPrivateDraft(ctx, spec, options.privateEdit.Kind, options.privateEdit.ExpectedRevision, options.privateEdit.Replacement)
+		if editErr != nil {
+			if ctx.Err() != nil {
+				return fail("cancelled", "editorial run cancelled")
+			}
+			return fail("engine", "private edit failed")
+		}
+		if err := writeEditorialResult(output, result, provenance); err != nil {
+			return fail("output", "result output failed")
+		}
+		return nil
+	}
 	result, genErr := chronicler.Generate(ctx, spec)
 	if genErr != nil {
 		if editorialResultPresent(result) {
@@ -425,7 +520,7 @@ func runEditorial(ctx context.Context, manifestPath string) error {
 			if result.Reason == "" {
 				result.Reason = "Editorial generation did not complete"
 			}
-			if err := writeEditorialOutput(output, result); err != nil {
+			if err := writeEditorialResult(output, result, provenance); err != nil {
 				return fail("output", "result output failed")
 			}
 		}
@@ -434,7 +529,7 @@ func runEditorial(ctx context.Context, manifestPath string) error {
 		}
 		return fail("engine", "editorial generation failed")
 	}
-	if err := writeEditorialOutput(output, result); err != nil {
+	if err := writeEditorialResult(output, result, provenance); err != nil {
 		return fail("output", "result output failed")
 	}
 	return nil

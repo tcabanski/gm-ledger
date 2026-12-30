@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -57,6 +60,7 @@ type editorialModelSetup struct {
 	Mapping       map[string]string
 	ModelEndpoint string
 	CredentialEnv string
+	Library       []chronicler.LedgerLibrarySource
 }
 
 func modelEditorialEnabled() (bool, error) {
@@ -324,14 +328,23 @@ func buildModelEditorialSpec(rootPath string, setup *editorialModelSetup, claim 
 	if gmMatches != 1 {
 		return chronicler.Spec{}, errors.New("claim rejected")
 	}
-	if err := validateEditorialSnapshot(rootPath, setup.VaultDir, setup.Folder); err != nil {
-		return chronicler.Spec{}, err
-	}
-	if err := editorialInputFile(rootPath, setup.ArchivePath, editorialArchiveLimit); err != nil {
-		return chronicler.Spec{}, err
-	}
-	if err := editorialInputFile(rootPath, setup.ModelsPath, editorialModelsLimit); err != nil {
-		return chronicler.Spec{}, err
+	var library []chronicler.LedgerLibrarySource
+	if claim.Resume {
+		library = setup.Library
+	} else {
+		if err := validateEditorialSnapshot(rootPath, setup.VaultDir, setup.Folder); err != nil {
+			return chronicler.Spec{}, err
+		}
+		if err := editorialInputFile(rootPath, setup.ArchivePath, editorialArchiveLimit); err != nil {
+			return chronicler.Spec{}, err
+		}
+		if err := editorialInputFile(rootPath, setup.ModelsPath, editorialModelsLimit); err != nil {
+			return chronicler.Spec{}, err
+		}
+		var err error
+		if library, err = checkManagedLibrarySources(rootPath, setup.VaultDir, setup.Library, false); err != nil {
+			return chronicler.Spec{}, err
+		}
 	}
 	if editorialPathsOverlap(stateDir, setup.VaultDir) || editorialPathsOverlap(stateDir, setup.ArchivePath) ||
 		editorialPathsOverlap(stateDir, setup.ModelsPath) ||
@@ -354,7 +367,7 @@ func buildModelEditorialSpec(rootPath string, setup *editorialModelSetup, claim 
 		Timezone: claim.Input.Timezone, ArchivePath: setup.ArchivePath, ArchiveSHA256: setup.ArchiveSHA256,
 		StateDir: stateDir, VaultDir: setup.VaultDir, ModelsPath: setup.ModelsPath,
 		ModelEndpoint: setup.ModelEndpoint, CredentialEnv: setup.CredentialEnv,
-		Cast: seats, Mapping: mapping,
+		Cast: seats, Mapping: mapping, StrictHistory: claim.Input.Recording != nil, Library: library,
 	}, nil
 }
 
@@ -385,20 +398,49 @@ func (w *worker) claimEditorialModelJob(ctx context.Context, setup *editorialMod
 }
 
 func (w *worker) renewModelEditorialLease(ctx context.Context, runID string, attempt int64) bool {
+	valid, _ := w.renewModelEditorialLeaseState(ctx, runID, attempt)
+	return valid
+}
+
+func (w *worker) renewModelEditorialLeaseState(ctx context.Context, runID string, attempt int64) (bool, bool) {
 	if !validEditorialModelDigest(runID) || attempt < 1 {
-		return false
+		return false, false
 	}
 	payload, err := json.Marshal(editorial.LeaseRenewal{Attempt: attempt})
 	if err != nil {
-		return false
+		return false, false
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	status, _, err := w.doOnce(requestCtx, http.MethodPost, "/api/worker/v1/editorial/"+runID+"/renew", payload)
-	return err == nil && status == http.StatusNoContent
+	req, err := http.NewRequestWithContext(
+		requestCtx, http.MethodPost, w.base+"/api/worker/v1/editorial/"+runID+"/renew", bytes.NewReader(payload),
+	)
+	if err != nil {
+		return false, false
+	}
+	req.Header.Set("Authorization", "Bearer "+w.token)
+	req.Header.Set("X-Ledger-Environment", w.env)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONBody+1))
+	if err != nil || len(data) > maxJSONBody || resp.StatusCode != http.StatusNoContent {
+		return false, false
+	}
+	values := resp.Header.Values(editorial.StopHeader)
+	stopRequested := len(values) == 1 && values[0] == editorial.StopHeaderValue
+	return true, stopRequested
 }
 
-func (w *worker) startModelLeaseRenewal(ctx context.Context, runID string, attempt int64, cancelEngine context.CancelFunc) func() bool {
+func (w *worker) startModelLeaseRenewal(ctx context.Context, runID string, attempt int64, cancelEngine context.CancelFunc, requestStop ...func()) func() bool {
+	var onStop func()
+	if len(requestStop) > 0 {
+		onStop = requestStop[0]
+	}
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
 	var stopping atomic.Bool
@@ -414,12 +456,16 @@ func (w *worker) startModelLeaseRenewal(ctx context.Context, runID string, attem
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				if !w.renewModelEditorialLease(ctx, runID, attempt) {
+				valid, stopRequested := w.renewModelEditorialLeaseState(ctx, runID, attempt)
+				if !valid {
 					if !stopping.Load() && ctx.Err() == nil {
 						lost.Store(true)
 						cancelEngine()
 					}
 					return
+				}
+				if stopRequested && onStop != nil {
+					onStop()
 				}
 				timer.Reset(modelRenewInterval)
 			}
@@ -433,15 +479,33 @@ func (w *worker) startModelLeaseRenewal(ctx context.Context, runID string, attem
 	}
 }
 
+func modelResultNameForAttempt(attempt int64) string {
+	if attempt <= 1 {
+		return modelResultName
+	}
+	return "result-" + strconv.FormatInt(attempt, 10) + ".json"
+}
+
+func (w *worker) reserveModelEditorialAttempt(runID string, attempt int64, resume bool) error {
+	if resume && attempt < 2 {
+		return errors.New("invalid editorial reservation")
+	}
+	return w.createEditorialReservation(runID, attempt)
+}
+
 func (w *worker) writeModelEditorialResult(runID string, result chronicler.Result) error {
-	if !validEditorialModelDigest(runID) {
+	return w.writeModelEditorialResultAttempt(runID, 1, result)
+}
+
+func (w *worker) writeModelEditorialResultAttempt(runID string, attempt int64, result chronicler.Result) error {
+	if !validEditorialModelDigest(runID) || attempt < 1 {
 		return errors.New("invalid run")
 	}
 	data, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	rel := path.Join(modelStateDir, runID, modelResultName)
+	rel := path.Join(modelStateDir, runID, modelResultNameForAttempt(attempt))
 	file, err := w.root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return errors.New("result unavailable")
@@ -480,15 +544,28 @@ func (w *worker) processModelEditorialClaim(ctx context.Context, setup *editoria
 	if ctx.Err() != nil {
 		return
 	}
-	if !modelClaimAgrees(setup, claim.Input) {
+	if !modelClaimAgrees(setup, claim.Input) || claim.Resume && claim.Attempt < 2 {
 		w.logger.Printf("editorial claim rejected")
 		return
 	}
-	if !w.renewModelEditorialLease(ctx, claim.ID, claim.Attempt) {
+	valid, stop := w.renewModelEditorialLeaseState(ctx, claim.ID, claim.Attempt)
+	if !valid {
 		w.logger.Printf("editorial lease unavailable")
 		return
 	}
-	if err := w.createEditorialReservation(claim.ID, claim.Attempt); err != nil {
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	var stopRequested atomic.Bool
+	requestStop := func() {
+		stopOnce.Do(func() {
+			stopRequested.Store(true)
+			close(stopCh)
+		})
+	}
+	if stop {
+		requestStop()
+	}
+	if err := w.reserveModelEditorialAttempt(claim.ID, claim.Attempt, claim.Resume); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			w.replayModelEditorial(ctx, claim.ID, claim.Attempt)
 			return
@@ -506,13 +583,18 @@ func (w *worker) processModelEditorialClaim(ctx context.Context, setup *editoria
 	rootPath := w.sandboxRoot()
 	spec, err := buildModelEditorialSpec(rootPath, setup, claim, stateDir)
 	if err != nil {
-		w.logger.Printf("editorial source rejected")
-		_ = w.postEditorialSettlement(ctx, claim.ID, editorial.Settlement{Attempt: claim.Attempt, Status: "held", Reason: "source_rejected"})
+		reason := "source_rejected"
+		if claim.Resume {
+			reason = "uncertain"
+		}
+		w.logger.Printf("editorial %s", reason)
+		_ = w.postEditorialSettlement(ctx, claim.ID, editorial.Settlement{Attempt: claim.Attempt, Status: "held", Reason: reason})
 		return
 	}
+	spec.StopRequested = stopCh
 	engineCtx, cancelEngine := context.WithCancel(ctx)
 	defer cancelEngine()
-	stopRenewal := w.startModelLeaseRenewal(ctx, claim.ID, claim.Attempt, cancelEngine)
+	stopRenewal := w.startModelLeaseRenewal(ctx, claim.ID, claim.Attempt, cancelEngine, requestStop)
 	leaseLost := false
 	settle := func(reason string, ready bool, edition *editorial.Edition) {
 		if leaseLost || ctx.Err() != nil {
@@ -534,28 +616,70 @@ func (w *worker) processModelEditorialClaim(ctx context.Context, setup *editoria
 			w.logger.Printf("editorial settlement failed")
 		}
 	}
-	if err := chronicler.CheckInput(spec); err != nil {
-		leaseLost = stopRenewal()
-		if leaseLost || ctx.Err() != nil {
+	if !claim.Resume {
+		if err := chronicler.CheckInput(spec); err != nil {
+			leaseLost = stopRenewal()
+			if leaseLost || ctx.Err() != nil {
+				return
+			}
+			if stopRequested.Load() {
+				w.logger.Printf("editorial stop without checkpoint")
+				settle("uncertain", false, nil)
+				return
+			}
+			w.logger.Printf("editorial source rejected")
+			settle("source_rejected", false, nil)
 			return
 		}
-		w.logger.Printf("editorial source rejected")
-		settle("source_rejected", false, nil)
-		return
 	}
-	result, genErr := chronicler.Generate(engineCtx, spec)
+	var result chronicler.Result
+	var genErr error
+	if claim.Resume {
+		result, genErr = chronicler.Resume(engineCtx, spec)
+	} else {
+		result, genErr = chronicler.Generate(engineCtx, spec)
+	}
 	leaseLost = stopRenewal()
 	if leaseLost || ctx.Err() != nil {
 		return
 	}
+	stopped := errors.Is(genErr, chronicler.ErrRunStopped)
+	if !stopped && !stopRequested.Load() {
+		valid, stop := w.renewModelEditorialLeaseState(ctx, claim.ID, claim.Attempt)
+		if !valid {
+			w.logger.Printf("editorial lease unavailable")
+			return
+		}
+		if stop {
+			requestStop()
+		}
+	}
+	stopped = stopped || genErr == nil && stopRequested.Load()
+	wroteResult := false
 	if editorialResultPresent(result) {
-		if err := w.writeModelEditorialResult(claim.ID, result); err != nil {
+		if err := w.writeModelEditorialResultAttempt(claim.ID, claim.Attempt, result); err != nil {
 			w.logger.Printf("editorial result state unavailable")
 			settle("uncertain", false, nil)
 			return
 		}
+		wroteResult = true
+	}
+	if stopped || result.Status == "stopped" {
+		reason := "uncertain"
+		if result.Status == "stopped" && !result.StopUncertain && result.ResumeAvailable &&
+			wroteResult && errors.Is(genErr, chronicler.ErrRunStopped) {
+			reason = "stopped"
+		}
+		w.logger.Printf("editorial %s", reason)
+		settle(reason, false, nil)
+		return
 	}
 	if genErr != nil {
+		if result.StopUncertain || claim.Resume && errors.Is(genErr, chronicler.ErrResumeUnavailable) {
+			w.logger.Printf("editorial uncertain")
+			settle("uncertain", false, nil)
+			return
+		}
 		w.logger.Printf("editorial generation rejected")
 		settle("model_rejected", false, nil)
 		return
