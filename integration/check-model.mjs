@@ -936,6 +936,37 @@ async function managedMain() {
   assert(!editNeedles.some((needle) => containsNeedle(editLogs, needle)), 'edit sequence leaked private draft or secret bytes to server or worker logs');
   pass(`managed browser edit lost POST response and read back action via GET, reviewed one provider call, advanced full revision ${oldRevision}->${oldRevision + 1} no-store on same run, and reopened same preview without source changes`);
 
+  const existingEditActionId = editActionId;
+  const statusBaselineCalls = afterRestartCalls();
+  await stop(worker);
+  const priorWorkerSeen = psql(`select last_seen::text from worker where id = 'fixture-worker'`);
+  await stop(server);
+  server = await startServer();
+  worker = startWorker();
+  await waitUntil(() => {
+    if (worker.exitCode !== null) throw fatal(`managed status restart worker exited: ${worker.getLog()}`);
+    return psql(`select last_seen::text from worker where id = 'fixture-worker'`) !== priorWorkerSeen;
+  }, 10000, 100, 'managed status restart worker heartbeat');
+  const editStatusUrl = `${editPostUrl}/${existingEditActionId}`;
+  const acceptedStatus = await ctx.request.fetch(editStatusUrl, { method: 'GET', failOnStatusCode: false });
+  const acceptedStatusText = await acceptedStatus.text();
+  assert(acceptedStatus.status() === 200, `restarted edit status=${acceptedStatus.status()} body=${acceptedStatusText}`);
+  assert((acceptedStatus.headers()['cache-control'] || '').toLowerCase() === 'no-store', 'restarted edit status missing exact no-store');
+  assert(acceptedStatusText.trim() === JSON.stringify({ status: 'accepted' }), `restarted edit status body=${acceptedStatusText}`);
+  const unknownActionId = existingEditActionId === 'f'.repeat(64) ? 'e'.repeat(64) : 'f'.repeat(64);
+  const unknownStatus = await ctx.request.fetch(`${editPostUrl}/${unknownActionId}`, { method: 'GET', failOnStatusCode: false });
+  const unknownStatusText = await unknownStatus.text();
+  assert(unknownStatus.status() === 404, `unknown edit status=${unknownStatus.status()} body=${unknownStatusText}`);
+  assert((unknownStatus.headers()['cache-control'] || '').toLowerCase() === 'no-store', 'unknown edit status missing exact no-store');
+  assert(unknownStatusText.trim() === JSON.stringify({ error: 'not_found' }), `unknown edit status body=${unknownStatusText}`);
+  const restartedPreview = await ctx.request.fetch(previewUrl, { method: 'GET', failOnStatusCode: false });
+  const restartedPreviewText = await restartedPreview.text();
+  assert(restartedPreview.status() === 200, `restarted preview status=${restartedPreview.status()}`);
+  assert((restartedPreview.headers()['cache-control'] || '').toLowerCase() === 'no-store', 'restarted preview missing no-store');
+  assert(restartedPreviewText === updatedText, 'restarted preview differed');
+  assert(afterRestartCalls() === statusBaselineCalls, 'edit status restart replayed model calls');
+  pass('after server and worker restart same-ID GET returned accepted from worker-only receipt with exact no-store, unknown ID 404 without replay, and preview/model calls unchanged');
+
   psql(`update slot set start_at = case id
     when ${q(slotTwo)} then '2026-01-02T18:50:00Z'::timestamptz
     when ${q(slotThree)} then '2026-01-02T19:10:00Z'::timestamptz

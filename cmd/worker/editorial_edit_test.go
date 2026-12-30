@@ -7,10 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gm-ledger/internal/editorial"
 )
 
 func TestPrivateEditManifestFieldExactOptional(t *testing.T) {
@@ -85,6 +90,103 @@ func TestEditorialWebEditRecordsCapWithoutEviction(t *testing.T) {
 	count, err := w.countEditorialWebEditRecords(runID)
 	if err != nil || count != editorialWebEditMaxRetained {
 		t.Fatalf("retained records=%d err=%v", count, err)
+	}
+}
+
+func TestEditorialWebEditStatusRecordDistinguishesMissingAndCorrupt(t *testing.T) {
+	w, dir := newEditorialTestWorker(t)
+	w.rootPath = dir
+	if err := w.initModelState(); err != nil {
+		t.Fatal(err)
+	}
+	runID := strings.Repeat("d", 64)
+	if _, err := w.ensureModelRunState(runID); err != nil {
+		t.Fatal(err)
+	}
+	actionID := strings.Repeat("e", 64)
+	if status, err := w.readEditorialWebEditStatusRecord(runID, actionID); !errors.Is(err, errEditorialWebEditMissing) || status != "" {
+		t.Fatalf("missing record status=%q err=%v", status, err)
+	}
+	if got := w.readEditorialWebEditStatus(runID, actionID); got != "uncertain" {
+		t.Fatalf("missing replay status=%q", got)
+	}
+	recordPath := filepath.Join(dir, modelStateDir, runID, editorialWebEditPrefix+actionID+editorialWebEditSuffix)
+	if _, err := os.Lstat(recordPath); !os.IsNotExist(err) {
+		t.Fatalf("missing read created record: %v", err)
+	}
+	if existed, err := w.createEditorialWebEditReservation(runID, actionID); err != nil || existed {
+		t.Fatalf("reservation existed=%v err=%v", existed, err)
+	}
+	if err := w.updateEditorialWebEditStatus(runID, actionID, "accepted"); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := w.readEditorialWebEditStatusRecord(runID, actionID); err != nil || status != "accepted" {
+		t.Fatalf("accepted record status=%q err=%v", status, err)
+	}
+	if err := os.Chmod(recordPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(recordPath, []byte(`{"id":"`+actionID+`","status":"accepted","extra":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := w.readEditorialWebEditStatusRecord(runID, actionID); err == nil || errors.Is(err, errEditorialWebEditMissing) || status != "" {
+		t.Fatalf("corrupt record status=%q err=%v", status, err)
+	}
+	if got := w.readEditorialWebEditStatus(runID, actionID); got != "uncertain" {
+		t.Fatalf("corrupt replay status=%q", got)
+	}
+}
+
+func TestEditorialEditStatusProcessPostsStrictResult(t *testing.T) {
+	w, dir := newEditorialTestWorker(t)
+	w.rootPath = dir
+	if err := w.initModelState(); err != nil {
+		t.Fatal(err)
+	}
+	runID := strings.Repeat("f", 64)
+	if _, err := w.ensureModelRunState(runID); err != nil {
+		t.Fatal(err)
+	}
+	actionID := strings.Repeat("1", 64)
+	if existed, err := w.createEditorialWebEditReservation(runID, actionID); err != nil || existed {
+		t.Fatalf("reservation existed=%v err=%v", existed, err)
+	}
+	if err := w.updateEditorialWebEditStatus(runID, actionID, "held"); err != nil {
+		t.Fatal(err)
+	}
+	type observed struct {
+		path string
+		body []byte
+	}
+	got := make(chan observed, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got <- observed{path: r.URL.Path, body: body}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	w.base, w.token, w.env, w.client = server.URL, "token", "environment", server.Client()
+	claimID := strings.Repeat("2", 64)
+	w.processEditorialEditStatus(context.Background(), &editorial.EditStatusClaim{
+		ID: claimID, RunID: runID, ActionID: actionID,
+	})
+	observedReq := <-got
+	if observedReq.path != editorialEditStatusPath+claimID {
+		t.Fatalf("result path=%q", observedReq.path)
+	}
+	var result editorial.EditStatusResult
+	if err := strictEditorialJSON(observedReq.body, &result); err != nil ||
+		!editorial.ValidEditStatusResult(result) || result.Status != "held" {
+		t.Fatalf("result body=%s status=%+v err=%v", observedReq.body, result, err)
+	}
+	missingID := strings.Repeat("3", 64)
+	w.processEditorialEditStatus(context.Background(), &editorial.EditStatusClaim{
+		ID: missingID, RunID: runID, ActionID: strings.Repeat("4", 64),
+	})
+	observedReq = <-got
+	if err := strictEditorialJSON(observedReq.body, &result); err != nil ||
+		result.Status != editorial.EditStatusMissing {
+		t.Fatalf("missing result body=%s err=%v", observedReq.body, err)
 	}
 }
 

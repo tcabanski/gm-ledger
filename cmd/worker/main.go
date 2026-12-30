@@ -673,6 +673,7 @@ func run(ctx context.Context) error {
 			w.pollEditorialPreview(ctx)
 			if managedEditorial {
 				w.pollEditorialModelView(ctx, managedSetup, nil)
+				w.pollEditorialEditStatus(ctx)
 			}
 		}
 		if modelEditorial && modelDone != nil {

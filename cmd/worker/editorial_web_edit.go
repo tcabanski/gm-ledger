@@ -19,13 +19,15 @@ import (
 )
 
 const (
-	editorialWebEditClaimPath   = "/api/worker/v1/editorial/edits/claim"
-	editorialWebEditPath        = "/api/worker/v1/editorial/edits/"
-	editorialWebEditRecordMax   = 8 << 10
-	editorialWebEditMaxRetained = 64
-	editorialWebEditPrefix      = "edit-"
-	editorialWebEditSuffix      = ".json"
-	editorialWebEditTempPrefix  = ".edit-tmp-"
+	editorialWebEditClaimPath    = "/api/worker/v1/editorial/edits/claim"
+	editorialWebEditPath         = "/api/worker/v1/editorial/edits/"
+	editorialEditStatusClaimPath = "/api/worker/v1/editorial/edit-status/claim"
+	editorialEditStatusPath      = "/api/worker/v1/editorial/edit-status/"
+	editorialWebEditRecordMax    = 8 << 10
+	editorialWebEditMaxRetained  = 64
+	editorialWebEditPrefix       = "edit-"
+	editorialWebEditSuffix       = ".json"
+	editorialWebEditTempPrefix   = ".edit-tmp-"
 )
 
 type editorialWebEditRecord struct {
@@ -33,7 +35,10 @@ type editorialWebEditRecord struct {
 	Status string `json:"status"`
 }
 
-var errEditorialWebEditCapacity = errors.New("editorial edit record capacity reached")
+var (
+	errEditorialWebEditCapacity = errors.New("editorial edit record capacity reached")
+	errEditorialWebEditMissing  = errors.New("editorial edit record missing")
+)
 
 func (w *worker) countEditorialWebEditRecords(runID string) (int, error) {
 	dir, err := w.root.Open(path.Join(modelStateDir, runID))
@@ -183,40 +188,51 @@ func (w *worker) createEditorialWebEditReservation(runID, actionID string) (bool
 	return false, nil
 }
 
-func (w *worker) readEditorialWebEditStatus(runID, actionID string) string {
+func (w *worker) readEditorialWebEditStatusRecord(runID, actionID string) (string, error) {
 	rel, ok := editorialWebEditRecordPath(runID, actionID)
 	if !ok {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record path")
 	}
 	info, err := w.root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", errEditorialWebEditMissing
+	}
 	if err != nil || requirePrivateEditorialFile(info) != nil {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record")
 	}
 	file, err := w.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record")
 	}
 	defer func() { _ = file.Close() }()
 	opened, err := file.Stat()
 	if err != nil || requirePrivateEditorialFile(opened) != nil || !os.SameFile(info, opened) ||
 		opened.Size() > editorialWebEditRecordMax {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, editorialWebEditRecordMax+1))
 	if err != nil || len(data) > editorialWebEditRecordMax {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record")
 	}
 	var record editorialWebEditRecord
 	if err := strictEditorialJSON(data, &record); err != nil {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record")
 	}
 	if record.ID != "" && record.ID != actionID {
-		return "uncertain"
+		return "", errors.New("invalid editorial edit record")
 	}
 	if !validEditorialWebEditStatus(record.Status) {
+		return "", errors.New("invalid editorial edit record")
+	}
+	return record.Status, nil
+}
+
+func (w *worker) readEditorialWebEditStatus(runID, actionID string) string {
+	status, err := w.readEditorialWebEditStatusRecord(runID, actionID)
+	if err != nil {
 		return "uncertain"
 	}
-	return record.Status
+	return status
 }
 
 func (w *worker) updateEditorialWebEditStatus(runID, actionID, status string) error {
@@ -493,5 +509,66 @@ func (w *worker) pollEditorialWebEdits(ctx context.Context, setup *managedEditor
 		if !sleepContext(ctx, pollPeriod) {
 			return
 		}
+	}
+}
+
+func (w *worker) claimEditorialEditStatus(ctx context.Context) (*editorial.EditStatusClaim, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	status, body, err := w.doOnce(requestCtx, http.MethodPost, editorialEditStatusClaimPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNoContent {
+		return nil, nil
+	}
+	if status != http.StatusOK {
+		return nil, errors.New("edit status claim failed")
+	}
+	var claim editorial.EditStatusClaim
+	if err := strictEditorialJSON(body, &claim); err != nil || !editorial.ValidEditStatusClaim(claim) {
+		return nil, errors.New("invalid edit status claim")
+	}
+	return &claim, nil
+}
+
+func (w *worker) processEditorialEditStatus(ctx context.Context, claim *editorial.EditStatusClaim) {
+	if claim == nil || !editorial.ValidEditStatusClaim(*claim) {
+		w.logger.Printf("editorial edit status rejected")
+		return
+	}
+	result := editorial.EditStatusResult{Status: "uncertain"}
+	recordStatus, err := w.readEditorialWebEditStatusRecord(claim.RunID, claim.ActionID)
+	if err == nil {
+		result.Status = recordStatus
+	} else if errors.Is(err, errEditorialWebEditMissing) {
+		result.Status = editorial.EditStatusMissing
+	}
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	status, _, err := w.do(requestCtx, http.MethodPost, editorialEditStatusPath+claim.ID, payload)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Printf("editorial edit status result failed")
+		}
+		return
+	}
+	if status != http.StatusNoContent {
+		w.logger.Printf("editorial edit status result rejected")
+	}
+}
+
+func (w *worker) pollEditorialEditStatus(ctx context.Context) {
+	claim, err := w.claimEditorialEditStatus(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Printf("editorial edit status claim failed")
+		}
+	} else if claim != nil {
+		w.processEditorialEditStatus(ctx, claim)
 	}
 }

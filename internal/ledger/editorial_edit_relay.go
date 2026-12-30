@@ -277,10 +277,15 @@ func (a *App) mountEditorialEdit(mux *http.ServeMux) {
 	if a.editorialEditRelay == nil {
 		a.editorialEditRelay = newEditorialEditRelay()
 	}
+	if a.editorialEditStatusRelay == nil {
+		a.editorialEditStatusRelay = newEditorialEditStatusRelay()
+	}
 	mux.HandleFunc("POST /api/campaigns/{id}/slots/{slot}/editorial/edit", a.requestEditorialEdit)
 	mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/edit/{action}", a.getEditorialEdit)
 	mux.HandleFunc("POST /api/worker/v1/editorial/edits/claim", a.claimEditorialEdit)
 	mux.HandleFunc("POST /api/worker/v1/editorial/edits/{action}", a.settleEditorialEdit)
+	mux.HandleFunc("POST /api/worker/v1/editorial/edit-status/claim", a.claimEditorialEditStatus)
+	mux.HandleFunc("POST /api/worker/v1/editorial/edit-status/{request}", a.settleEditorialEditStatus)
 }
 
 func (a App) authorizeEditorialEdit(r *http.Request, campaignID, slotID string, actor sessionInfo) (string, error) {
@@ -407,25 +412,26 @@ func (a App) getEditorialEdit(w http.ResponseWriter, r *http.Request) {
 	slotID := r.PathValue("slot")
 	runID, mode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
 	if err != nil {
-		failSchedule(w, err)
+		failSchedule(w, editorialEditStatusFailure(err))
 		return
 	}
 	if mode != "model" {
 		failSchedule(w, editorialUnavailable())
 		return
 	}
-	relay := a.editorialEditRelay
-	if relay == nil {
+	actionID := r.PathValue("action")
+	if !isLowerHexDigest(actionID) {
 		fail(w, http.StatusNotFound, "not_found")
 		return
 	}
-	status, ok := relay.status(r.PathValue("action"), campaignID, slotID, runID, time.Now())
-	if !ok {
-		fail(w, http.StatusNotFound, "not_found")
-		return
+	if relay := a.editorialEditRelay; relay != nil {
+		if status, ok := relay.status(actionID, campaignID, slotID, runID, time.Now()); ok {
+			w.Header().Set("Cache-Control", "no-store")
+			send(w, http.StatusOK, editorial.EditOutcome{Status: status})
+			return
+		}
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	send(w, http.StatusOK, editorial.EditOutcome{Status: status})
+	a.getEditorialEditStatusFallback(w, r, actor, campaignID, slotID, runID, actionID)
 }
 
 func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *editorialEditPending) (editorial.EditClaim, error) {

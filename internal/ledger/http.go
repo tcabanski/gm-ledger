@@ -23,20 +23,21 @@ import (
 const maxJSONBytes = 16 << 10
 
 type App struct {
-	Store                   *Store
-	Origin, Provider        string
-	WorkerFolderID          string
-	Assets                  fs.FS
-	DiscordPublicKey        string
-	DiscordAppID            string
-	Notify                  NotificationSender
-	Editorial               bool
-	EditorialModel          bool
-	ModelEditorial          bool
-	ManagedEditorial        bool
-	editorialRelay          *editorialRelay
-	editorialModelViewRelay *editorialModelViewRelay
-	editorialEditRelay      *editorialEditRelay
+	Store                    *Store
+	Origin, Provider         string
+	WorkerFolderID           string
+	Assets                   fs.FS
+	DiscordPublicKey         string
+	DiscordAppID             string
+	Notify                   NotificationSender
+	Editorial                bool
+	EditorialModel           bool
+	ModelEditorial           bool
+	ManagedEditorial         bool
+	editorialRelay           *editorialRelay
+	editorialModelViewRelay  *editorialModelViewRelay
+	editorialEditRelay       *editorialEditRelay
+	editorialEditStatusRelay *editorialEditStatusRelay
 }
 
 func (a App) editorialModelMode() bool {
@@ -119,6 +120,7 @@ func (a *App) Handler() (http.Handler, error) {
 		if app.ManagedEditorial {
 			app.editorialModelViewRelay = newEditorialModelViewRelay()
 			app.editorialEditRelay = newEditorialEditRelay()
+			app.editorialEditStatusRelay = newEditorialEditStatusRelay()
 			app.mountEditorialModelView(mux)
 			app.mountEditorialEdit(mux)
 			app.mountManagedScan(mux)
