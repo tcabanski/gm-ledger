@@ -30,6 +30,8 @@ type App struct {
 	DiscordPublicKey string
 	DiscordAppID     string
 	Notify           NotificationSender
+	Editorial        bool
+	editorialRelay   *editorialRelay
 }
 
 func (a *App) Handler() (http.Handler, error) {
@@ -99,6 +101,13 @@ func (a *App) Handler() (http.Handler, error) {
 	app.mountScheduleNotifySend(mux)
 	app.mountScheduleKeys(mux)
 	app.mountScheduleLegacy(mux)
+	if app.Editorial {
+		app.editorialRelay = newEditorialRelay()
+		app.mountEditorialQueue(mux)
+		mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/preview", app.previewEditorial)
+		mux.HandleFunc("POST /api/worker/v1/editorial/preview/claim", app.claimEditorialPreview)
+		mux.HandleFunc("POST /api/worker/v1/editorial/preview/{request}", app.settleEditorialPreview)
+	}
 	if app.DiscordPublicKey != "" {
 		mux.HandleFunc("POST /api/discord/interactions", app.discordInteraction)
 	}

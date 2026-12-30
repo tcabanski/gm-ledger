@@ -48,6 +48,7 @@ function readConfig() {
     tokenHash: process.env.LEDGER_WORKER_TOKEN_HASH || '',
     dbUser: process.env.LEDGER_DB_USER || db.user,
     ro: process.env.LEDGER_TEST_RO === '1',
+    m3: process.env.LEDGER_CHECK_M3 === '1',
   };
   for (const [name, p] of [['server', cfg.serverBin], ['worker', cfg.workerBin]]) {
     assert(p && fs.existsSync(p), `${name} binary is missing: ${p}`);
@@ -57,6 +58,10 @@ function readConfig() {
   assert(cfg.token, 'LEDGER_WORKER_TOKEN is required for worker API probes');
   assert(cfg.db && cfg.db.host && cfg.db.name && cfg.db.user, 'database config missing');
   assert(cfg.sourceRoot && fs.existsSync(cfg.sourceRoot), 'source fixture is missing');
+  if (cfg.m3) {
+    const fixtureZip = path.join(cfg.sourceRoot, 'Private Recap Fixture.zip');
+    assert(fs.existsSync(fixtureZip) && fs.statSync(fixtureZip).isFile(), 'M3 fixture ZIP is missing');
+  }
   return cfg;
 }
 
@@ -120,6 +125,8 @@ const baseEnv = {
   LEDGER_WORKER_TOKEN: cfg.token,
   LEDGER_WORKER_TOKEN_HASH: cfg.tokenHash,
 };
+delete baseEnv.LEDGER_SYNTHETIC_EDITORIAL;
+if (cfg.m3) baseEnv.LEDGER_SYNTHETIC_EDITORIAL = '1';
 
 const children = new Set();
 const pageErrors = [];
@@ -231,7 +238,12 @@ async function request(url, { method = 'GET', headers = {}, body, timeout = 8000
         json = JSON.parse(text);
       } catch {}
     }
-    return { status: res.status, body: json, text };
+    return {
+      status: res.status,
+      body: json,
+      text,
+      headers: Object.fromEntries(res.headers.entries()),
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -355,7 +367,39 @@ async function ctxReq(context, pathname, { method = 'GET', headers = {}, body } 
       json = JSON.parse(text);
     } catch {}
   }
-  return { status: res.status(), body: json, text };
+  return { status: res.status(), body: json, text, headers: res.headers() };
+}
+
+async function assertGeometry(page, width, selectors, label) {
+  await page.setViewportSize({ width, height: 900 });
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  const geo = await page.evaluate((query) => {
+    const vw = window.innerWidth;
+    const offenders = [];
+    for (const el of document.querySelectorAll(query)) {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (r.left < -1 || r.right > vw + 1) {
+        offenders.push(
+          `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} [${r.left.toFixed(1)},${r.right.toFixed(1)}]`,
+        );
+      }
+    }
+    return {
+      docOverflow: document.documentElement.scrollWidth - vw,
+      bodyOverflow: document.body.scrollWidth - vw,
+      offenders,
+      viewport: vw,
+    };
+  }, selectors);
+  assert(
+    geo.docOverflow <= 1 && geo.bodyOverflow <= 1 && geo.offenders.length === 0,
+    `${label} geometry failed at ${width}px: overflow=${geo.docOverflow}/${geo.bodyOverflow} offenders=${geo.offenders.join(', ')}`,
+  );
 }
 
 function workerHeaders(extra = {}) {
@@ -403,7 +447,7 @@ function sendDroppedAckEvent(jobId, payload) {
   });
 }
 
-async function oauthLogin(context, choice) {
+async function oauthLogin(context, choice, mode = '') {
   const page = await newPage(context);
   const statuses = [];
   const onResponse = (res) => {
@@ -415,7 +459,8 @@ async function oauthLogin(context, choice) {
   };
   page.on('response', onResponse);
   try {
-    await page.goto(`${cfg.origin}/auth/login`, { waitUntil: 'domcontentloaded' });
+    const loginPath = mode ? `/auth/login?mode=${encodeURIComponent(mode)}` : '/auth/login';
+    await page.goto(`${cfg.origin}${loginPath}`, { waitUntil: 'domcontentloaded' });
     const label = choice === 'operator' ? 'Continue as operator' : 'Continue as outsider';
     await page.getByRole('button', { name: label }).click();
     await page.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
@@ -441,10 +486,13 @@ const roArgs = [
   '--dev-bind',
   '/dev',
   '/dev',
-  '--ro-bind',
-  cfg.sourceRoot,
-  cfg.sourceRoot,
 ];
+if (cfg.m3) {
+  // The worker writes its private editorial journal under the sandbox while the
+  // source folder stays read-only via the later bind.
+  roArgs.push('--bind', cfg.sandbox, cfg.sandbox);
+}
+roArgs.push('--ro-bind', cfg.sourceRoot, cfg.sourceRoot);
 
 function startWorker() {
   if (cfg.ro) {
@@ -1164,39 +1212,10 @@ async function main() {
   worker = null;
 
   // Geometry at narrow phone and desktop widths.
+  const geometrySelectors =
+    'a, button, input, select, .app, .summary, .configure, .inspection, .actions, .editorial, .editorial-preview, .editorial-draft';
   for (const width of [320, 390, 1440]) {
-    await reopened.setViewportSize({ width, height: 900 });
-    await reopened.evaluate(
-      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-    );
-    const geo = await reopened.evaluate(() => {
-      const vw = window.innerWidth;
-      const offenders = [];
-      const nodes = document.querySelectorAll(
-        'a, button, input, select, .app, .summary, .configure, .inspection, .actions',
-      );
-      for (const el of nodes) {
-        const style = getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') continue;
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) continue;
-        if (r.left < -1 || r.right > vw + 1) {
-          offenders.push(
-            `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} [${r.left.toFixed(1)},${r.right.toFixed(1)}]`,
-          );
-        }
-      }
-      return {
-        docOverflow: document.documentElement.scrollWidth - vw,
-        bodyOverflow: document.body.scrollWidth - vw,
-        offenders,
-        viewport: vw,
-      };
-    });
-    assert(
-      geo.docOverflow <= 1 && geo.bodyOverflow <= 1 && geo.offenders.length === 0,
-      `geometry failed at ${width}px: overflow=${geo.docOverflow}/${geo.bodyOverflow} offenders=${geo.offenders.join(', ')}`,
-    );
+    await assertGeometry(reopened, width, geometrySelectors, 'M1');
   }
   await reopened.setViewportSize({ width: 1440, height: 900 });
   pass('geometry 320/390/1440: no horizontal overflow or clipped controls');
@@ -1291,6 +1310,799 @@ async function main() {
   await reopened.getByRole('link', { name: 'Saved from Tab B' }).waitFor();
   assert(!reopened.url().includes(`/campaigns/${campaignId}`), 'Back did not return to list');
   pass('reload and Back navigation kept session and verified view');
+
+  if (cfg.m3) {
+    const sqlLiteral = (value) => `'${String(value).replaceAll("'", "''")}'`;
+    const castIdByName = Object.fromEntries(created.cast.map((m) => [m.character, m.id]));
+    const slotId = created.slot.id;
+    const m3Revision = current.revision + 1;
+    const editorialBase = `/api/campaigns/${campaignId}/slots/${slotId}/editorial`;
+    const previewPath = `${editorialBase}/preview`;
+    const previewUrl = `${cfg.origin}${previewPath}`;
+    const editorialStateDir = path.join(cfg.sandbox, 'editorial-state');
+    const expectedDraft =
+      'Session recap\n' +
+      '[1] Mara Quill: The paper beacon is lit.\n' +
+      '[2] Orrin Vale: Keep the map dry.\n' +
+      '[3] Niko Vane: The beacon stays private.\n';
+    const secretNeedles = [
+      'Private Recap Fixture.zip',
+      'private-recap',
+      'rec-private-recap-fixture',
+      'Mara Quill',
+      'Orrin Vale',
+      'Niko Vane',
+      'Lantern Keeper',
+      'Cartographer',
+      'Fixture GM',
+      'Session recap',
+      'The paper beacon is lit.',
+      'Keep the map dry.',
+      'The beacon stays private.',
+      '900000000000000001',
+      '900000000000000002',
+      '900000000000000003',
+      '900000000000000008',
+      '900000000000000009',
+    ];
+    const assertStatusView = (res, expectedStatus, expectedId, label) => {
+      assert(res.status === 200, `${label} status=${res.status}`);
+      assert(res.body?.status === expectedStatus, `${label} status=${res.body?.status}`);
+      if (expectedId !== undefined) assert(res.body?.id === expectedId, `${label} id=${res.body?.id}`);
+      const keys = Object.keys(res.body || {}).sort();
+      assert(
+        keys.every((key) => ['id', 'status', 'reason'].includes(key)),
+        `${label} returned extra fields: ${keys.join(', ')}`,
+      );
+      for (const needle of secretNeedles) {
+        assert(!res.text.includes(needle), `${label} leaked ${needle}`);
+      }
+    };
+
+    const mutated = await psql(`
+      begin;
+      insert into account (id, name) values ('900000000000000001', 'Fixture GM')
+        on conflict (id) do nothing;
+      update campaign
+      set gm_id = '900000000000000001',
+          settings = jsonb_build_object(
+            'mode', 'full',
+            'guildId', '900000000000000008',
+            'recordingChannelId', '900000000000000009'
+          ),
+          revision = revision + 1
+      where id = ${sqlLiteral(campaignId)} and revision = ${current.revision};
+      update slot
+      set date = '2025-01-15',
+          start_at = '2025-01-15T18:30:00Z',
+          duration_minutes = 120
+      where campaign_id = ${sqlLiteral(campaignId)} and id = ${sqlLiteral(slotId)};
+      update cast_member
+      set discord_id = '900000000000000002', is_gm = false
+      where campaign_id = ${sqlLiteral(campaignId)}
+        and id = ${sqlLiteral(castIdByName['Mara Quill'])}
+        and retired_at is null;
+      update cast_member
+      set discord_id = '900000000000000003', is_gm = false
+      where campaign_id = ${sqlLiteral(campaignId)}
+        and id = ${sqlLiteral(castIdByName['Orrin Vale'])}
+        and retired_at is null;
+      insert into cast_member (campaign_id, id, character, discord_id, is_gm)
+      values (${sqlLiteral(campaignId)}, 'fixture-m3-gm', 'Niko Vane', '900000000000000001', true);
+      commit;
+      select
+        gm_id,
+        revision,
+        settings->>'mode',
+        settings->>'guildId',
+        settings->>'recordingChannelId',
+        (select count(*) from cast_member where campaign_id = c.id and retired_at is null),
+        (select string_agg(character || ':' || coalesce(discord_id, '') || ':' || is_gm::text, ',' order by lower(character))
+           from cast_member where campaign_id = c.id and retired_at is null),
+        (select date::text || '|' ||
+            to_char(start_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') || '|' ||
+            duration_minutes
+           from slot where campaign_id = c.id and id = ${sqlLiteral(slotId)})
+      from campaign c
+      where c.id = ${sqlLiteral(campaignId)};
+    `);
+    const expectedMutation = [
+      '900000000000000001',
+      String(m3Revision),
+      'full',
+      '900000000000000008',
+      '900000000000000009',
+      '3',
+      'Mara Quill:900000000000000002:false,Niko Vane:900000000000000001:true,Orrin Vale:900000000000000003:false',
+      '2025-01-15|2025-01-15T18:30:00Z|120',
+    ].join('|');
+    assert(mutated === expectedMutation, `M3 SQL mutation readback mismatch: ${mutated}`);
+    pass('M3 fixture campaign/SQL settings, numeric GM cast, and fixed completed slot prepared');
+
+    for (const [method, pathname] of [
+      ['GET', editorialBase],
+      ['POST', editorialBase],
+      ['GET', previewPath],
+    ]) {
+      const anon = await request(`${cfg.origin}${pathname}`, { method });
+      assert(
+        anon.status === 401 && anon.body?.error === 'unauthorized',
+        `M3 anonymous ${method} ${pathname} status=${anon.status}`,
+      );
+      for (const needle of secretNeedles) {
+        assert(!anon.text.includes(needle), `M3 anonymous ${method} ${pathname} leaked ${needle}`);
+      }
+    }
+    pass('M3 anonymous editorial status/enqueue/preview 401 with no leakage');
+
+    const playerCtx = await browser.newContext();
+    try {
+      await oauthLogin(playerCtx, 'operator', 'player');
+      const playerMe = await ctxReq(playerCtx, '/api/me');
+      assert(
+        playerMe.status === 200 &&
+          playerMe.body?.mode === 'player' &&
+          playerMe.body?.realAccountId === 'fixture-operator' &&
+          playerMe.body?.operator === false &&
+          playerMe.body?.account?.operator === false,
+        `M3 player session mismatch: ${playerMe.text}`,
+      );
+      const playerStatus = await ctxReq(playerCtx, editorialBase);
+      assert(
+        playerStatus.status === 403 && playerStatus.body?.error === 'forbidden',
+        `M3 player status=${playerStatus.status}`,
+      );
+      const playerQueue = await ctxReq(playerCtx, editorialBase, {
+        method: 'POST',
+        headers: {
+          Origin: cfg.origin,
+          'X-CSRF-Token': playerMe.body.csrf,
+          'If-Match': `"${m3Revision}"`,
+        },
+      });
+      assert(
+        playerQueue.status === 403 && playerQueue.body?.error === 'forbidden',
+        `M3 player enqueue status=${playerQueue.status}`,
+      );
+      const playerPreview = await ctxReq(playerCtx, previewPath);
+      assert(
+        playerPreview.status === 403 && playerPreview.body?.error === 'forbidden',
+        `M3 player preview status=${playerPreview.status}`,
+      );
+      for (const res of [playerStatus, playerQueue, playerPreview]) {
+        for (const needle of secretNeedles) {
+          assert(!res.text.includes(needle), `M3 player response leaked ${needle}`);
+        }
+      }
+    } finally {
+      await playerCtx.close();
+    }
+    pass('M3 explicit player (operator OAuth account) denied 403 for status/enqueue/preview');
+
+    const statusNone = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusNone, 'none', undefined, 'M3 owner status before queue');
+
+    const noCsrf = await ctxReq(opCtx, editorialBase, {
+      method: 'POST',
+      headers: { Origin: cfg.origin, 'If-Match': `"${m3Revision}"` },
+    });
+    assert(
+      noCsrf.status === 403 && noCsrf.body?.error === 'forbidden',
+      `M3 missing CSRF status=${noCsrf.status}`,
+    );
+    const staleIfMatch = await ctxReq(opCtx, editorialBase, {
+      method: 'POST',
+      headers: {
+        Origin: cfg.origin,
+        'X-CSRF-Token': csrf,
+        'If-Match': `"${m3Revision - 1}"`,
+      },
+    });
+    assert(
+      staleIfMatch.status === 409 && staleIfMatch.body?.error === 'stale_revision',
+      `M3 stale If-Match status=${staleIfMatch.status}`,
+    );
+    const statusAfterRejects = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusAfterRejects, 'none', undefined, 'M3 owner status after rejected queue');
+    pass('M3 missing CSRF 403 and stale If-Match 409 created no run');
+
+    await waitUntil(
+      async () => {
+        const r = await ctxReq(opCtx, '/api/folders');
+        return r.status === 200 && r.body.worker?.online === false;
+      },
+      15000,
+      250,
+      'M3 worker did not become offline before queue',
+    );
+    await reopened.getByRole('link', { name: 'Saved from Tab B' }).click();
+    await reopened.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
+    await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    assert((await reopened.getByLabel('Completed session date').inputValue()) === '2025-01-15', 'M3 date not reloaded');
+    assert((await reopened.getByLabel('UTC time').inputValue()) === '18:30:00', 'M3 time not reloaded');
+    assert((await reopened.getByLabel('Duration (minutes)').inputValue()) === '120', 'M3 duration not reloaded');
+    const m3Editorial = reopened.locator('.editorial');
+    await m3Editorial.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 10000 });
+    await m3Editorial.locator('.editorial-status').getByText('Not queued', { exact: true }).waitFor({ timeout: 10000 });
+
+    const [queueUiResp] = await Promise.all([
+      reopened.waitForResponse(
+        (r) => r.url() === `${cfg.origin}${editorialBase}` && r.request().method() === 'POST',
+      ),
+      m3Editorial.getByRole('button', { name: 'Queue private recap' }).click(),
+    ]);
+    assert(queueUiResp.status() === 201, `M3 queue button status=${queueUiResp.status()}`);
+    const queuedView = await queueUiResp.json();
+    assert(
+      /^[0-9a-f]{64}$/.test(queuedView.id || '') && queuedView.status === 'queued',
+      `M3 queue response=${JSON.stringify(queuedView)}`,
+    );
+    const runId = queuedView.id;
+    await m3Editorial.locator('.editorial-status').getByText('Queued', { exact: true }).waitFor({ timeout: 10000 });
+    await m3Editorial
+      .getByText('Queued. Work waits safely while the worker is offline and starts when the worker reconnects.', {
+        exact: false,
+      })
+      .waitFor({ timeout: 10000 });
+
+    const statusQueued = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusQueued, 'queued', runId, 'M3 owner status queued');
+
+    const duplicateQueue = await ctxReq(opCtx, editorialBase, {
+      method: 'POST',
+      headers: {
+        Origin: cfg.origin,
+        'X-CSRF-Token': csrf,
+        'If-Match': `"${m3Revision}"`,
+      },
+    });
+    assert(
+      duplicateQueue.status === 200 &&
+        duplicateQueue.body?.id === runId &&
+        duplicateQueue.body?.status === 'queued',
+      `M3 duplicate queue status=${duplicateQueue.status} body=${duplicateQueue.text}`,
+    );
+
+    await stopProcess(server);
+    server = await startServer();
+    const statusAfterServerRestart = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusAfterServerRestart, 'queued', runId, 'M3 owner status after server restart');
+    pass('M3 browser queued offline, duplicate 200 same ID, server restart kept queued run');
+
+    worker = startWorker();
+    await waitUntil(
+      async () => {
+        if (worker.spawnError) throw fatalError(worker.spawnError.message);
+        if (worker.exitCode !== null) throw fatalError(`M3 worker exited: ${logsOf(worker)}`);
+        const r = await ctxReq(opCtx, editorialBase);
+        if (r.status === 200 && r.body?.id === runId && r.body?.status === 'held') {
+          throw fatalError(`M3 run held: ${r.body.reason}`);
+        }
+        return r.status === 200 && r.body?.id === runId && r.body?.status === 'ready';
+      },
+      15000,
+      200,
+      'M3 worker did not complete private recap',
+    );
+    const statusReady = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusReady, 'ready', runId, 'M3 owner status ready');
+
+    await reopened.reload({ waitUntil: 'domcontentloaded' });
+    await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    await m3Editorial.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 10000 });
+    await m3Editorial.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 preview shown before request');
+    assert(
+      !(await m3Editorial.innerText()).includes('The paper beacon is lit.'),
+      'M3 draft text present before request',
+    );
+
+    const [previewResp1] = await Promise.all([
+      reopened.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET'),
+      m3Editorial.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(previewResp1.status() === 200, `M3 preview status=${previewResp1.status()}`);
+    assert(
+      (previewResp1.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+      `M3 preview cache-control=${previewResp1.headers()['cache-control']}`,
+    );
+    const previewText1 = await previewResp1.text();
+    const preview1 = JSON.parse(previewText1);
+    assert(preview1.draft === expectedDraft, `M3 mapped draft mismatch: ${JSON.stringify(preview1.draft)}`);
+    assert(
+      preview1.revision === 1 &&
+        preview1.review?.verdict === 'clean' &&
+        Array.isArray(preview1.review?.findings) &&
+        preview1.review.findings.length === 0,
+      `M3 preview review mismatch: ${JSON.stringify(preview1.review)}`,
+    );
+    assert(preview1.draft.includes('The paper beacon is lit.'), 'M3 known cue text missing');
+    await m3Editorial.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+    assert(
+      (await m3Editorial.locator('.editorial-draft').textContent()) === expectedDraft,
+      'M3 rendered draft mismatch',
+    );
+    const verdictText = await m3Editorial.locator('.editorial-preview .hint').innerText();
+    assert(
+      verdictText.includes('Review verdict:') && verdictText.includes('clean') && verdictText.includes('Revision 1'),
+      `M3 rendered review verdict=${verdictText}`,
+    );
+
+    await m3Editorial.getByRole('button', { name: 'Hide private recap' }).click();
+    await m3Editorial.getByRole('button', { name: 'Show private recap' }).waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 Hide kept preview visible');
+    const [previewResp2] = await Promise.all([
+      reopened.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET'),
+      m3Editorial.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(previewResp2.status() === 200, `M3 replay preview status=${previewResp2.status()}`);
+    const previewText2 = await previewResp2.text();
+    assert(previewText2 === previewText1, 'M3 preview replay was not byte-for-byte identical');
+    assert(
+      (previewResp2.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+      'M3 replay preview was not no-store',
+    );
+    await m3Editorial.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+    pass('M3 browser opened mapped recap/review with no-store and byte-for-byte replay');
+
+    // A valid terminal replay is accepted; a divergent terminal settle changes nothing.
+    const validTerminalReplay = await request(`${cfg.origin}/api/worker/v1/editorial/${runId}/settle`, {
+      method: 'POST',
+      headers: workerHeaders(),
+      body: { attempt: 1, status: 'ready' },
+    });
+    assert(
+      validTerminalReplay.status === 204,
+      `M3 valid terminal replay status=${validTerminalReplay.status}`,
+    );
+    const divergentTerminal = await request(`${cfg.origin}/api/worker/v1/editorial/${runId}/settle`, {
+      method: 'POST',
+      headers: workerHeaders(),
+      body: { attempt: 1, status: 'held', reason: 'uncertain' },
+    });
+    assert(
+      divergentTerminal.status === 409 && divergentTerminal.body?.error === 'conflict',
+      `M3 divergent terminal settle status=${divergentTerminal.status} body=${divergentTerminal.text}`,
+    );
+    const statusAfterTerminalProbes = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusAfterTerminalProbes, 'ready', runId, 'M3 owner status after terminal replay probes');
+    pass('M3 valid terminal ready replay 204; divergent terminal settle 409 conflict; run stayed ready');
+
+    const readyJournalPath = path.join(editorialStateDir, `${runId}.json`);
+    const readyJournalBytes = fs.readFileSync(readyJournalPath);
+
+    const revokedCtx = await browser.newContext();
+    try {
+      await oauthLogin(revokedCtx, 'operator');
+      const revokedMe = await ctxReq(revokedCtx, '/api/me');
+      assert(
+        revokedMe.status === 200 &&
+          revokedMe.body?.account?.id === 'fixture-operator' &&
+          revokedMe.body?.account?.operator === true &&
+          typeof revokedMe.body?.csrf === 'string' &&
+          revokedMe.body.csrf.length > 0,
+        `M3 second OP session mismatch: ${revokedMe.text}`,
+      );
+
+      await stopProcess(worker);
+      worker = null;
+      const foldersAfterStop = await ctxReq(opCtx, '/api/folders');
+      assert(
+        foldersAfterStop.status === 200 && foldersAfterStop.body.worker?.online === true,
+        'M3 worker heartbeat was not recent after stopping actual worker',
+      );
+
+      const pendingRevokedPreview = ctxReq(revokedCtx, previewPath);
+      const previewClaim = await waitUntil(
+        async () => {
+          const r = await request(`${cfg.origin}/api/worker/v1/editorial/preview/claim`, {
+            method: 'POST',
+            headers: workerHeaders(),
+          });
+          if (r.status === 200) return r.body;
+          if (r.status !== 204 || r.text !== '') {
+            throw fatalError(`M3 preview claim status=${r.status} body=${r.text}`);
+          }
+          return null;
+        },
+        2500,
+        25,
+        'M3 preview request was not claimable',
+      );
+      assert(
+        /^[0-9a-f]{64}$/.test(previewClaim?.id || '') && previewClaim.runId === runId,
+        `M3 preview claim mismatch: ${JSON.stringify(previewClaim)}`,
+      );
+      const revokedLogout = await ctxReq(revokedCtx, '/auth/logout', {
+        method: 'POST',
+        headers: { Origin: cfg.origin, 'X-CSRF-Token': revokedMe.body.csrf },
+      });
+      assert(revokedLogout.status === 204, `M3 second OP logout status=${revokedLogout.status}`);
+      const revokedReply = await request(
+        `${cfg.origin}/api/worker/v1/editorial/preview/${previewClaim.id}`,
+        {
+          method: 'POST',
+          headers: workerHeaders(),
+          body: { edition: preview1 },
+        },
+      );
+      assert(revokedReply.status === 204, `M3 preview reply status=${revokedReply.status}`);
+      const revokedPreview = await pendingRevokedPreview;
+      assert(
+        revokedPreview.status === 401 || revokedPreview.status === 403,
+        `M3 revoked preview status=${revokedPreview.status} body=${revokedPreview.text}`,
+      );
+      assert(
+        revokedPreview.status === 401
+          ? revokedPreview.body?.error === 'unauthorized'
+          : revokedPreview.body?.error === 'forbidden',
+        `M3 revoked preview error body=${revokedPreview.text}`,
+      );
+      assert(
+        (revokedPreview.headers['cache-control'] || '').toLowerCase().includes('no-store'),
+        `M3 revoked preview cache-control=${revokedPreview.headers['cache-control']}`,
+      );
+      for (const needle of [...secretNeedles, preview1.draft]) {
+        assert(!revokedPreview.text.includes(needle), `M3 revoked preview leaked ${needle}`);
+      }
+      const revokedMeAfter = await ctxReq(revokedCtx, '/api/me');
+      assert(
+        revokedMeAfter.status === 401 && revokedMeAfter.body?.error === 'unauthorized',
+        `M3 revoked session /api/me status=${revokedMeAfter.status}`,
+      );
+    } finally {
+      await revokedCtx.close();
+    }
+    const opMeAfterRevocation = await ctxReq(opCtx, '/api/me');
+    assert(
+      opMeAfterRevocation.status === 200 &&
+        opMeAfterRevocation.body?.account?.id === 'fixture-operator' &&
+        opMeAfterRevocation.body?.account?.operator === true,
+      `M3 original OP session affected: ${opMeAfterRevocation.text}`,
+    );
+    const statusAfterRevocation = await ctxReq(opCtx, editorialBase);
+    assertStatusView(statusAfterRevocation, 'ready', runId, 'M3 owner status after revoked preview');
+    assert(
+      isDeepStrictEqual(fs.readdirSync(editorialStateDir).sort(), [`${runId}.json`]),
+      `M3 revoked preview changed journal entries: ${fs.readdirSync(editorialStateDir).sort().join(', ')}`,
+    );
+    assert(
+      fs.readFileSync(readyJournalPath).equals(readyJournalBytes),
+      'M3 revoked preview changed ready journal bytes',
+    );
+    const dbAfterRevocation = await psql(`
+      select
+        (select count(*) from editorial_run),
+        (select status from editorial_run where id = ${sqlLiteral(runId)}),
+        (select attempt from editorial_run where id = ${sqlLiteral(runId)}),
+        (select revision from editorial_run where id = ${sqlLiteral(runId)}),
+        (select (deadline is null)::text from editorial_run where id = ${sqlLiteral(runId)}),
+        (select (reason is null)::text from editorial_run where id = ${sqlLiteral(runId)})
+    `);
+    assert(
+      dbAfterRevocation === `1|ready|1|${m3Revision}|true|true`,
+      `M3 revoked preview DB readback mismatch: ${dbAfterRevocation}`,
+    );
+    pass('M3 revoked preview request 401 no-store no bytes; original OP session and fixture unchanged');
+
+    const interruptedSlotId = 'fixture-m3-interrupted-slot';
+    const interruptedInsert = await psql(`
+      insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual)
+      values (
+        ${sqlLiteral(campaignId)},
+        ${sqlLiteral(interruptedSlotId)},
+        2,
+        '2025-01-16',
+        '2025-01-16T18:30:00Z',
+        120,
+        false
+      )
+      returning campaign_id || '|' || id || '|' || number::text || '|' || date::text || '|' ||
+        to_char(start_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') || '|' ||
+        duration_minutes::text || '|' || m1_manual::text;
+    `);
+    assert(
+      interruptedInsert === `${campaignId}|${interruptedSlotId}|2|2025-01-16|2025-01-16T18:30:00Z|120|false`,
+      `M3 interrupted slot insert mismatch: ${interruptedInsert}`,
+    );
+    const revisionAfterInterruptedInsert = await psql(
+      `select revision::text from campaign where id = ${sqlLiteral(campaignId)}`,
+    );
+    assert(
+      revisionAfterInterruptedInsert === String(m3Revision),
+      `M3 interrupted slot changed campaign revision: ${revisionAfterInterruptedInsert}`,
+    );
+    const interruptedBase = `/api/campaigns/${campaignId}/slots/${interruptedSlotId}/editorial`;
+    const interruptedQueue = await ctxReq(opCtx, interruptedBase, {
+      method: 'POST',
+      headers: {
+        Origin: cfg.origin,
+        'X-CSRF-Token': csrf,
+        'If-Match': `"${m3Revision}"`,
+      },
+    });
+    assert(
+      interruptedQueue.status === 201 &&
+        interruptedQueue.body?.status === 'queued' &&
+        /^[0-9a-f]{64}$/.test(interruptedQueue.body?.id || ''),
+      `M3 interrupted queue status=${interruptedQueue.status} body=${interruptedQueue.text}`,
+    );
+    const interruptedRunId = interruptedQueue.body.id;
+    assert(interruptedRunId !== runId, 'M3 interrupted run reused ready run ID');
+    const interruptedClaim = await request(`${cfg.origin}/api/worker/v1/editorial/claim`, {
+      method: 'POST',
+      headers: workerHeaders(),
+    });
+    assert(
+      interruptedClaim.status === 200 &&
+        interruptedClaim.body?.id === interruptedRunId &&
+        interruptedClaim.body?.attempt === 1 &&
+        interruptedClaim.body?.input?.start === '2025-01-16T18:30:00Z' &&
+        interruptedClaim.body?.input?.durationMinutes === 120,
+      `M3 interrupted claim status=${interruptedClaim.status} body=${interruptedClaim.text}`,
+    );
+    const advancedDeadline = await psql(`
+      update editorial_run
+      set deadline = clock_timestamp() - interval '1 second'
+      where id = ${sqlLiteral(interruptedRunId)}
+        and campaign_id = ${sqlLiteral(campaignId)}
+        and slot_id = ${sqlLiteral(interruptedSlotId)}
+        and status = 'running'
+        and attempt = 1
+        and revision = ${m3Revision}
+        and deadline > clock_timestamp()
+      returning id || '|' || status || '|' || attempt::text || '|' ||
+        (deadline <= clock_timestamp())::text || '|' ||
+        (reason is null)::text || '|' || revision::text;
+    `);
+    assert(
+      advancedDeadline === `${interruptedRunId}|running|1|true|true|${m3Revision}`,
+      `M3 interrupted deadline advance mismatch: ${advancedDeadline}`,
+    );
+    const lateReadySettle = await request(
+      `${cfg.origin}/api/worker/v1/editorial/${interruptedRunId}/settle`,
+      {
+        method: 'POST',
+        headers: workerHeaders(),
+        body: { attempt: 1, status: 'ready' },
+      },
+    );
+    assert(
+      lateReadySettle.status === 409 && lateReadySettle.body?.error === 'stale_generation',
+      `M3 late ready settle status=${lateReadySettle.status} body=${lateReadySettle.text}`,
+    );
+    const interruptedHeldRow = await psql(`
+      select status || '|' || attempt::text || '|' || coalesce(reason, '') || '|' ||
+        (deadline is null)::text || '|' || revision::text
+      from editorial_run
+      where id = ${sqlLiteral(interruptedRunId)}
+    `);
+    assert(
+      interruptedHeldRow === `held|1|uncertain|true|${m3Revision}`,
+      `M3 interrupted held readback mismatch: ${interruptedHeldRow}`,
+    );
+    pass('M3 second synthetic slot queued/claimed while stopped; DB-expired late ready 409 held uncertain attempt 1');
+
+    await waitUntil(
+      async () => {
+        const r = await ctxReq(opCtx, '/api/folders');
+        return r.status === 200 && r.body.worker?.online === false;
+      },
+      15000,
+      250,
+      'M3 worker did not become offline after ready',
+    );
+    const offlinePreview = await ctxReq(opCtx, previewPath);
+    assert(
+      offlinePreview.status === 503 && offlinePreview.body?.error === 'preview_unavailable',
+      `M3 offline preview status=${offlinePreview.status} body=${offlinePreview.text}`,
+    );
+    assert(
+      (offlinePreview.headers['cache-control'] || '').toLowerCase().includes('no-store'),
+      `M3 offline preview cache-control=${offlinePreview.headers['cache-control']}`,
+    );
+    for (const needle of ['Session recap', 'The paper beacon is lit.', 'Mara Quill', 'Orrin Vale', 'Niko Vane']) {
+      assert(!offlinePreview.text.includes(needle), `M3 offline preview leaked ${needle}`);
+    }
+    await reopened.reload({ waitUntil: 'domcontentloaded' });
+    await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    await m3Editorial.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 offline reload showed cached preview');
+    assert(
+      !(await reopened.locator('body').innerText()).includes('The paper beacon is lit.'),
+      'M3 offline reload contained cached draft',
+    );
+    const [offlineUiResp] = await Promise.all([
+      reopened.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET'),
+      m3Editorial.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(offlineUiResp.status() === 503, `M3 offline UI preview status=${offlineUiResp.status()}`);
+    const offlineUiBody = await offlineUiResp.text();
+    for (const needle of ['Session recap', 'The paper beacon is lit.', 'Mara Quill', 'Orrin Vale', 'Niko Vane']) {
+      assert(!offlineUiBody.includes(needle), `M3 offline UI preview leaked ${needle}`);
+    }
+    assert(
+      (offlineUiResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+      'M3 offline UI preview was not no-store',
+    );
+    await m3Editorial
+      .getByText('Preview worker unavailable. No draft is cached.', { exact: false })
+      .waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 offline UI showed cached preview');
+    pass('M3 offline preview 503 with no cached body');
+
+    worker = startWorker();
+    await waitUntil(
+      async () => {
+        if (worker.spawnError) throw fatalError(worker.spawnError.message);
+        if (worker.exitCode !== null) throw fatalError(`M3 restarted worker exited: ${logsOf(worker)}`);
+        const r = await ctxReq(opCtx, '/api/folders');
+        return r.status === 200 && r.body.worker?.online === true;
+      },
+      15000,
+      200,
+      'M3 restarted worker did not come online',
+    );
+    await reopened.reload({ waitUntil: 'domcontentloaded' });
+    await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    await m3Editorial.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 restart reload showed cached preview');
+    assert(
+      !(await reopened.locator('body').innerText()).includes('The paper beacon is lit.'),
+      'M3 restart reload contained cached draft',
+    );
+    const [restartedPreviewResp] = await Promise.all([
+      reopened.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET'),
+      m3Editorial.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(restartedPreviewResp.status() === 200, `M3 restarted preview status=${restartedPreviewResp.status()}`);
+    const restartedPreviewText = await restartedPreviewResp.text();
+    assert(restartedPreviewText === previewText1, 'M3 preview after worker restart was not byte-for-byte identical');
+    assert(
+      (restartedPreviewResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+      'M3 restarted preview was not no-store',
+    );
+    const restartedPreview = JSON.parse(restartedPreviewText);
+    assert(restartedPreview.draft === preview1.draft, 'M3 draft changed after worker restart');
+    await m3Editorial.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+    assert(
+      (await m3Editorial.locator('.editorial-draft').textContent()) === expectedDraft,
+      'M3 rendered draft changed after worker restart',
+    );
+
+    const journalNames = fs.readdirSync(editorialStateDir).sort();
+    assert(
+      isDeepStrictEqual(journalNames, [`${runId}.json`]),
+      `M3 editorial journal entries=${journalNames.join(', ')}`,
+    );
+    assert(
+      (fs.lstatSync(editorialStateDir).mode & 0o777) === 0o700,
+      'M3 editorial state directory is not owner-only',
+    );
+    const journalPath = path.join(editorialStateDir, `${runId}.json`);
+    const journalStat = fs.lstatSync(journalPath);
+    assert(
+      journalStat.isFile() && !journalStat.isSymbolicLink() && (journalStat.mode & 0o777) === 0o600,
+      'M3 editorial journal file is not owner-only regular file',
+    );
+    const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+    assert(
+      journal.runId === runId && journal.attempt === 1 && journal.state === 'ready',
+      `M3 journal header mismatch: ${JSON.stringify({ runId: journal.runId, attempt: journal.attempt, state: journal.state })}`,
+    );
+    assert(
+      journal.settlement?.attempt === 1 &&
+        journal.settlement?.status === 'ready' &&
+        !journal.settlement?.reason,
+      `M3 journal settlement mismatch: ${JSON.stringify(journal.settlement)}`,
+    );
+    assert(isDeepStrictEqual(journal.edition, preview1), 'M3 journal edition does not match preview');
+    const originalRunScope = `campaign_id = ${sqlLiteral(campaignId)} and slot_id = ${sqlLiteral(slotId)}`;
+    const m3DbRow = await psql(`
+      select
+        (select count(*) from editorial_run where ${originalRunScope}),
+        coalesce((select id from editorial_run where ${originalRunScope}), ''),
+        coalesce((select status from editorial_run where ${originalRunScope}), ''),
+        coalesce((select attempt::text from editorial_run where ${originalRunScope}), ''),
+        coalesce((select revision::text from editorial_run where ${originalRunScope}), ''),
+        (select count(*) from editorial_run r
+          where r.campaign_id = ${sqlLiteral(campaignId)}
+            and r.slot_id = ${sqlLiteral(slotId)}
+            and (row_to_json(r)::text like '%Session recap%'
+              or row_to_json(r)::text like '%The paper beacon is lit.%'
+              or row_to_json(r)::text like '%Keep the map dry.%'
+              or row_to_json(r)::text like '%The beacon stays private.%'))
+    `);
+    assert(
+      m3DbRow === `1|${runId}|ready|1|${m3Revision}|0`,
+      `M3 original-slot DB editorial readback mismatch: ${m3DbRow}`,
+    );
+    pass('M3 restarted preview matched draft; one journal, original slot one ready DB run attempt 1, no draft in PostgreSQL');
+
+    assert(
+      isDeepStrictEqual(fs.readdirSync(editorialStateDir).sort(), [`${runId}.json`]),
+      `M3 interrupted run created a journal: ${fs.readdirSync(editorialStateDir).sort().join(', ')}`,
+    );
+    const interruptedStatusAfterRestart = await ctxReq(opCtx, interruptedBase);
+    assertStatusView(
+      interruptedStatusAfterRestart,
+      'held',
+      interruptedRunId,
+      'M3 interrupted owner status after worker restart',
+    );
+    assert(
+      interruptedStatusAfterRestart.body?.reason === 'uncertain',
+      `M3 interrupted hold reason=${interruptedStatusAfterRestart.body?.reason}`,
+    );
+    const interruptedRunScope = `campaign_id = ${sqlLiteral(campaignId)} and slot_id = ${sqlLiteral(interruptedSlotId)}`;
+    const interruptedDbRow = await psql(`
+      select
+        (select count(*) from editorial_run),
+        (select count(*) from editorial_run where ${interruptedRunScope}),
+        coalesce((select id from editorial_run where ${interruptedRunScope}), ''),
+        coalesce((select status from editorial_run where ${interruptedRunScope}), ''),
+        coalesce((select attempt::text from editorial_run where ${interruptedRunScope}), ''),
+        coalesce((select reason from editorial_run where ${interruptedRunScope}), ''),
+        coalesce((select (deadline is null)::text from editorial_run where ${interruptedRunScope}), ''),
+        coalesce((select revision::text from editorial_run where ${interruptedRunScope}), ''),
+        (select count(*) from editorial_run r
+          where r.campaign_id = ${sqlLiteral(campaignId)}
+            and r.slot_id = ${sqlLiteral(interruptedSlotId)}
+            and (row_to_json(r)::text like '%Session recap%'
+              or row_to_json(r)::text like '%The paper beacon is lit.%'
+              or row_to_json(r)::text like '%Keep the map dry.%'
+              or row_to_json(r)::text like '%The beacon stays private.%'))
+    `);
+    assert(
+      interruptedDbRow === `2|1|${interruptedRunId}|held|1|uncertain|true|${m3Revision}|0`,
+      `M3 interrupted DB readback mismatch: ${interruptedDbRow}`,
+    );
+    pass('M3 restarted worker left interrupted run held uncertain attempt 1 without re-claim; still one journal');
+
+    for (const width of [320, 390, 1440]) {
+      await assertGeometry(reopened, width, geometrySelectors, 'M3 rendered private preview');
+    }
+    await reopened.setViewportSize({ width: 1440, height: 900 });
+    pass('M3 rendered private preview geometry 320/390/1440');
+
+    await reopened.reload({ waitUntil: 'domcontentloaded' });
+    await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    await m3Editorial.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 reload kept preview');
+    assert(
+      !(await m3Editorial.innerText()).includes('The paper beacon is lit.'),
+      'M3 reload kept draft text',
+    );
+    await m3Editorial.getByRole('button', { name: 'Show private recap' }).waitFor({ state: 'visible' });
+    const [reloadShowResp] = await Promise.all([
+      reopened.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET'),
+      m3Editorial.getByRole('button', { name: 'Show private recap' }).click(),
+    ]);
+    assert(
+      reloadShowResp.status() === 200 && (await reloadShowResp.text()) === previewText1,
+      'M3 explicit reopen after reload did not match preview',
+    );
+    await m3Editorial.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+
+    // Browser Back from a visible preview, then Forward, must require an explicit reopen.
+    await reopened.goBack();
+    await reopened.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+    await reopened.getByRole('heading', { name: 'Campaigns' }).waitFor({ timeout: 10000 });
+    await reopened.goForward();
+    await reopened.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
+    await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+    await m3Editorial.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+    assert((await m3Editorial.locator('.editorial-preview').count()) === 0, 'M3 Back/Forward kept preview');
+    assert(
+      await m3Editorial.getByRole('button', { name: 'Show private recap' }).isVisible(),
+      'M3 Back/Forward did not require explicit preview',
+    );
+    assert(
+      !(await m3Editorial.innerText()).includes('The paper beacon is lit.'),
+      'M3 Back/Forward kept draft text',
+    );
+    pass('M3 reload and Back/Forward require explicit private recap preview');
+  }
 
   // Complete path/hash/mode manifest after all worker activity.
   await verifyManifest();

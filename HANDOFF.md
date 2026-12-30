@@ -1,6 +1,6 @@
 # Implementation handoff
 
-**M0–M2 local synthetic work is recorded; stop for review before M3.** M2 is a verified local synthetic Scheduler port, not exact parity, production readiness, or a migration. See the [parity inventory](docs/parity-inventory.json) for pinned reference behavior and the [README](README.md#try-the-slice-locally) to try the synthetic slice. This is the permanent application checkout. No production data, database conversion, Sync, or deployment is involved.
+**M0–M2 local synthetic work and the tested first M3 slice are recorded; stop for review before full M3.** M2 is a verified local synthetic Scheduler port, not exact parity, production readiness, or a migration. The M3 entry covers only a tested first editorial slice, not full M3. See the [parity inventory](docs/parity-inventory.json) for pinned reference behavior and the [README](README.md#try-the-slice-locally) to try the synthetic slice. This is the permanent application checkout. No production data, database conversion, Sync, or deployment is involved.
 
 1. Read [README](README.md) and [architecture](ARCHITECTURE.md). Follow the README links to the contract and migration documents. Treat older standalone-product recommendations as source history, not the new design.
 2. Inspect [pinned baselines](docs/port-map.md) in the original sibling checkouts first. Verify both commit and tree IDs. Never run their installers or tests there. Report differences, do not adopt new revisions silently. If supplied only a ZIP, obtain access to the original sources before deriving any implementation.
@@ -14,7 +14,7 @@
 | M0 Reference contracts | Complete for pinned local references | Verified sources, machine-readable port inventory and synthetic baseline vectors |
 | M1 First slice | Complete on disposable synthetic data | Built browser, server and worker verified against socket-only PostgreSQL; see below |
 | M2 Schedule and community | Verified local synthetic port; not exact parity sign-off | Synthetic M2 harness, pinned parity vectors and dry-run importer below; isolated conversion, restored backups and operator sign-off still required |
-| M3 Private editorial work | Not started | Worker engine and secure review parity with fake providers |
+| M3 Private editorial work | First local synthetic slice and fresh-database M2→M3 schema check verified; not full M3 | Check-only synthetic nested Craig ZIP → worker journal → no-store preview → deterministic fake recap/simulated review; full M3 still requires real editorial logic (Chronicler model/evidence/editorial orchestration), formats and managed intake (scan/upload); release/deploy/live approval remains separate, including real providers, publication/deploy and live data |
 | M4 Safe file publication | Not started | Disposable folder round trip, conflicts, restart and simulated delivery |
 | M5 Rehearsal | Not authorized | Separate test vault, isolated conversion, restored backups and operator sign-off |
 | M6 Production | Not authorized | Explicit cutover, one writer, reconciliation and rollback evidence |
@@ -76,7 +76,7 @@ LEDGER_PARITY_VECTORS=/absolute/path/to/vectors.json go test ./internal/ledger -
 
 The unset `LEDGER_PARITY_VECTORS` test is skipped. The verified pinned fixture passed 9 recurrence and 4 numbering cases (recurrence/DST and slot-numbering); passing them is narrow arithmetic parity, not full product parity.
 
-Normal schema changes stay in the guarded migration path: embedded `001.sql`, `002.sql` and `003.sql` are applied and checksum-verified by `server migrate` on disposable synthetic databases. Fresh database setup and repeat migrations passed. The M1→M2 Ledger schema upgrade was independently verified with the actual previously published M1 binary on fresh socket-only PostgreSQL 18.3: with a synthetic preexisting campaign and manual slot, M2 serve refused the old schema, two `server migrate` runs succeeded, and the original campaign owner/assigned GM, slot identity and numbered content persisted. This is a Ledger schema upgrade, not legacy Scheduler data import, backup/restore or deployment. The Scheduler importer is separate, dry-run only and read-only. Set `LEDGER_ENV` to the export snapshot environment because the environment must match the snapshot:
+Normal schema changes stay in the guarded migration path: embedded `001.sql`–`004.sql` are applied and checksum-verified by `server migrate` on disposable synthetic databases. Fresh database setup and repeat migrations passed, including guarded migration `004` in fresh and repeat runs. The M1→M2 Ledger schema upgrade was independently verified with the actual previously published M1 binary on fresh socket-only PostgreSQL 18.3: with a synthetic preexisting campaign and manual slot, M2 serve refused the old schema, two `server migrate` runs succeeded, and the original campaign owner/assigned GM, slot identity and numbered content persisted. The measured M2→M3 Ledger schema check on a fresh Unix-socket synthetic database is recorded under M3 below. These are Ledger schema upgrade checks, not legacy Scheduler data import, backup/restore, deployment, real data migration or full M3. The Scheduler importer is separate, dry-run only and read-only. Set `LEDGER_ENV` to the export snapshot environment because the environment must match the snapshot:
 
 ```sh
 LEDGER_ENV=synthetic-lanterns go run ./cmd/scheduler-import --dry-run /absolute/path/to/synthetic-export.json
@@ -95,5 +95,34 @@ LEDGER_NOTIFY_TEST=1 LEDGER_ENV=synthetic-notify-test LEDGER_SANDBOX=/absolute/p
 The sandbox marker must contain `synthetic-notify-test` and its socket directory must be private. The normal server wires no sender, so `POST /api/scheduler/notifications/dispatch` returns `503 notification_dispatch_disabled`; no real Discord delivery occurs.
 
 **M2 limitations:** **Typed companions:** typed companions are preserved; older string-only companions default to `Other`. **Unported Discord controls:** signed synthetic interactions cover only `in`/`out` commands (with their options) and moderation skip/restore preview/confirm buttons; command registration and other Discord controls are unported, with no real Discord connection or delivery. OAuth is only the loopback synthetic fake provider; notifications have synthetic planning and fake-sender execution only. **Historical adapter limitations:** the importer is dry-run only and performs no actual legacy live import; it preserves historical delivery/processing facts without replaying unsent sends, holds prep delivery, recording-cleanup-only execution, uncertified multipart recording admission and installation-specific account/role mapping/external-consumer settings for review, and does not seed historical worker state into PostgreSQL. No live legacy Scheduler data import, backup restore, production data conversion or deployment is claimed. This is not exact Scheduler parity.
+
+### M3 first slice evidence (tested; not full M3)
+
+Changed paths: M3 server/worker/editorial implementation, guarded `004.sql`, integration M3 check and first-slice M3 browser check, `README.md` and this handoff. This is a local synthetic slice only.
+
+Canonical check, after the web build:
+
+```sh
+LEDGER_CHECK_M3=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+```
+
+- Check-only with an automatic synthetic fixture and a fixed fixture name; there is no M3 demo and no source writes.
+- The fixture is a synthetic nested Craig ZIP. The Ledger server is authoritative and freezes the cast; the designated worker validates ZIP venue/timing from the completed slot and resolves speakers against that snapshot.
+- The worker keeps an owner-only file journal (not SQLite). The server keeps no draft storage; preview is bounded, in-memory, and no-store with a live role recheck.
+- Recap is fake, deterministic, and dialogue-based; review is simulated.
+- The first-slice M3 browser check passed: player/anonymous/CSRF/stale denial; queued server restart; ready worker restart with exact bytes; mid-flight logout denied; expired attempt held and not replayed; terminal settle replay; geometry at 320/390/1440.
+- Migration `004` is guarded. Fresh and repeat runs passed. Measured M2→M3 check on a fresh Unix-socket synthetic database: the actual previously published M2 binary ran migrate, then test SQL seeded a fixture campaign and manual slot; actual M3 serve refused the old schema; two M3 `server migrate` runs left both rows byte-identical with no editorial runs, and the checksum for `004` was recorded. This is not deployment, real data migration or full M3.
+
+Provenance:
+
+| Source | Pin / SHA256 | Use |
+| --- | --- | --- |
+| `gm-chronicler` | commit `715edf30b9118df47958f99628a29ee92d3ecf08` | Pinned upstream reference |
+| `source.go` | `f29120d17d58abd6e762d998d713e9ffc0cae3124395f7c03f847c36101e5860` | Reused parser/resolver |
+| `models.go` | `00e0b47edac200a7de4a30247e08b3f0f594734e692963e714f59666d11fa778` | Adapted small review verdict/citation validation subset |
+
+License: `GPL-3.0-or-later`.
+
+Explicitly pending for full M3: real editorial logic (Chronicler model/evidence/editorial orchestration), formats and managed intake (scan/upload). Later release/deploy/live approval is separate and includes real providers, publication/deploy and live data. Uncertain work is held explicitly rather than automatically recovered.
 
 Next entry format: milestone, changed paths, revision state, exact checks and outcomes, known gaps, decision needed, next runnable task. Do not put installation names, private logs or credentials here.

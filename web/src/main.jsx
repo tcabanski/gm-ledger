@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'r
 import { createRoot } from 'react-dom/client';
 import { SchedulePage } from './schedule.jsx';
 import { NewScheduleCampaign } from './schedule-actions.jsx';
+import { EditorialPanel } from './editorial.jsx';
 import './style.css';
 
 const ACTIVE_STATUSES = new Set(['queued', 'leased', 'running']);
@@ -903,6 +904,15 @@ function CampaignEditor({ mode, campaignId, csrf, onUnauthorized }) {
           csrf={csrf}
           onUnauthorized={onUnauthorized}
           onReloadLatest={() => reloadData('campaign')}
+        />
+      )}
+
+      {isEdit && campaign && campaign.slot?.id && (
+        <EditorialPanel
+          key={`${campaign.revision}:${campaign.slot.id}`}
+          campaign={campaign}
+          csrf={csrf}
+          onUnauthorized={onUnauthorized}
         />
       )}
     </>

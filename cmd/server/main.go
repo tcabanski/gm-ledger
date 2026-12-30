@@ -82,6 +82,10 @@ func run(ctx context.Context, cmd string) error {
 	if err != nil {
 		return err
 	}
+	editorialSetting := os.Getenv("LEDGER_SYNTHETIC_EDITORIAL")
+	if editorialSetting != "" && editorialSetting != "1" {
+		return fail("config", "LEDGER_SYNTHETIC_EDITORIAL must be 1 when set")
+	}
 
 	if cmd == "migrate" {
 		store, err := ledger.Open(ctx, root, environment, role, true)
@@ -146,6 +150,7 @@ func run(ctx context.Context, cmd string) error {
 	}
 	app := &ledger.App{
 		Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets,
+		Editorial:        editorialSetting == "1",
 		DiscordPublicKey: os.Getenv("LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY"),
 		DiscordAppID:     os.Getenv("LEDGER_DISCORD_SYNTHETIC_APP_ID"),
 	}

@@ -48,6 +48,13 @@ fatal() {
     exit 1
 }
 
+if [ "${LEDGER_CHECK_M2:-}" = 1 ] && [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
+    fatal "LEDGER_CHECK_M2 and LEDGER_CHECK_M3 cannot be combined"
+fi
+if [ "$mode" = demo ] && [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
+    fatal "LEDGER_CHECK_M3 is only supported in check mode"
+fi
+
 pid_running() {
     local pid=$1 state
     kill -0 "$pid" 2>/dev/null || return 1
@@ -199,6 +206,11 @@ fi
 
 unset PGSERVICE PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+unset LEDGER_SYNTHETIC_EDITORIAL
+if [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
+    export LEDGER_CHECK_M3=1
+    export LEDGER_SYNTHETIC_EDITORIAL=1
+fi
 
 tmp_base=${TMPDIR:-/tmp}
 case "$tmp_base" in
@@ -254,6 +266,12 @@ verify that Cast.md is never treated as an alternate authority.
 - Unlisted Stranger
 EOF
 
+fixture_files=("$fixture/Glossary.md" "$fixture/Session Notes.md" "$fixture/Cast.md")
+if [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
+    python3 "$repo/integration/editorial-fixture.py" "$fixture/Private Recap Fixture.zip"
+    fixture_files+=("$fixture/Private Recap Fixture.zip")
+fi
+
 # chmod guards are enough for the disposable demo, though the owner can undo
 # them. Independent verification should expose the fixture through a read-only
 # OS bind mount in a private mount namespace:
@@ -262,7 +280,7 @@ EOF
 # That keeps the source read-only even if a process tries to chmod it back.
 # An optional `bwrap --ro-bind "$fixture" "$mount_point"` wrapper is not
 # required for this demo.
-chmod 0400 "$fixture/Glossary.md" "$fixture/Session Notes.md" "$fixture/Cast.md"
+chmod 0400 "${fixture_files[@]}"
 chmod 0500 "$fixture" "$scratch/source"
 
 db_name=gm_ledger_test

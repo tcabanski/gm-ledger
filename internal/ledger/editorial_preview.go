@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"gm-ledger/internal/editorial"
+)
+
+const (
+	editorialPreviewWait      = 4 * time.Second
+	editorialPreviewMax       = 16
+	editorialPreviewJSONBytes = 64 << 10
+)
+
+type editorialRelay struct {
+	mu       sync.Mutex
+	pending  []*previewRequest
+	requests map[string]*previewRequest
+}
+
+type previewRequest struct {
+	ID      string
+	RunID   string
+	result  chan *editorial.Edition
+	claimed bool
+	settled bool
+}
+
+func newEditorialRelay() *editorialRelay {
+	return &editorialRelay{requests: make(map[string]*previewRequest)}
+}
+
+func (rel *editorialRelay) add(runID string) (*previewRequest, bool) {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	if rel.requests == nil {
+		rel.requests = make(map[string]*previewRequest)
+	}
+	if len(rel.requests) >= editorialPreviewMax {
+		return nil, false
+	}
+	requestID := id()
+	for rel.requests[requestID] != nil {
+		requestID = id()
+	}
+	request := &previewRequest{
+		ID:     requestID,
+		RunID:  runID,
+		result: make(chan *editorial.Edition, 1),
+	}
+	rel.requests[requestID] = request
+	rel.pending = append(rel.pending, request)
+	return request, true
+}
+
+func (rel *editorialRelay) remove(requestID string) {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	if _, ok := rel.requests[requestID]; !ok {
+		return
+	}
+	delete(rel.requests, requestID)
+	for i, request := range rel.pending {
+		if request.ID == requestID {
+			rel.pending = append(rel.pending[:i], rel.pending[i+1:]...)
+			break
+		}
+	}
+}
+
+func (rel *editorialRelay) claim() (editorial.PreviewClaim, bool) {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	for len(rel.pending) > 0 {
+		request := rel.pending[0]
+		rel.pending = rel.pending[1:]
+		if _, ok := rel.requests[request.ID]; !ok || request.claimed {
+			continue
+		}
+		request.claimed = true
+		return editorial.PreviewClaim{ID: request.ID, RunID: request.RunID}, true
+	}
+	return editorial.PreviewClaim{}, false
+}
+
+func (rel *editorialRelay) settle(requestID string, edition *editorial.Edition) bool {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	request, ok := rel.requests[requestID]
+	if !ok || !request.claimed || request.settled {
+		return false
+	}
+	select {
+	case request.result <- edition:
+		request.settled = true
+		return true
+	default:
+		return false
+	}
+}
+
+func previewUnavailable() error {
+	return &apiError{status: http.StatusServiceUnavailable, code: "preview_unavailable"}
+}
+
+func editorialPreviewAccess(actor sessionInfo, campaign scheduleCampaign) bool {
+	if actor.mode == "player" {
+		return false
+	}
+	return isScheduleAdmin(actor) || scheduleIsGM(actor, campaign)
+}
+
+func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID string, actor sessionInfo, environment, folderID, expectedRunID string) (string, error) {
+	campaign, err := loadScheduleCampaign(ctx, tx, campaignID, false)
+	if err != nil {
+		return "", err
+	}
+	if !editorialPreviewAccess(actor, campaign) {
+		return "", scheduleForbidden()
+	}
+	if folderID == "" {
+		return "", previewUnavailable()
+	}
+
+	var runID, status string
+	var revisionMatch, designated, workerReady bool
+	err = tx.QueryRowContext(ctx, `
+		select r.id, r.status,
+			r.revision = c.revision,
+			r.worker_id = $3 and coalesce(c.worker_id, '') = $3 and coalesce(c.folder_id, '') = $5,
+			exists (
+				select 1
+				from worker w
+				join worker_folder f on f.worker_id = w.id and f.id = $5
+				where w.id = $3
+					and w.environment = $4
+					and w.last_seen > now() - interval '8 seconds'
+			)
+		from editorial_run r
+		join campaign c on c.id = r.campaign_id
+		join slot s on s.campaign_id = r.campaign_id and s.id = r.slot_id
+		where r.campaign_id = $1 and r.slot_id = $2`,
+		campaignID, slotID, campaignWorkerID, environment, folderID,
+	).Scan(&runID, &status, &revisionMatch, &designated, &workerReady)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", editorialUnavailable()
+	}
+	if err != nil {
+		return "", err
+	}
+	if expectedRunID != "" && runID != expectedRunID {
+		return "", editorialUnavailable()
+	}
+	if status != "ready" {
+		return "", editorialUnavailable()
+	}
+	if !revisionMatch {
+		return "", scheduleConflict("stale_revision")
+	}
+	if !designated || !workerReady {
+		return "", previewUnavailable()
+	}
+	return runID, nil
+}
+
+func (a App) checkEditorialPreview(r *http.Request, campaignID, slotID string, actor sessionInfo, expectedRunID string) (string, error) {
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	tx, err := a.Store.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	runID, err := loadEditorialPreviewRun(ctx, tx, campaignID, slotID, actor, a.Store.Environment, a.WorkerFolderID, expectedRunID)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return runID, nil
+}
+
+func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	actor, ok := a.liveRole(w, r, false)
+	if !ok {
+		return
+	}
+	campaignID := r.PathValue("id")
+	slotID := r.PathValue("slot")
+	runID, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
+	if err != nil {
+		failSchedule(w, err)
+		return
+	}
+	if a.editorialRelay == nil {
+		failSchedule(w, previewUnavailable())
+		return
+	}
+	request, ok := a.editorialRelay.add(runID)
+	if !ok {
+		failSchedule(w, previewUnavailable())
+		return
+	}
+	defer a.editorialRelay.remove(request.ID)
+
+	timer := time.NewTimer(editorialPreviewWait)
+	defer timer.Stop()
+	select {
+	case edition := <-request.result:
+		if edition == nil {
+			failSchedule(w, previewUnavailable())
+			return
+		}
+		actor, ok = a.liveRole(w, r, false)
+		if !ok {
+			return
+		}
+		if _, err := a.checkEditorialPreview(r, campaignID, slotID, actor, runID); err != nil {
+			failSchedule(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		send(w, http.StatusOK, *edition)
+	case <-timer.C:
+		failSchedule(w, previewUnavailable())
+	case <-r.Context().Done():
+		return
+	}
+}
+
+func (a App) authenticateEditorialWorker(w http.ResponseWriter, r *http.Request) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	tx, err := a.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+	if !a.authorizeWorker(w, r, ctx, tx) {
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return false
+	}
+	return true
+}
+
+func (a App) claimEditorialPreview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !a.authenticateEditorialWorker(w, r) {
+		return
+	}
+	if !requireEmptyBody(w, r) {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+	if a.editorialRelay == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	claim, ok := a.editorialRelay.claim()
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	send(w, http.StatusOK, claim)
+}
+
+func validPreviewEdition(edition *editorial.Edition) bool {
+	if edition == nil {
+		return false
+	}
+	if edition.Revision != 1 {
+		return false
+	}
+	if len(edition.Draft) > editorial.MaxDraftBytes {
+		return false
+	}
+	if edition.Review.Verdict != "clean" {
+		return false
+	}
+	return edition.Review.Findings != nil && len(edition.Review.Findings) == 0
+}
+
+func (a App) settleEditorialPreview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !a.authenticateEditorialWorker(w, r) {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, editorialPreviewJSONBytes)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var in editorial.PreviewResult
+	if err := decoder.Decode(&in); err != nil {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+	if in.Edition != nil && !validPreviewEdition(in.Edition) {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+	if a.editorialRelay == nil || !a.editorialRelay.settle(r.PathValue("request"), in.Edition) {
+		fail(w, http.StatusNotFound, "not_found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

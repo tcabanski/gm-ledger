@@ -475,6 +475,10 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func run(ctx context.Context) error {
+	editorialActive, err := syntheticEditorialEnabled()
+	if err != nil {
+		return err
+	}
 	rootPath, err := requireEnv("LEDGER_SANDBOX")
 	if err != nil {
 		return err
@@ -554,6 +558,11 @@ func run(ctx context.Context) error {
 		client:   client,
 		logger:   log.New(os.Stderr, "worker: ", log.LstdFlags|log.LUTC),
 	}
+	if editorialActive {
+		if err := w.initEditorialState(); err != nil {
+			return fail("config", "editorial state must be an owner-only directory without links")
+		}
+	}
 
 	hbCtx, cancelHeartbeat := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -584,6 +593,9 @@ func run(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
+		}
+		if editorialActive {
+			w.pollEditorial(ctx)
 		}
 		job, err := w.claim(ctx)
 		if err != nil {

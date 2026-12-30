@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+
+class EditorialError extends Error {
+  constructor(status, code) {
+    super(code || `HTTP ${status}`);
+    this.name = 'EditorialError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const STATUS_LABELS = {
+  none: 'Not queued',
+  queued: 'Queued',
+  running: 'Running',
+  ready: 'Ready',
+  held: 'Held',
+};
+
+const POLL_ACTIVE_MS = 1500;
+const POLL_RETRY_MS = 3000;
+
+async function editorialRequest(path, { method = 'GET', csrf, revision, signal } = {}) {
+  const headers = { Accept: 'application/json' };
+  if (csrf) headers['X-CSRF-Token'] = csrf;
+  if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
+  const response = await fetch(path, {
+    method,
+    headers,
+    signal,
+    credentials: 'same-origin',
+  });
+  let data = null;
+  const text = await response.text();
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!response.ok) {
+    throw new EditorialError(
+      response.status,
+      data && typeof data.error === 'string' ? data.error : '',
+    );
+  }
+  return data;
+}
+
+function normalizeView(data) {
+  return {
+    id: typeof data?.id === 'string' ? data.id : '',
+    status: typeof data?.status === 'string' ? data.status : 'none',
+    reason: typeof data?.reason === 'string' ? data.reason : '',
+  };
+}
+
+function editorialErrorMessage(err, preview) {
+  if (!(err instanceof EditorialError)) {
+    return 'Network error. Check your connection and try again.';
+  }
+  if (err.status === 401) return 'Your session has ended. Sign in again to continue.';
+  if (err.status === 403) {
+    return 'Access denied. You do not have permission to access this private recap.';
+  }
+  if (err.status === 404) return 'Private editorial is not available for this session slot.';
+  if (err.status === 503 && preview) {
+    return 'Preview worker unavailable. No draft is cached. Choose “Show private recap” to try again.';
+  }
+  if (err.status === 503) return 'The worker is unavailable. Try again later.';
+  if (err.code === 'stale_revision' || err.code === 'invalid_if_match') {
+    return 'This campaign changed since it was loaded. Reload the latest campaign before trying again.';
+  }
+  if (err.code === 'slot_conflict') {
+    return 'Only a completed manual session slot can request a private recap.';
+  }
+  if (err.code === 'state_unavailable') {
+    return 'The private recap state is unavailable. Reload the latest campaign before trying again.';
+  }
+  if (err.code === 'invalid_preview') {
+    return 'The private recap preview was invalid. Try again.';
+  }
+  if (err.status === 409) {
+    return 'That change conflicts with the saved campaign. Reload the latest campaign before trying again.';
+  }
+  if (err.status === 422 || err.status === 400) return 'Check the campaign state and try again.';
+  return `The private editorial request failed (${err.status}). Try again.`;
+}
+
+function heldReason(reason) {
+  if (reason === 'source_rejected') {
+    return 'Held: source rejected. The worker rejected Private Recap Fixture.zip. No publication occurred. Check the staged fixture and worker, then reload the latest campaign. Held recaps cannot be requeued in this slice.';
+  }
+  if (reason === 'uncertain') {
+    return 'Held: uncertain state. The worker could not confirm the run. No publication occurred. Check the worker, then reload the latest campaign. Held recaps cannot be requeued in this slice.';
+  }
+  if (reason === 'state_unavailable') {
+    return 'Held: state unavailable. The campaign or worker state changed. No publication occurred. Reload the latest campaign. Held recaps cannot be requeued in this slice.';
+  }
+  return 'Held: the run could not finish safely. No publication occurred. Reload the latest campaign. Held recaps cannot be requeued in this slice.';
+}
+
+export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
+  const campaignId = campaign?.id || '';
+  const slotId = campaign?.slot?.id || '';
+  const revision = campaign?.revision;
+  const base =
+    campaignId && slotId
+      ? `/api/campaigns/${encodeURIComponent(campaignId)}/slots/${encodeURIComponent(slotId)}/editorial`
+      : '';
+
+  const [hidden, setHidden] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [status, setStatus] = useState(null);
+  const [queueing, setQueueing] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [refreshError, setRefreshError] = useState('');
+  const [preview, setPreview] = useState(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [reloadToken, setReloadToken] = useState(0);
+  const actionControllers = useRef(new Set());
+  const previewController = useRef(null);
+
+  const abortActions = useCallback(() => {
+    for (const controller of actionControllers.current) controller.abort();
+    actionControllers.current.clear();
+  }, []);
+
+  const abortPreview = useCallback(() => {
+    if (previewController.current) {
+      previewController.current.abort();
+      previewController.current = null;
+    }
+  }, []);
+
+  const beginAction = useCallback(() => {
+    const controller = new AbortController();
+    actionControllers.current.add(controller);
+    return controller;
+  }, []);
+
+  const clearDraft = useCallback(() => {
+    setPreview(null);
+    setPreviewError('');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortActions();
+      abortPreview();
+    };
+  }, [abortActions, abortPreview, base, revision]);
+
+  useEffect(() => {
+    if (!base) {
+      setHidden(true);
+      setLoaded(true);
+      return undefined;
+    }
+    let active = true;
+    const controller = new AbortController();
+    setHidden(false);
+    setLoaded(false);
+    setLoadError('');
+    setStatus(null);
+    setQueueing(false);
+    setActionError('');
+    setRefreshError('');
+    setPreview(null);
+    setPreviewing(false);
+    setPreviewError('');
+
+    editorialRequest(base, { signal: controller.signal })
+      .then((data) => {
+        if (!active) return;
+        setStatus(normalizeView(data));
+        setLoaded(true);
+      })
+      .catch((err) => {
+        if (!active || err?.name === 'AbortError') return;
+        if (err instanceof EditorialError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        if (err instanceof EditorialError && err.status === 404) {
+          setHidden(true);
+          setLoaded(true);
+          return;
+        }
+        setLoadError(editorialErrorMessage(err, false));
+        setLoaded(true);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [base, revision, reloadToken, onUnauthorized]);
+
+  const activeStatus = status?.status === 'queued' || status?.status === 'running';
+  useEffect(() => {
+    if (!loaded || hidden || loadError || !activeStatus || !base) return undefined;
+    let stopped = false;
+    let timer = null;
+    let controller = null;
+
+    function schedule(ms) {
+      if (!stopped) timer = window.setTimeout(poll, ms);
+    }
+
+    async function poll() {
+      if (stopped) return;
+      controller = new AbortController();
+      try {
+        const data = await editorialRequest(base, { signal: controller.signal });
+        if (stopped) return;
+        const next = normalizeView(data);
+        setRefreshError('');
+        setStatus(next);
+        if (next.status !== 'queued' && next.status !== 'running') {
+          clearDraft();
+          return;
+        }
+        schedule(POLL_ACTIVE_MS);
+      } catch (err) {
+        if (stopped || err?.name === 'AbortError') return;
+        if (err instanceof EditorialError && err.status === 401) {
+          clearDraft();
+          onUnauthorized();
+          return;
+        }
+        if (err instanceof EditorialError && err.status === 403) {
+          clearDraft();
+          setRefreshError(editorialErrorMessage(err, false));
+          return;
+        }
+        if (err instanceof EditorialError && err.status === 404) {
+          clearDraft();
+          setRefreshError(editorialErrorMessage(err, false));
+          schedule(POLL_RETRY_MS);
+          return;
+        }
+        setRefreshError('Could not refresh private recap status. Retrying…');
+        schedule(POLL_RETRY_MS);
+      }
+    }
+
+    schedule(POLL_ACTIVE_MS);
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+      if (controller) controller.abort();
+    };
+  }, [loaded, hidden, loadError, activeStatus, base, clearDraft, onUnauthorized]);
+
+  useEffect(() => {
+    function clearPreview() {
+      clearDraft();
+      abortPreview();
+      setPreviewing(false);
+    }
+    function handlePageShow(event) {
+      if (!event.persisted) return;
+      clearPreview();
+      abortActions();
+      setQueueing(false);
+      setReloadToken((value) => value + 1);
+    }
+    function handlePageHide() {
+      clearPreview();
+    }
+    function handleVisibilityChange() {
+      if (document.hidden) clearPreview();
+    }
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [abortActions, abortPreview, clearDraft]);
+
+  async function queueRecap() {
+    if (!base || queueing) return;
+    abortActions();
+    const controller = beginAction();
+    setQueueing(true);
+    setActionError('');
+    setRefreshError('');
+    clearDraft();
+    try {
+      const data = await editorialRequest(base, {
+        method: 'POST',
+        csrf,
+        revision,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      setStatus(normalizeView(data));
+      setLoaded(true);
+      setLoadError('');
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      if (err instanceof EditorialError && err.status === 401) {
+        clearDraft();
+        onUnauthorized();
+        return;
+      }
+      if (err instanceof EditorialError && (err.status === 403 || err.status === 404)) {
+        clearDraft();
+      }
+      setActionError(editorialErrorMessage(err, false));
+    } finally {
+      actionControllers.current.delete(controller);
+      if (!controller.signal.aborted) setQueueing(false);
+    }
+  }
+
+  async function showRecap() {
+    if (!base || previewing) return;
+    const controller = new AbortController();
+    previewController.current = controller;
+    setPreviewing(true);
+    setPreview(null);
+    setPreviewError('');
+    try {
+      const data = await editorialRequest(`${base}/preview`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || previewController.current !== controller) return;
+      if (!data || typeof data.draft !== 'string') {
+        throw new EditorialError(502, 'invalid_preview');
+      }
+      setPreview({
+        draft: data.draft,
+        revision: data.revision,
+        review: {
+          verdict: typeof data.review?.verdict === 'string' ? data.review.verdict : '',
+          findings: Array.isArray(data.review?.findings) ? data.review.findings : [],
+        },
+      });
+    } catch (err) {
+      if (
+        err?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        previewController.current !== controller
+      ) {
+        return;
+      }
+      setPreview(null);
+      if (err instanceof EditorialError && err.status === 401) {
+        setPreviewError('');
+        onUnauthorized();
+        return;
+      }
+      setPreviewError(editorialErrorMessage(err, true));
+    } finally {
+      if (previewController.current === controller) {
+        previewController.current = null;
+        setPreviewing(false);
+      }
+    }
+  }
+
+  function hideRecap() {
+    clearDraft();
+  }
+
+  if (hidden) return null;
+
+  const statusValue = status?.status || 'none';
+  const findings = preview?.review?.findings || [];
+
+  return (
+    <section aria-labelledby="editorial-heading" className="editorial">
+      <h2 id="editorial-heading">Private editorial</h2>
+      <p className="hint">
+        Private recap fixture: staged 'Private Recap Fixture.zip', simulated provider, no
+        publication.
+      </p>
+
+      {!loaded && !loadError && <p role="status">Loading private editorial…</p>}
+
+      {loadError && (
+        <div role="alert" className="error">
+          <p>{loadError}</p>
+          <button type="button" onClick={() => setReloadToken((value) => value + 1)}>
+            Retry private editorial
+          </button>
+        </div>
+      )}
+
+      {loaded && !loadError && (
+        <>
+          <p className="editorial-status" role="status">
+            Status: <strong>{STATUS_LABELS[statusValue] || statusValue}</strong>
+          </p>
+
+          {actionError && (
+            <p role="alert" className="error">
+              {actionError}
+            </p>
+          )}
+
+          {refreshError && (
+            <p role="alert" className="error">
+              {refreshError}
+            </p>
+          )}
+
+          {statusValue === 'none' && (
+            <>
+              <p className="hint">No private recap has been queued for this completed session.</p>
+              <button type="button" onClick={queueRecap} disabled={queueing}>
+                {queueing ? 'Queueing…' : 'Queue private recap'}
+              </button>
+            </>
+          )}
+
+          {statusValue === 'queued' && (
+            <p className="hint">
+              Queued. Work waits safely while the worker is offline and starts when the worker
+              reconnects.
+            </p>
+          )}
+
+          {statusValue === 'running' && (
+            <p className="hint">
+              Running on the worker with the simulated provider. No publication occurs.
+            </p>
+          )}
+
+          {statusValue === 'ready' && (
+            <>
+              {previewError && (
+                <p role="alert" className="error">
+                  {previewError}
+                </p>
+              )}
+              {preview && (
+                <div className="editorial-preview">
+                  <h3>Private recap draft</h3>
+                  <p className="hint">
+                    Review verdict: <strong>{preview.review.verdict || 'unknown'}</strong>
+                    {' (simulated review)'}
+                    {preview.revision !== undefined ? ` · Revision ${preview.revision}` : ''}
+                  </p>
+                  {findings.length > 0 && (
+                    <ul className="editorial-findings" aria-label="Private recap review findings">
+                      {findings.map((finding, index) => {
+                        if (typeof finding === 'string') {
+                          return <li key={index}>{finding}</li>;
+                        }
+                        const parts = [finding?.severity, finding?.code, finding?.description].filter(
+                          (part) => typeof part === 'string' && part,
+                        );
+                        return <li key={index}>{parts.join(' — ') || 'Finding'}</li>;
+                      })}
+                    </ul>
+                  )}
+                  <div className="editorial-draft">{preview.draft}</div>
+                </div>
+              )}
+              {preview ? (
+                <button type="button" onClick={hideRecap}>
+                  Hide private recap
+                </button>
+              ) : (
+                <button type="button" onClick={showRecap} disabled={previewing}>
+                  {previewing ? 'Loading private recap…' : 'Show private recap'}
+                </button>
+              )}
+            </>
+          )}
+
+          {statusValue === 'held' && (
+            <div role="alert" className="error">
+              <p>{heldReason(status?.reason)}</p>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

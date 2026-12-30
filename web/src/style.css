@@ -161,6 +161,7 @@ a:hover {
 .summary,
 .configure,
 .inspection,
+.editorial,
 .schedule-panel {
   padding: clamp(1rem, 4vw, 1.5rem);
   background: var(--surface);
@@ -169,10 +170,24 @@ a:hover {
 }
 
 .configure,
-.inspection {
+.inspection,
+.editorial {
   display: grid;
   align-content: start;
   gap: 0.9rem;
+}
+
+.editorial > * {
+  min-width: 0;
+}
+
+.editorial > p {
+  margin: 0;
+}
+
+.editorial > button {
+  justify-self: start;
+  max-width: 100%;
 }
 
 .schedule {
@@ -193,7 +208,8 @@ a:hover {
 }
 
 .configure > h2,
-.inspection > h2 {
+.inspection > h2,
+.editorial > h2 {
   margin: 0;
 }
 
@@ -346,6 +362,7 @@ button:disabled {
 
 .actions button[type="submit"]:not(:disabled),
 .inspection > button:not(:disabled),
+.editorial > button:not(:disabled),
 .section-head a,
 #root > main > a {
   background: var(--gold);
@@ -355,6 +372,7 @@ button:disabled {
 
 .actions button[type="submit"]:hover:not(:disabled),
 .inspection > button:hover:not(:disabled),
+.editorial > button:hover:not(:disabled),
 .section-head a:hover,
 #root > main > a:hover {
   background: var(--gold-bright);
@@ -493,6 +511,64 @@ main p a {
 
 .verified-inspection h3 {
   margin: 0 0 0.65rem;
+}
+
+.editorial-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+  font-size: 0.9rem;
+}
+
+.editorial-status strong {
+  padding: 0.1rem 0.5rem;
+  background: var(--input-bg);
+  color: var(--text);
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.editorial-preview {
+  display: grid;
+  gap: 0.6rem;
+  min-width: 0;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--divider);
+}
+
+.editorial-preview > * {
+  margin: 0;
+}
+
+.editorial-preview h3 {
+  margin: 0;
+}
+
+.editorial-draft {
+  max-width: 100%;
+  min-width: 0;
+  padding: 0.75rem 0.9rem;
+  background: var(--input-bg);
+  color: var(--text);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  font-family: var(--sans);
+  font-size: 0.95rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.editorial-findings {
+  display: grid;
+  gap: 0.35rem;
+  padding-left: 1.25rem;
+  color: var(--text-muted);
+  font-size: 0.9rem;
 }
 
 .section-head {
