@@ -61,7 +61,7 @@ func failSave(w http.ResponseWriter, err error) {
 		switch pg.ConstraintName {
 		case "campaign_worker_id_folder_id_key":
 			fail(w, http.StatusConflict, "folder_conflict")
-		case "slot_id_key":
+		case "slot_id_key", "slot_pkey":
 			fail(w, http.StatusConflict, "slot_conflict")
 		default:
 			fail(w, http.StatusUnprocessableEntity, "invalid_request")
@@ -184,7 +184,7 @@ func loadCampaign(ctx context.Context, tx *sql.Tx, campaignID, ownerID string) (
 		select c.id, c.revision, c.name, c.folder_id,
 		       s.id, s.number, s.date::text, s.start_at, s.duration_minutes
 		from campaign c
-		join slot s on s.campaign_id = c.id
+		join slot s on s.campaign_id = c.id and s.m1_manual
 		where c.id = $1 and c.owner_id = $2`,
 		campaignID, ownerID,
 	).Scan(&c.ID, &c.Revision, &c.Name, &c.FolderID,
@@ -295,8 +295,15 @@ func (a App) listCampaigns(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx,
-		`select id from campaign where owner_id = $1 order by lower(name), id`, actor)
+	rows, err := tx.QueryContext(ctx, `
+		select c.id
+		from campaign c
+		where c.owner_id = $1
+			and exists (
+				select 1 from slot s
+				where s.campaign_id = c.id and s.m1_manual
+			)
+		order by lower(c.name), c.id`, actor)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -400,8 +407,8 @@ func (a App) createCampaign(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		insert into campaign (id, owner_id, name, revision, worker_id, folder_id)
-		values ($1, $2, $3, 1, $4, $5)`,
+		insert into campaign (id, owner_id, name, revision, worker_id, folder_id, gm_id)
+		values ($1, $2, $3, 1, $4, $5, $2)`,
 		campaignID, actor, in.Name, campaignWorkerID, in.FolderID,
 	); err != nil {
 		failSave(w, err)
@@ -419,8 +426,8 @@ func (a App) createCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	start, _ := time.Parse(time.RFC3339Nano, in.Slot.Start)
 	if _, err := tx.ExecContext(ctx, `
-		insert into slot (campaign_id, id, number, date, start_at, duration_minutes)
-		values ($1, $2, $3, $4, $5, $6)`,
+		insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual)
+		values ($1, $2, $3, $4, $5, $6, true)`,
 		campaignID, in.Slot.ID, in.Slot.Number, in.Slot.Date, start, in.Slot.DurationMinutes,
 	); err != nil {
 		failSave(w, err)
@@ -586,7 +593,7 @@ func (a App) updateCampaign(w http.ResponseWriter, r *http.Request) {
 	start, _ := time.Parse(time.RFC3339Nano, in.Slot.Start)
 	res, err := tx.ExecContext(ctx, `
 		update slot set number = $1, date = $2, start_at = $3, duration_minutes = $4
-		where campaign_id = $5 and id = $6`,
+		where campaign_id = $5 and id = $6 and m1_manual`,
 		in.Slot.Number, in.Slot.Date, start, in.Slot.DurationMinutes,
 		campaignID, in.Slot.ID,
 	)

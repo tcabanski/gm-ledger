@@ -83,7 +83,7 @@ func loadInspection(ctx context.Context, tx *sql.Tx, campaignID, ownerID, enviro
 	err := tx.QueryRowContext(ctx, `
 		select c.revision, s.id, c.worker_id, c.folder_id
 		from campaign c
-		join slot s on s.campaign_id = c.id
+		join slot s on s.campaign_id = c.id and s.m1_manual
 		where c.id = $1 and c.owner_id = $2`,
 		campaignID, ownerID,
 	).Scan(&revision, &slotID, &workerID, &folderID)

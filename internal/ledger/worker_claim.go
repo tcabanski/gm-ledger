@@ -123,7 +123,7 @@ func (a App) heartbeat(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	if in.FolderID != a.WorkerFolderID {
+	if a.WorkerFolderID == "" || in.FolderID != a.WorkerFolderID {
 		fail(w, http.StatusUnprocessableEntity, "invalid_folder")
 		return
 	}

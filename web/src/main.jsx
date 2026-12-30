@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
+import { SchedulePage } from './schedule.jsx';
+import { NewScheduleCampaign } from './schedule-actions.jsx';
 import './style.css';
 
 const ACTIVE_STATUSES = new Set(['queued', 'leased', 'running']);
@@ -1016,6 +1018,193 @@ function CampaignRoute({ pathname, csrf, onUnauthorized }) {
   );
 }
 
+function ScheduleRoute({ pathname, me, csrf, onUnauthorized }) {
+  if (pathname === '/schedule/new' || pathname === '/schedule/new/') {
+    return (
+      <NewScheduleCampaign
+        me={me}
+        csrf={csrf}
+        Link={Link}
+        onUnauthorized={onUnauthorized}
+        onCreated={(id) => navigate(`/schedule/${encodeURIComponent(id)}`)}
+      />
+    );
+  }
+  let campaignId = null;
+  const match = /^\/schedule\/([^/]+)$/.exec(pathname);
+  if (match) {
+    try {
+      campaignId = decodeURIComponent(match[1]);
+    } catch {
+      return (
+        <section>
+          <h2>Page not found</h2>
+          <p>
+            <Link to="/schedule">Back to schedule</Link>
+          </p>
+        </section>
+      );
+    }
+  }
+
+  return (
+    <SchedulePage
+      campaignId={campaignId}
+      Link={Link}
+      onUnauthorized={onUnauthorized}
+      me={me}
+      csrf={csrf}
+    />
+  );
+}
+
+function RoleSwitcher({ me, onRoleUpdated, onUnauthorized }) {
+  const [accounts, setAccounts] = useState([]);
+  const [selected, setSelected] = useState('');
+  const [loading, setLoading] = useState(me.mode === 'normal' && Boolean(me.operator));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (me.mode !== 'normal' || !me.operator) {
+      setLoading(false);
+      setAccounts([]);
+      return undefined;
+    }
+    let active = true;
+    setLoading(true);
+    api('/api/roles/act-as')
+      .then((data) => {
+        if (!active) return;
+        const list = Array.isArray(data?.accounts) ? data.accounts : [];
+        setAccounts(list);
+        setSelected((previous) => (list.some((account) => account.id === previous) ? previous : ''));
+        setError('');
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        if (err instanceof ApiError && err.status === 403) {
+          setAccounts([]);
+          return;
+        }
+        setError(errorMessage(err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [me.mode, me.operator, me.csrf, onUnauthorized]);
+
+  async function switchRole(event) {
+    event.preventDefault();
+    if (busy || !selected) return;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await api('/api/roles/act-as', {
+        method: 'POST',
+        body: { accountId: selected },
+        csrf: me.csrf,
+      });
+      onRoleUpdated(next);
+      setSelected('');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function stopRole() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await api('/api/roles/stop', {
+        method: 'POST',
+        csrf: me.csrf,
+      });
+      onRoleUpdated(next);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (me.mode === 'acting') {
+    return (
+      <div className="role-switcher">
+        <p className="role-switcher-line">
+          Acting as <strong>{me.account?.name || me.effectiveAccountId}</strong>
+          {me.realAccount?.name ? ` (signed in as ${me.realAccount.name})` : ''}.
+        </p>
+        <div className="actions">
+          <button type="button" onClick={stopRole} disabled={busy}>
+            {busy ? 'Stopping…' : 'Stop acting'}
+          </button>
+        </div>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  if (me.mode !== 'normal' || !me.operator) return null;
+  if (loading) return <p className="role-switcher hint">Loading GM roles…</p>;
+  if (accounts.length === 0) {
+    return error ? (
+      <p role="alert" className="error role-switcher">
+        {error}
+      </p>
+    ) : null;
+  }
+
+  return (
+    <form className="role-switcher" onSubmit={switchRole} aria-label="Act as GM">
+      <label htmlFor="role-act-as">Switch role</label>
+      <select
+        id="role-act-as"
+        value={selected}
+        onChange={(event) => setSelected(event.target.value)}
+        disabled={busy}
+      >
+        <option value="">Select GM…</option>
+        {accounts.map((account) => (
+          <option key={account.id} value={account.id}>
+            {account.name}
+          </option>
+        ))}
+      </select>
+      <button type="submit" disabled={busy || !selected}>
+        {busy ? 'Switching…' : 'Act as GM'}
+      </button>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
 function App() {
   const pathname = usePathname();
   const [auth, setAuth] = useState({ state: 'loading', me: null, message: '' });
@@ -1025,14 +1214,6 @@ function App() {
     api('/api/me')
       .then((me) => {
         if (!active) return;
-        if (!me?.account?.operator) {
-          setAuth({
-            state: 'forbidden',
-            me,
-            message: 'Access denied. This account does not have operator access.',
-          });
-          return;
-        }
         setAuth({ state: 'ready', me, message: '' });
       })
       .catch((err) => {
@@ -1058,6 +1239,14 @@ function App() {
       me: null,
       message: 'Your session has ended. Sign in again to continue.',
     });
+  }, []);
+
+  const onRoleUpdated = useCallback((nextMe) => {
+    setAuth({ state: 'ready', me: nextMe, message: '' });
+    const path = window.location.pathname;
+    if (!nextMe?.account?.operator && path !== '/schedule' && !/^\/schedule\/[^/]+$/.test(path)) {
+      navigate('/schedule');
+    }
   }, []);
 
   if (auth.state === 'loading') {
@@ -1110,15 +1299,44 @@ function App() {
     );
   }
 
+  const isOperator = Boolean(auth.me?.account?.operator);
+  const isScheduleRoute = pathname === '/schedule' || /^\/schedule\/[^/]+$/.test(pathname);
+  if (!isOperator && !isScheduleRoute) {
+    return (
+      <main>
+        <h1>GM Ledger</h1>
+        <p role="alert" className="error">
+          Access denied. This account does not have operator access.
+        </p>
+        <a href="/auth/login">Sign in with test provider</a>
+      </main>
+    );
+  }
+
   return (
     <div className="app">
       <header className="app-header">
         <h1>GM Ledger</h1>
         <nav aria-label="Primary">
-          <Link to="/">Campaigns</Link>{' '}
-          <Link to="/campaigns/new">New campaign</Link>
+          {isOperator && (
+            <>
+              <Link to="/">Campaigns</Link>{' '}
+            </>
+          )}
+          <Link to="/schedule">Schedule</Link>
+          {isOperator && (
+            <>
+              {' '}
+              <Link to="/campaigns/new">New campaign</Link>
+            </>
+          )}
         </nav>
         <p className="who">Signed in as {auth.me.account.name}</p>
+        <RoleSwitcher
+          me={auth.me}
+          onRoleUpdated={onRoleUpdated}
+          onUnauthorized={onUnauthorized}
+        />
       </header>
       <main>
         {pathname === '/' && <CampaignList onUnauthorized={onUnauthorized} />}
@@ -1129,7 +1347,16 @@ function App() {
             onUnauthorized={onUnauthorized}
           />
         )}
-        {pathname !== '/' && pathname !== '/campaigns/new' && (
+        {isScheduleRoute && (
+          <ScheduleRoute
+            key={`${auth.me.mode}:${auth.me.effectiveAccountId}`}
+            pathname={pathname}
+            me={auth.me}
+            csrf={auth.me.csrf}
+            onUnauthorized={onUnauthorized}
+          />
+        )}
+        {pathname !== '/' && pathname !== '/campaigns/new' && !isScheduleRoute && (
           <CampaignRoute
             pathname={pathname}
             csrf={auth.me.csrf}

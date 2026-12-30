@@ -1,6 +1,6 @@
 # Implementation handoff
 
-**M0 and M1 are complete locally; stop for review before M2.** See the [parity inventory](docs/parity-inventory.json) for the pinned reference behavior and the [README](README.md#try-the-slice-locally) to try the synthetic slice. This is the permanent application checkout; the M0/M1 checkpoint is recorded here without claiming that a commit or push has occurred. No production data, database conversion, Sync, or deployment is involved.
+**M0–M2 local synthetic work is recorded; stop for review before M3.** M2 is a verified local synthetic Scheduler port, not exact parity, production readiness, or a migration. See the [parity inventory](docs/parity-inventory.json) for pinned reference behavior and the [README](README.md#try-the-slice-locally) to try the synthetic slice. This is the permanent application checkout. No production data, database conversion, Sync, or deployment is involved.
 
 1. Read [README](README.md) and [architecture](ARCHITECTURE.md). Follow the README links to the contract and migration documents. Treat older standalone-product recommendations as source history, not the new design.
 2. Inspect [pinned baselines](docs/port-map.md) in the original sibling checkouts first. Verify both commit and tree IDs. Never run their installers or tests there. Report differences, do not adopt new revisions silently. If supplied only a ZIP, obtain access to the original sources before deriving any implementation.
@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | M0 Reference contracts | Complete for pinned local references | Verified sources, machine-readable port inventory and synthetic baseline vectors |
 | M1 First slice | Complete on disposable synthetic data | Built browser, server and worker verified against socket-only PostgreSQL; see below |
-| M2 Schedule and community | Not started | Scheduler behavior, API, role and browser parity |
+| M2 Schedule and community | Verified local synthetic port; not exact parity sign-off | Synthetic M2 harness, pinned parity vectors and dry-run importer below; isolated conversion, restored backups and operator sign-off still required |
 | M3 Private editorial work | Not started | Worker engine and secure review parity with fake providers |
 | M4 Safe file publication | Not started | Disposable folder round trip, conflicts, restart and simulated delivery |
 | M5 Rehearsal | Not authorized | Separate test vault, isolated conversion, restored backups and operator sign-off |
@@ -21,9 +21,9 @@
 
 ## M0 reference evidence
 
-M0 added `docs/parity-inventory.json`. M0 and M1 are recorded as a local checkpoint without claiming that a commit or push has occurred. Both sibling HEADs, tree IDs and tracked path counts match [the pins](docs/port-map.md); both remained clean on `main`, with the same ignored-path status before and after. Only `git --no-optional-locks` checks and pinned archive exports accessed the originals. No ignored files were copied or opened; no original builds, Git writes or counter updates. No baseline application code was reused.
+M0 added `docs/parity-inventory.json`. Both sibling HEADs, tree IDs and tracked path counts match [the pins](docs/port-map.md); both remained clean on `main`, with the same ignored-path status before and after. Only `git --no-optional-locks` checks and pinned archive exports accessed the originals. No ignored files were copied or opened; no original builds, Git writes or counter updates. No baseline application code was reused.
 
-Checks ran in disposable exports with separate caches and browser profiles. Runtime tests used a loopback-only Bubblewrap network namespace, local Chromium, fake peers and, for Scheduler, a private PostgreSQL 18.3 Unix socket (no TCP). The test database identified itself as `scheduler_reference`, role `ledger_test`, Unix connection. No production deployment identity or external API consumer was probed.
+Checks ran in disposable exports with separate caches and browser profiles. Runtime tests used a loopback-only network sandbox namespace, local browser, fake peers and, for Scheduler, a private PostgreSQL Unix socket (no TCP). The test database identified itself as `scheduler_reference`, role `ledger_test`, Unix connection. No production deployment identity or external API consumer was probed.
 
 | Reference check | Result |
 | --- | --- |
@@ -31,11 +31,11 @@ Checks ran in disposable exports with separate caches and browser profiles. Runt
 | Scheduler: `npm run test:all` with explicit `TEST_DATABASE_URL` | First run: 143 passed, 91 failed during Prisma test setup; coverage gates failed. Reproduced migration in the disposable database after adding a read-only `/etc/os-release` to the sandbox; all four migrations passed. Full rerun with that mount: **234 passed, 0 failed/skipped**, exit 0. Backend 98.63% lines/93.26% branches; scheduling 100%/99.23%; frontend 96.47%/92.70%. PostgreSQL 18.3 was used, not the packaged 18.7 image. |
 | Chronicler web: `npm ci --ignore-scripts --no-audit --no-fund`, `node node_modules/typescript/bin/tsc --noEmit`, `node node_modules/vite/bin/vite.js build` with a scratch `GM_CHRONICLER_BUILD_COUNTER` | Passed; Vite ignored dependency `use client` directives. |
 | Chronicler browser: `node --test --test-concurrency=2 test/*.test.mjs` | **9 passed, 0 failed/skipped**. |
-| Chronicler Go: `CGO_ENABLED=0 go test -json -count=1 ./...` and `CGO_ENABLED=0 go vet ./...` | Both exit 0; **302 top-level tests**, 1,086 passes including subtests, no skips. Initial sandbox wrapper could not resolve Fedora's `go` symlink; using the real toolchain directory exposed a missing external linker. Pure-Go rerun passed without changing the source. |
+| Chronicler Go: `CGO_ENABLED=0 go test -json -count=1 ./...` and `CGO_ENABLED=0 go vet ./...` | Both exit 0; **302 top-level tests**, 1,086 passes including subtests, no skips. Initial sandbox wrapper could not resolve the host's `go` symlink; using the real toolchain directory exposed a missing external linker. Pure-Go rerun passed without changing the source. |
 
 ## M1 implementation and evidence
 
-OpenCode MCP wrote the application and harness in bounded edits after the initial generic handoff error; no alternate coding route was used. Changed paths: `cmd/{server,worker}/main.go`, `internal/ledger/` (SQL, store, auth, configuration and queue), `go.mod`, `go.sum`, `web/` (JSX/CSS, embedded Vite assets, manifest/lock and notices), `integration/{run.sh,provider.py,check.mjs}`, `README.md` and this handoff. `web/dist/` and `web/node_modules/` are ignored build products.
+Changed paths: `cmd/{server,worker}/main.go`, `internal/ledger/` (SQL, store, auth, configuration and queue), `go.mod`, `go.sum`, `web/` (JSX/CSS, embedded Vite assets, manifest/lock and notices), `integration/{run.sh,provider.py,check.mjs}`, `README.md` and this handoff. `web/dist/` and `web/node_modules/` are ignored build products.
 
 | Acceptance | Verified observation |
 | --- | --- |
@@ -45,8 +45,55 @@ OpenCode MCP wrote the application and harness in bounded edits after the initia
 | M1.3 no source writes | Worker operated on an OS read-only bind mount. A write probe failed; before/after path, mode and byte-hash manifests matched. Inspection reported glossary/notes presence and a consistent authoritative roster of two, not source contents. |
 | M1.5 | Built Chromium checks at 320, 390 and 1440 px: no horizontal overflow, retained values on reload, Back navigation, visible keyboard focus and no page errors. |
 
-Exact gates: `npm ci --offline --ignore-scripts --no-audit --no-fund`, `npm run build`, `cmp web/public/THIRD_PARTY_NOTICES.txt web/dist/THIRD_PARTY_NOTICES.txt`, `gofmt -l cmd internal web/assets.go` (no output), `CGO_ENABLED=0 go test ./...` (compile only; no Go test files), `CGO_ENABLED=0 go vet ./...`, `bash -n integration/run.sh`, `node --check integration/check.mjs`, Python AST parse of `integration/provider.py`, and `LEDGER_TEST_RO=1 CHROME_BIN=/usr/bin/chromium-browser bash integration/run.sh check` all passed. The last gate ran inside a loopback-only Bubblewrap network namespace on ports 18721/18722 with fresh default-durability PostgreSQL 18.3 on a private Unix socket, Go 1.27.5, Node 26.15.0 and Chromium 159. The initial pgx configuration failed (lookup panic, then empty service-name lookup); the corrected Unix-only configuration passed. Early browser checks also exposed a fake-provider CSP redirect refusal and an ambiguous queued-state locator; both were corrected and the full gate reran. The first M1 isolated launcher failed before testing because `/trial` did not exist in the read-only OS view; the corrected launcher used a scratch bind at `/tmp`. No test services were left running.
+Exact gates: `npm ci --offline --ignore-scripts --no-audit --no-fund`, `npm run build`, `cmp web/public/THIRD_PARTY_NOTICES.txt web/dist/THIRD_PARTY_NOTICES.txt`, `gofmt -l cmd internal web/assets.go` (no output), `CGO_ENABLED=0 go test ./...` (M1 checkpoint compile only; no Go test files then), `CGO_ENABLED=0 go vet ./...`, `bash -n integration/run.sh`, `node --check integration/check.mjs`, Python AST parse of `integration/provider.py`, and `LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check` all passed. The last gate ran inside a loopback-only network sandbox namespace on ports 18721/18722 with fresh default-durability PostgreSQL on a private Unix socket, Go 1.27.5, Node 26.15.0 and Chromium 159. The initial pgx configuration failed (lookup panic, then empty service-name lookup); the corrected Unix-only configuration passed. Early browser checks also exposed a fake-provider CSP redirect refusal and an ambiguous queued-state locator; both were corrected and the full gate reran. The first M1 isolated launcher failed before testing because `/trial` did not exist in the read-only OS view; the corrected launcher used a scratch bind at `/tmp`. No test services were left running.
 
-**Scope limits:** Synthetic local sign-in, single designated worker/folder, manual completed slot, polling, 8-second test leases and read-only inspection. No live OAuth, recurrence/attendance, Discord, editorial work, real file access, or effect delivery. No production outage or database power-loss simulation. **Next after review:** M2 — port roles and campaign validation, then calendar behavior and legacy read contracts against the pinned Scheduler vectors, keeping worker-independent scheduling.
+**Scope limits:** Synthetic local sign-in, single designated worker/folder, manual completed slot, polling, 8-second test leases and read-only inspection. No live OAuth, recurrence/attendance, Discord, editorial work, real file access, or effect delivery. No production outage or database power-loss simulation.
 
-Next entry format: milestone, changed paths, revision or uncommitted state, exact checks and outcomes, known gaps, decision needed, next runnable task. Do not put installation names, private logs or credentials here.
+## M2 local synthetic Scheduler port evidence
+
+M2 added the verified local synthetic Scheduler slice across `internal/ledger/` (scheduler campaigns/settings/rules/slots/cast/attendance, keys, legacy routes, signed Discord interactions, notification planning/dispatch classification, tick and `003.sql`), `cmd/server/main.go`, `cmd/scheduler-import/`, `web/src/` schedule UI, `integration/{run.sh,check-m2.mjs,reference-m2.mjs}`, `web/` build artifacts, `README.md` and this handoff. No production database or data was inspected or converted.
+
+The existing disposable demo now exposes `/schedule` (and the **Schedule** navigation link): sign in with the loopback test provider, create a schedule campaign, configure cast and a recurrence rule, launch it to materialize sessions, then inspect agenda/timeline, skipped sessions, settings and attendance. M1 behavior remains available in the same demo.
+
+Check commands (M1 and M2 harnesses share the disposable PostgreSQL/Chromium setup described above; both passed after fixing the M1 keyboard assertion for the new role control):
+
+```sh
+# M1
+LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+
+# M2 local synthetic scheduler harness
+LEDGER_CHECK_M2=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+```
+
+M2 harness coverage includes `/schedule` campaign lifecycle, recurrence and slot behavior, role/ownership/CSRF/revision checks, attendance, scoped API keys, legacy read shapes and `410 legacy_write_disabled` mutation responses, signed synthetic Discord interaction panels/buttons, fresh database setup and repeat migrations, responsive browser reload/Back behavior and unchanged source path/hash/mode manifest. Go test, vet, format and race runs passed. It does not validate production cutover; this harness is distinct from the separate M1→M2 Ledger schema upgrade probe below.
+
+Pinned reference vectors are generated only from an absolute path to a disposable Scheduler export (the generator rejects `.git`, missing `server/schedule.js` or non-absolute paths), then consumed by the Go parity test:
+
+```sh
+node integration/reference-m2.mjs /absolute/path/to/disposable-scheduler-export > /absolute/path/to/vectors.json
+LEDGER_PARITY_VECTORS=/absolute/path/to/vectors.json go test ./internal/ledger -run TestSchedulerParityVectors -count=1
+```
+
+The unset `LEDGER_PARITY_VECTORS` test is skipped. The verified pinned fixture passed 9 recurrence and 4 numbering cases (recurrence/DST and slot-numbering); passing them is narrow arithmetic parity, not full product parity.
+
+Normal schema changes stay in the guarded migration path: embedded `001.sql`, `002.sql` and `003.sql` are applied and checksum-verified by `server migrate` on disposable synthetic databases. Fresh database setup and repeat migrations passed. The M1→M2 Ledger schema upgrade was independently verified with the actual previously published M1 binary on fresh socket-only PostgreSQL 18.3: with a synthetic preexisting campaign and manual slot, M2 serve refused the old schema, two `server migrate` runs succeeded, and the original campaign owner/assigned GM, slot identity and numbered content persisted. This is a Ledger schema upgrade, not legacy Scheduler data import, backup/restore or deployment. The Scheduler importer is separate, dry-run only and read-only. Set `LEDGER_ENV` to the export snapshot environment because the environment must match the snapshot:
+
+```sh
+LEDGER_ENV=synthetic-lanterns go run ./cmd/scheduler-import --dry-run /absolute/path/to/synthetic-export.json
+```
+
+It never opens a database, writes only canonical JSON report to stdout on success, rejects unknown schemas/fields/duplicate keys/trailing JSON, preserves historical delivery/processing facts without replaying unsent sends, and marks restricted attendance history as not for publication. No actual legacy live import or restore was performed.
+
+Legacy compatibility is partial: scoped bearer keys serve `GET /api/v1/schedule`, `/api/v1/campaigns`, `/api/v1/campaigns/{id}/schedule`, `/api/v1/campaigns/{id}/workflow` and `/api/v1/campaigns/{id}/sessions` (including offset pagination). Legacy mutation routes for processing start/result/progress, retries claim, notes read/write and next-content return `410 legacy_write_disabled` only after validating the matching scope; missing/invalid keys return `401` and insufficient scope returns `403`. Legacy shapes are a compatibility surface, not proof of exact Scheduler parity.
+
+Notification execution is fake-only: scheduler ticks materialize plans/intents/jobs in synthetic PostgreSQL. The injected PostgreSQL notification integration test (`TestSchedulerNotifyIntegration`) passed dispatch, independent retry, held/no resend, redaction and privacy checks. It needs the dedicated environment and a fresh socket-only `gm_ledger_test` database because it refuses non-empty tables and verifies a Unix-only connection identity:
+
+```sh
+LEDGER_NOTIFY_TEST=1 LEDGER_ENV=synthetic-notify-test LEDGER_SANDBOX=/absolute/path/to/synthetic-sandbox LEDGER_DB_USER=ledger_test go test ./internal/ledger -run TestSchedulerNotifyIntegration -count=1
+```
+
+The sandbox marker must contain `synthetic-notify-test` and its socket directory must be private. The normal server wires no sender, so `POST /api/scheduler/notifications/dispatch` returns `503 notification_dispatch_disabled`; no real Discord delivery occurs.
+
+**M2 limitations:** **Typed companions:** typed companions are preserved; older string-only companions default to `Other`. **Unported Discord controls:** signed synthetic interactions cover only `in`/`out` commands (with their options) and moderation skip/restore preview/confirm buttons; command registration and other Discord controls are unported, with no real Discord connection or delivery. OAuth is only the loopback synthetic fake provider; notifications have synthetic planning and fake-sender execution only. **Historical adapter limitations:** the importer is dry-run only and performs no actual legacy live import; it preserves historical delivery/processing facts without replaying unsent sends, holds prep delivery, recording-cleanup-only execution, uncertified multipart recording admission and installation-specific account/role mapping/external-consumer settings for review, and does not seed historical worker state into PostgreSQL. No live legacy Scheduler data import, backup restore, production data conversion or deployment is claimed. This is not exact Scheduler parity.
+
+Next entry format: milestone, changed paths, revision state, exact checks and outcomes, known gaps, decision needed, next runnable task. Do not put installation names, private logs or credentials here.

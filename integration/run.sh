@@ -186,7 +186,11 @@ fi
 
 if [ "$mode" = check ]; then
     command -v node >/dev/null 2>&1 || fatal "node is required for check mode"
-    [ -f "$repo/integration/check.mjs" ] || fatal "integration/check.mjs is missing"
+    check_script=integration/check.mjs
+    if [ "${LEDGER_CHECK_M2:-}" = 1 ]; then
+        check_script=integration/check-m2.mjs
+    fi
+    [ -f "$repo/$check_script" ] || fatal "$check_script is missing"
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -440,7 +444,7 @@ PY
     export LEDGER_TEST_SERVER_BIN="$server_bin"
     export LEDGER_TEST_WORKER_BIN="$worker_bin"
 
-    node integration/check.mjs &
+    node "$check_script" &
     check_pid=$!
     rc=0
     wait "$check_pid" || rc=$?

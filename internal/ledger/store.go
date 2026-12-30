@@ -26,6 +26,12 @@ import (
 //go:embed 001.sql
 var migration001SQL string
 
+//go:embed 002.sql
+var migration002SQL string
+
+//go:embed 003.sql
+var migration003SQL string
+
 const (
 	databaseName     = "gm_ledger_test"
 	markerName       = ".gm-ledger-synthetic"
@@ -35,6 +41,13 @@ const (
 	operationTimeout = 10 * time.Second
 	pgPort           = uint16(5432)
 	pgSocketName     = ".s.PGSQL.5432"
+
+	metadataOldColumns   = "singleton,environment,migration_checksum"
+	metadataMidColumns   = "singleton,environment,migration_checksum,migration_002_checksum"
+	metadataFinalColumns = "singleton,environment,migration_checksum,migration_002_checksum,migration_003_checksum"
+	baseTables           = "account,audit,campaign,cast_member,claim_receipt,gm_ledger_meta,job,job_event,login_session,oauth_state,operator_grant,slot,worker,worker_folder"
+	midTables            = "account,acting_audit,audit,campaign,cast_member,claim_receipt,gm_ledger_meta,job,job_event,login_session,oauth_state,operator_grant,slot,worker,worker_folder"
+	finalTables          = "account,acting_audit,api_key,attendance,audit,campaign,cast_member,claim_receipt,content,discord_guild,discord_interaction_receipt,discord_preference,gm_ledger_meta,job,job_event,login_session,notification_delivery,notification_intent,notification_job,notification_redaction_target,oauth_state,operator_grant,recurrence_rule,slot,worker,worker_folder"
 )
 
 var (
@@ -49,8 +62,8 @@ type Store struct {
 }
 
 // Open validates the synthetic scratch root and opens the fixed PostgreSQL
-// test database. With migrate true it bootstraps or verifies migration 001;
-// with migrate false it only verifies existing migration metadata.
+// test database. With migrate true it bootstraps or upgrades the staged schema;
+// with migrate false it verifies exact final migration metadata and schema.
 func Open(ctx context.Context, root, environment, role string, migrate bool) (*Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -90,13 +103,15 @@ func Open(ctx context.Context, root, environment, role string, migrate bool) (*S
 		return nil, err
 	}
 
-	checksum := migrationChecksum()
+	checksum001 := sqlChecksum(migration001SQL)
+	checksum002 := sqlChecksum(migration002SQL)
+	checksum003 := sqlChecksum(migration003SQL)
 	if migrate {
-		if err := runMigration(ctx, db, environment, checksum); err != nil {
+		if err := runMigration(ctx, db, environment, checksum001, checksum002, checksum003); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
-	} else if err := checkMetadata(ctx, db, environment, checksum); err != nil {
+	} else if err := checkMetadata(ctx, db, environment, checksum001, checksum002, checksum003); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -236,8 +251,8 @@ func buildPGXConfig(socket, role string) (*pgx.ConnConfig, error) {
 	return cfg, nil
 }
 
-func migrationChecksum() string {
-	sum := sha256.Sum256([]byte(migration001SQL))
+func sqlChecksum(script string) string {
+	sum := sha256.Sum256([]byte(script))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -260,24 +275,187 @@ type rowQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func checkMetadata(ctx context.Context, q rowQuerier, environment, checksum string) error {
-	var gotEnvironment, gotChecksum string
-	err := q.QueryRowContext(ctx,
-		`select environment, migration_checksum from public.`+metadataTable+` where singleton`,
-	).Scan(&gotEnvironment, &gotChecksum)
+type tableColumnExpectation struct {
+	table   string
+	columns string
+}
+
+func catalogColumns(ctx context.Context, q rowQuerier, table string) (string, error) {
+	var columns string
+	err := q.QueryRowContext(ctx, `
+		select coalesce(string_agg(a.attname::text, ',' order by a.attnum), '')
+		from pg_catalog.pg_class c
+		join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+		join pg_catalog.pg_attribute a on a.attrelid = c.oid
+		where n.nspname = 'public' and c.relname = $1
+			and a.attnum > 0 and not a.attisdropped`,
+		table,
+	).Scan(&columns)
+	return columns, err
+}
+
+func publicTables(ctx context.Context, q rowQuerier) (string, error) {
+	var tables string
+	err := q.QueryRowContext(ctx, `
+		select coalesce(string_agg(c.relname::text, ',' order by c.relname::text collate "C"), '')
+		from pg_catalog.pg_class c
+		join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+		where n.nspname = 'public' and c.relkind in ('r', 'p')`,
+	).Scan(&tables)
+	return tables, err
+}
+
+func readMetadata(ctx context.Context, q rowQuerier) (environment, checksum001, checksum002, checksum003 string, version int, err error) {
+	columns, err := catalogColumns(ctx, q, metadataTable)
+	if err != nil {
+		return "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: %w", err)
+	}
+	switch columns {
+	case metadataOldColumns:
+		err = q.QueryRowContext(ctx,
+			`select environment, migration_checksum from public.`+metadataTable+` where singleton`,
+		).Scan(&environment, &checksum001)
+		version = 1
+	case metadataMidColumns:
+		err = q.QueryRowContext(ctx,
+			`select environment, migration_checksum, migration_002_checksum from public.`+metadataTable+` where singleton`,
+		).Scan(&environment, &checksum001, &checksum002)
+		version = 2
+	case metadataFinalColumns:
+		err = q.QueryRowContext(ctx,
+			`select environment, migration_checksum, migration_002_checksum, migration_003_checksum from public.`+metadataTable+` where singleton`,
+		).Scan(&environment, &checksum001, &checksum002, &checksum003)
+		version = 3
+	default:
+		return "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: unknown metadata schema %q", columns)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("ledger: migration metadata is missing")
+		return "", "", "", "", 0, errors.New("ledger: migration metadata is missing")
 	}
 	if err != nil {
-		return fmt.Errorf("ledger: read migration metadata: %w", err)
+		return "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: %w", err)
 	}
-	if gotEnvironment != environment || gotChecksum != checksum {
-		return errors.New("ledger: migration metadata does not match embedded migration")
+	return environment, checksum001, checksum002, checksum003, version, nil
+}
+
+func checkSchema(ctx context.Context, q rowQuerier, version int) error {
+	wantTables := baseTables
+	expectations := []tableColumnExpectation{
+		{"login_session", "token_hash,account_id,csrf,expires_at"},
+		{"oauth_state", "state_hash,expires_at"},
+		{"campaign", "id,owner_id,name,revision,worker_id,folder_id"},
+	}
+	if version >= 2 {
+		wantTables = midTables
+		expectations[0].columns += ",mode,acting_account_id"
+		expectations[1].columns += ",player_mode"
+		expectations[2].columns += ",gm_id"
+		expectations = append(expectations, tableColumnExpectation{
+			"acting_audit",
+			"id,real_account_id,effective_account_id,action,recorded_at",
+		})
+	}
+	if version >= 3 {
+		wantTables = finalTables
+		expectations[2].columns += ",status,system,short_name,description,start_number,status_at,settings"
+		expectations = append(expectations,
+			tableColumnExpectation{"cast_member", "campaign_id,id,character,discord_id,retired_at,discord_name,real_name,is_gm,companions"},
+			tableColumnExpectation{"slot", "campaign_id,id,number,date,start_at,duration_minutes,time_override,duration_override_minutes,timezone,skipped,cancelled,extra,session_zero,m1_manual"},
+			tableColumnExpectation{"recurrence_rule", "campaign_id,effective_date,first_date,local_time,timezone,honors_dst,duration_minutes,pattern,monthly_ordinal"},
+			tableColumnExpectation{"content", "campaign_id,number,title,teaser,title_manual,teaser_manual"},
+			tableColumnExpectation{"attendance", "campaign_id,slot_id,cast_member_id,status,shared_reason,private_reason,reason_author_id,reason_shared,notes,updated_by,updated_at"},
+			tableColumnExpectation{"api_key", "id,name,token_hash,scopes,created_at,expires_at,revoked_at,rotated_at"},
+			tableColumnExpectation{"discord_interaction_receipt", "interaction_id,payload_digest,response,created_at"},
+			tableColumnExpectation{"notification_intent", "idempotency_id,campaign_id,kind,route_scope,guild_id,channel_id,gm_id,slot_id,cast_member_id,status,created_at"},
+			tableColumnExpectation{"discord_guild", "guild_id,channel_id,timezone,digest_hour,updated_by,updated_at"},
+			tableColumnExpectation{"discord_preference", "account_id,dm_opt_in,updated_at"},
+			tableColumnExpectation{"notification_job", "idempotency_id,campaign_id,kind,route_scope,guild_id,channel_id,gm_id,slot_id,cast_member_id,attendance_status,payload,state,created_at,updated_at"},
+			tableColumnExpectation{"notification_delivery", "job_id,destination_kind,destination_id,state,attempts,claim_token,claimed_at,message_id,error_code,updated_at"},
+			tableColumnExpectation{"notification_redaction_target", "redaction_job_id,target_job_id,channel_id,message_id,state,attempts,claim_token,claimed_at,error_code,updated_at"},
+		)
+	}
+	tables, err := publicTables(ctx, q)
+	if err != nil {
+		return fmt.Errorf("ledger: inspect public schema: %w", err)
+	}
+	if tables != wantTables {
+		return errors.New("ledger: public schema does not match expected migration schema")
+	}
+	for _, expected := range expectations {
+		columns, err := catalogColumns(ctx, q, expected.table)
+		if err != nil {
+			return fmt.Errorf("ledger: inspect table schema: %w", err)
+		}
+		if columns != expected.columns {
+			return fmt.Errorf("ledger: table %s does not match expected migration schema", expected.table)
+		}
 	}
 	return nil
 }
 
-func runMigration(ctx context.Context, db *sql.DB, environment, checksum string) error {
+func checkMetadata(ctx context.Context, q rowQuerier, environment, checksum001, checksum002, checksum003 string) error {
+	gotEnvironment, gotChecksum001, gotChecksum002, gotChecksum003, version, err := readMetadata(ctx, q)
+	if err != nil {
+		return err
+	}
+	if version != 3 {
+		return errors.New("ledger: migration metadata is from an old schema; run migrate")
+	}
+	if gotEnvironment != environment || gotChecksum001 != checksum001 || gotChecksum002 != checksum002 || gotChecksum003 != checksum003 {
+		return errors.New("ledger: migration metadata does not match embedded migrations")
+	}
+	return checkSchema(ctx, q, 3)
+}
+
+func addAndApplyMigration002(ctx context.Context, tx *sql.Tx, checksum002 string) error {
+	if _, err := tx.ExecContext(ctx, `
+		alter table public.`+metadataTable+`
+			add column migration_002_checksum text
+			check (migration_002_checksum ~ '^[0-9a-f]{64}$')`); err != nil {
+		return fmt.Errorf("ledger: extend migration metadata: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, migration002SQL); err != nil {
+		return fmt.Errorf("ledger: apply migration 002: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`update public.`+metadataTable+` set migration_002_checksum = $1 where singleton`,
+		checksum002,
+	); err != nil {
+		return fmt.Errorf("ledger: record migration 002 checksum: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`alter table public.`+metadataTable+` alter column migration_002_checksum set not null`,
+	); err != nil {
+		return fmt.Errorf("ledger: pin migration 002 checksum: %w", err)
+	}
+	return checkSchema(ctx, tx, 2)
+}
+
+func addAndApplyMigration003(ctx context.Context, tx *sql.Tx, checksum003 string) error {
+	if _, err := tx.ExecContext(ctx, `
+		alter table public.`+metadataTable+`
+			add column migration_003_checksum text
+			check (migration_003_checksum ~ '^[0-9a-f]{64}$')`); err != nil {
+		return fmt.Errorf("ledger: extend migration metadata for 003: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, migration003SQL); err != nil {
+		return fmt.Errorf("ledger: apply migration 003: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`update public.`+metadataTable+` set migration_003_checksum = $1 where singleton`,
+		checksum003,
+	); err != nil {
+		return fmt.Errorf("ledger: record migration 003 checksum: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`alter table public.`+metadataTable+` alter column migration_003_checksum set not null`,
+	); err != nil {
+		return fmt.Errorf("ledger: pin migration 003 checksum: %w", err)
+	}
+	return checkSchema(ctx, tx, 3)
+}
+
+func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, checksum002, checksum003 string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("ledger: begin migration transaction: %w", err)
@@ -300,13 +478,59 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum string)
 		return fmt.Errorf("ledger: check migration metadata: %w", err)
 	}
 	if exists {
-		if err := checkMetadata(ctx, tx, environment, checksum); err != nil {
+		gotEnvironment, gotChecksum001, gotChecksum002, gotChecksum003, version, err := readMetadata(ctx, tx)
+		if err != nil {
 			return err
 		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("ledger: commit migration verification: %w", err)
+		if gotEnvironment != environment {
+			return errors.New("ledger: migration metadata environment does not match")
 		}
-		return nil
+		switch version {
+		case 3:
+			if gotChecksum001 != checksum001 || gotChecksum002 != checksum002 || gotChecksum003 != checksum003 {
+				return errors.New("ledger: migration metadata does not match embedded migrations")
+			}
+			if err := checkSchema(ctx, tx, 3); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("ledger: commit migration verification: %w", err)
+			}
+			return nil
+		case 2:
+			if gotChecksum001 != checksum001 || gotChecksum002 != checksum002 {
+				return errors.New("ledger: migration metadata does not match embedded migration 001/002")
+			}
+			if err := checkSchema(ctx, tx, 2); err != nil {
+				return err
+			}
+			if err := addAndApplyMigration003(ctx, tx, checksum003); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("ledger: commit migration 003: %w", err)
+			}
+			return nil
+		case 1:
+			if gotChecksum001 != checksum001 {
+				return errors.New("ledger: migration metadata does not match embedded migration 001")
+			}
+			if err := checkSchema(ctx, tx, 1); err != nil {
+				return err
+			}
+			if err := addAndApplyMigration002(ctx, tx, checksum002); err != nil {
+				return err
+			}
+			if err := addAndApplyMigration003(ctx, tx, checksum003); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("ledger: commit migrations 002-003: %w", err)
+			}
+			return nil
+		default:
+			return fmt.Errorf("ledger: unsupported migration metadata version %d", version)
+		}
 	}
 
 	var empty bool
@@ -347,15 +571,24 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum string)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`insert into public.`+metadataTable+` (environment, migration_checksum) values ($1, $2)`,
-		environment, checksum,
+		environment, checksum001,
 	); err != nil {
 		return fmt.Errorf("ledger: record migration metadata: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, migration001SQL); err != nil {
 		return fmt.Errorf("ledger: apply migration 001: %w", err)
 	}
+	if err := checkSchema(ctx, tx, 1); err != nil {
+		return err
+	}
+	if err := addAndApplyMigration002(ctx, tx, checksum002); err != nil {
+		return err
+	}
+	if err := addAndApplyMigration003(ctx, tx, checksum003); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("ledger: commit migration 001: %w", err)
+		return fmt.Errorf("ledger: commit migrations: %w", err)
 	}
 	return nil
 }

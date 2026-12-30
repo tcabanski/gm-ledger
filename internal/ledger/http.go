@@ -27,6 +27,9 @@ type App struct {
 	Origin, Provider string
 	WorkerFolderID   string
 	Assets           fs.FS
+	DiscordPublicKey string
+	DiscordAppID     string
+	Notify           NotificationSender
 }
 
 func (a *App) Handler() (http.Handler, error) {
@@ -50,6 +53,17 @@ func (a *App) Handler() (http.Handler, error) {
 	if a.Origin == a.Provider {
 		return nil, errors.New("ledger: Origin and Provider must differ")
 	}
+	if a.WorkerFolderID != "" && !ValidDigest(a.WorkerFolderID) {
+		return nil, errors.New("ledger: worker folder ID must be 64 lowercase hex")
+	}
+	if a.DiscordPublicKey != "" {
+		if _, err := parseDiscordPublicKey(a.DiscordPublicKey); err != nil {
+			return nil, err
+		}
+		if !validDiscordAppID(a.DiscordAppID) {
+			return nil, errors.New("ledger: Discord application ID is required with a public key")
+		}
+	}
 
 	app := *a
 	mux := http.NewServeMux()
@@ -58,6 +72,9 @@ func (a *App) Handler() (http.Handler, error) {
 	})
 	mux.HandleFunc("GET /{$}", app.index)
 	mux.HandleFunc("GET /campaigns/{id}", app.index)
+	mux.HandleFunc("GET /schedule", app.index)
+	mux.HandleFunc("GET /schedule/new", app.index)
+	mux.HandleFunc("GET /schedule/{id}", app.index)
 	mux.HandleFunc("GET /assets", http.NotFound)
 	mux.HandleFunc("GET /assets/{path...}", app.asset)
 	mux.HandleFunc("GET /THIRD_PARTY_NOTICES.txt", app.notices)
@@ -65,10 +82,26 @@ func (a *App) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /auth/callback", app.callback)
 	mux.HandleFunc("POST /auth/logout", app.logout)
 	mux.HandleFunc("GET /api/me", app.me)
+	mux.HandleFunc("GET /api/roles/act-as", app.listActAs)
+	mux.HandleFunc("POST /api/roles/act-as", app.actAs)
+	mux.HandleFunc("POST /api/roles/stop", app.stopActing)
 	mux.HandleFunc("GET /api/campaigns", app.listCampaigns)
 	mux.HandleFunc("POST /api/campaigns", app.createCampaign)
 	mux.HandleFunc("GET /api/campaigns/{id}", app.getCampaign)
 	mux.HandleFunc("PUT /api/campaigns/{id}", app.updateCampaign)
+	app.mountScheduleCampaigns(mux)
+	app.mountScheduleSettings(mux)
+	app.mountScheduleRules(mux)
+	app.mountScheduleSlots(mux)
+	app.mountScheduleCast(mux)
+	app.mountScheduleAttendance(mux)
+	app.mountScheduleNotify(mux)
+	app.mountScheduleNotifySend(mux)
+	app.mountScheduleKeys(mux)
+	app.mountScheduleLegacy(mux)
+	if app.DiscordPublicKey != "" {
+		mux.HandleFunc("POST /api/discord/interactions", app.discordInteraction)
+	}
 	mux.HandleFunc("GET /api/campaigns/{id}/inspection", app.getInspection)
 	mux.HandleFunc("POST /api/campaigns/{id}/inspection", app.enqueueInspection)
 	mux.HandleFunc("GET /api/folders", app.listFolders)

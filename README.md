@@ -2,7 +2,7 @@
 
 One campaign, one cast, one session history. Schedule the game, track attendance, then turn the recording into reviewed recaps and the hook for next time. A player checking a date should never have to wait for a GM's recording to finish processing.
 
-**Project state: M1 local synthetic slice.** The Go server, Go worker and JavaScript/JSX client are one product. The slice can save and reopen a campaign, cast, folder binding and completed manual slot, then queue and verify a read-only inspection. This is not a production release or Scheduler parity. No existing database, documents or running services have been migrated.
+**Project state: M2 verified local synthetic scheduler port.** The Go server, Go worker and JavaScript/JSX client are one product. M1 can save and reopen a campaign, cast, folder binding and completed manual slot, then queue and verify a read-only inspection. M2 adds the verified local synthetic scheduler port: `/schedule` campaign settings, recurrence rules, calendar slots, cast and attendance; scoped API keys; legacy read routes with disabled legacy mutations; signed synthetic Discord interactions; and notification planning with a dry-run importer. This is not a production release or exact Scheduler parity. No existing database, documents or running services have been migrated or deployed.
 
 ## Try the slice locally
 
@@ -15,7 +15,42 @@ bash integration/run.sh demo
 
 Open `http://127.0.0.1:18721`, select **Sign in with test provider → Continue as operator**, then **New campaign**. Pick **Fictional Lanterns**, enter a fictional character and a past completed UTC session, and save. In the demo terminal press **Enter** to stop the worker. Wait for **Worker offline**, then select **Queue inspection**. Press **Enter** again to reconnect; the session will show **Verified inspection**. Press **Ctrl+C** to stop and clean up the disposable environment. If either port is occupied, pass a different base port to `demo`; the fake provider uses the next port.
 
-For the automated restart, browser, and database checks, run `CHROME_BIN=/path/to/chromium LEDGER_TEST_RO=1 bash integration/run.sh check` with Bubblewrap available. `LEDGER_TEST_RO=1` gives the worker an OS read-only source mount. The [handoff](HANDOFF.md) records the extra network isolation used for verification.
+To try the scheduler port in the same demo, sign in and open `http://127.0.0.1:18721/schedule` (or **Schedule** in the navigation). Use **New schedule campaign** to create a synthetic campaign, configure cast and a recurrence rule, then launch it to generate calendar slots. Open the campaign to switch between agenda and timeline views, show or hide skipped sessions, edit settings, and record attendance. Scheduler calendar and Discord checks run with synthetic data only; normal server notification dispatch is disabled without an injected sender.
+
+For automated checks, build the client as above, then run the M1 or M2 browser/database harness in an isolated sandbox (`LEDGER_TEST_RO=1` gives the worker an OS read-only source mount):
+
+```sh
+# M1 restart/browser/database check
+LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+
+# M2 local synthetic scheduler check
+LEDGER_CHECK_M2=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+```
+
+Verified synthetic closeout: both M1 and M2 PostgreSQL/Chromium harnesses passed after fixing the M1 keyboard assertion for the new role control; the source path/hash/mode manifest stayed unchanged. Go format, test, vet and race runs passed. The pinned vector fixture passed 9 recurrence and 4 numbering cases.
+
+Optional M2 parity vectors come from a disposable pinned Scheduler export, never a production checkout or `.git` directory; generate once, then point the Go test at the absolute vectors path:
+
+```sh
+node integration/reference-m2.mjs /absolute/path/to/disposable-scheduler-export > /absolute/path/to/vectors.json
+LEDGER_PARITY_VECTORS=/absolute/path/to/vectors.json go test ./internal/ledger -run TestSchedulerParityVectors -count=1
+```
+
+The dry-run Scheduler importer is read-only, never connects to a database, and reports deterministic JSON to stdout. Set `LEDGER_ENV` to the export snapshot environment because the environment must match the snapshot:
+
+```sh
+LEDGER_ENV=synthetic-lanterns go run ./cmd/scheduler-import --dry-run /absolute/path/to/synthetic-export.json
+```
+
+Normal migrations are embedded as `001.sql`–`003.sql` and applied/checksum-verified by `server migrate` on disposable synthetic databases only. Fresh database setup and repeat migrations passed. The M1→M2 Ledger schema upgrade was independently verified with the actual previously published M1 binary on fresh socket-only PostgreSQL 18.3: with a synthetic preexisting campaign and manual slot, M2 serve refused the old schema, two `server migrate` runs succeeded, and the original campaign owner/assigned GM, slot identity and numbered content persisted. This is a Ledger schema upgrade, not legacy Scheduler data import, backup/restore or deployment. Legacy read routes (`/api/v1/schedule`, `/api/v1/campaigns`, `/api/v1/campaigns/{id}/schedule`, `/workflow`, `/sessions`) use scoped legacy bearer keys; legacy mutation routes return `410 legacy_write_disabled` only with the matching scope (`401`/`403` otherwise). Notification execution is fake-sender-only in tests; the injected PostgreSQL notification integration test passed dispatch, independent retry, held/no resend, redaction and privacy checks. The normal server's `POST /api/scheduler/notifications/dispatch` returns `503 notification_dispatch_disabled`. Scheduler ticks materialize notification plans without sending.
+
+To run the injected PostgreSQL notification integration test, use the dedicated environment and a fresh socket-only database (the test refuses non-empty tables and verifies a Unix-only connection):
+
+```sh
+LEDGER_NOTIFY_TEST=1 LEDGER_ENV=synthetic-notify-test LEDGER_SANDBOX=/absolute/path/to/synthetic-sandbox LEDGER_DB_USER=ledger_test go test ./internal/ledger -run TestSchedulerNotifyIntegration -count=1
+```
+
+**Limitations:** **Typed companions** are preserved; older string-only companions default to `Other`. **Unported Discord controls:** only signed synthetic `in`/`out` commands (with their options) and moderation skip/restore preview/confirm buttons are covered; command registration and other Discord controls are unported, with no real Discord connection or delivery. OAuth is a loopback synthetic test provider, not live OAuth. Notification execution is synthetic/fake-only in tests, with no live delivery. **Historical adapter limitations:** the Scheduler importer is dry-run only and performs no actual legacy live import; it preserves historical delivery/processing facts without replaying unsent sends, holds prep delivery, recording-cleanup-only execution, uncertified multipart recording admission, installation-specific account/role mapping and external-consumer settings for review, and does not seed historical worker state into PostgreSQL. There is no live legacy Scheduler data import, backup restore, production data conversion, deployment or exact Scheduler parity claim. The [handoff](HANDOFF.md) records detailed evidence and remaining gaps.
 
 ## Start here
 

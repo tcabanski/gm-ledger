@@ -26,8 +26,9 @@ const (
 )
 
 var (
-	errNoSession = errors.New("ledger: no session")
-	oauthHTTP    = &http.Client{
+	errNoSession     = errors.New("ledger: no session")
+	errRoleForbidden = errors.New("ledger: role forbidden")
+	oauthHTTP        = &http.Client{
 		Timeout: providerTimeout,
 		Transport: &http.Transport{
 			Proxy:               nil,
@@ -43,10 +44,15 @@ var (
 )
 
 type sessionInfo struct {
-	actor    string
-	name     string
-	csrf     string
-	operator bool
+	real      string
+	realName  string
+	effective string
+	name      string
+	mode      string
+	csrf      string
+	operator  bool
+	liveGrant bool
+	expires   time.Time
 }
 
 func (a App) authConfig() (redirectURI, providerBase string, err error) {
@@ -71,13 +77,29 @@ func (a App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
+	playerMode := false
+	switch q.Get("mode") {
+	case "", "normal":
+	case "player":
+		playerMode = true
+	default:
+		fail(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if q.Get("player") == "1" || q.Get("player") == "true" ||
+		q.Get("player_mode") == "1" || q.Get("player_mode") == "true" ||
+		q.Get("as") == "player" {
+		playerMode = true
+	}
+
 	state := id()
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	expires := time.Now().UTC().Add(stateTTL)
 	if _, err := a.Store.DB.ExecContext(ctx,
-		`insert into oauth_state (state_hash, expires_at) values ($1, $2)`,
-		digest(state), expires,
+		`insert into oauth_state (state_hash, expires_at, player_mode) values ($1, $2, $3)`,
+		digest(state), expires, playerMode,
 	); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -92,12 +114,12 @@ func (a App) login(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	q := url.Values{}
-	q.Set("response_type", "code")
-	q.Set("client_id", oauthClientID)
-	q.Set("redirect_uri", redirectURI)
-	q.Set("state", state)
-	http.Redirect(w, r, providerBase+"/authorize?"+q.Encode(), http.StatusFound)
+	authorizeQuery := url.Values{}
+	authorizeQuery.Set("response_type", "code")
+	authorizeQuery.Set("client_id", oauthClientID)
+	authorizeQuery.Set("redirect_uri", redirectURI)
+	authorizeQuery.Set("state", state)
+	http.Redirect(w, r, providerBase+"/authorize?"+authorizeQuery.Encode(), http.StatusFound)
 }
 
 func (a App) callback(w http.ResponseWriter, r *http.Request) {
@@ -122,10 +144,11 @@ func (a App) callback(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	var consumed string
+	var playerMode bool
 	err = a.Store.DB.QueryRowContext(ctx,
-		`delete from oauth_state where state_hash = $1 and expires_at > now() returning state_hash`,
+		`delete from oauth_state where state_hash = $1 and expires_at > now() returning state_hash, player_mode`,
 		digest(states[0]),
-	).Scan(&consumed)
+	).Scan(&consumed, &playerMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, http.StatusBadRequest, "invalid_request")
 		return
@@ -180,9 +203,13 @@ func (a App) callback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	mode := "normal"
+	if playerMode {
+		mode = "player"
+	}
 	if _, err = tx.ExecContext(ctx,
-		`insert into login_session (token_hash, account_id, csrf, expires_at) values ($1, $2, $3, $4)`,
-		digest(token), accountID, csrf, expires,
+		`insert into login_session (token_hash, account_id, csrf, expires_at, mode) values ($1, $2, $3, $4, $5)`,
+		digest(token), accountID, csrf, expires, mode,
 	); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -227,44 +254,23 @@ func (a App) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a App) me(w http.ResponseWriter, r *http.Request) {
-	s, err := a.loadSession(r)
-	if errors.Is(err, errNoSession) {
-		fail(w, http.StatusUnauthorized, "unauthorized")
+	s, ok := a.liveRole(w, r, false)
+	if !ok {
 		return
 	}
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error")
-		return
-	}
-	send(w, http.StatusOK, map[string]any{
-		"account": map[string]any{
-			"id":       s.actor,
-			"name":     s.name,
-			"operator": s.operator,
-		},
-		"csrf": s.csrf,
-	})
+	send(w, http.StatusOK, meView(s))
 }
 
 func (a App) authorize(w http.ResponseWriter, r *http.Request, operator, mutation bool) (string, bool) {
-	s, err := a.loadSession(r)
-	if errors.Is(err, errNoSession) {
-		fail(w, http.StatusUnauthorized, "unauthorized")
-		return "", false
-	}
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error")
+	s, ok := a.liveRole(w, r, mutation)
+	if !ok {
 		return "", false
 	}
 	if operator && !s.operator {
 		fail(w, http.StatusForbidden, "forbidden")
 		return "", false
 	}
-	if mutation && (r.Header.Get("Origin") != a.Origin || !secureEqual(csrfFromRequest(r), s.csrf)) {
-		fail(w, http.StatusForbidden, "forbidden")
-		return "", false
-	}
-	return s.actor, true
+	return s.effective, true
 }
 
 func (a App) loadSession(r *http.Request) (sessionInfo, error) {
@@ -278,21 +284,39 @@ func (a App) loadSession(r *http.Request) (sessionInfo, error) {
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	var s sessionInfo
+	var grant, gm bool
 	err = a.Store.DB.QueryRowContext(ctx, `
-		select s.account_id, a.name, s.csrf,
-			exists (select 1 from operator_grant g where g.account_id = s.account_id)
+		select s.account_id, ra.name, coalesce(s.acting_account_id, s.account_id), ea.name,
+			s.mode, s.csrf, s.expires_at,
+			exists (select 1 from operator_grant g where g.account_id = s.account_id),
+			exists (select 1 from campaign c where c.gm_id = s.acting_account_id)
 		from login_session s
-		join account a on a.id = s.account_id
+		join account ra on ra.id = s.account_id
+		join account ea on ea.id = coalesce(s.acting_account_id, s.account_id)
 		where s.token_hash = $1
-			and s.expires_at > now()
-			and s.account_id in ('fixture-operator', 'fixture-outsider')`,
+			and s.expires_at > now()`,
 		digest(cookie.Value),
-	).Scan(&s.actor, &s.name, &s.csrf, &s.operator)
+	).Scan(&s.real, &s.realName, &s.effective, &s.name,
+		&s.mode, &s.csrf, &s.expires, &grant, &gm)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sessionInfo{}, errNoSession
 	}
 	if err != nil {
 		return sessionInfo{}, err
+	}
+	s.liveGrant = grant
+	switch s.mode {
+	case "normal":
+		s.operator = grant
+	case "player":
+		s.operator = false
+	case "acting":
+		if !grant || !gm {
+			return sessionInfo{}, errRoleForbidden
+		}
+		s.operator = false
+	default:
+		return sessionInfo{}, errRoleForbidden
 	}
 	return s, nil
 }

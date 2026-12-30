@@ -1214,40 +1214,57 @@ async function main() {
     .getByRole('link', { name: 'New campaign' })
     .focus();
   await reopened.keyboard.press('Tab');
-  const focusProof = await reopened.evaluate(() => {
-    const el = document.activeElement;
-    if (!el) return null;
-    const style = getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    const visible =
-      style.display !== 'none' &&
-      style.visibility !== 'hidden' &&
-      style.opacity !== '0' &&
-      rect.width > 0 &&
-      rect.height > 0 &&
-      rect.bottom > 0 &&
-      rect.right > 0 &&
-      rect.top < window.innerHeight &&
-      rect.left < window.innerWidth &&
-      (!el.checkVisibility ||
-        el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
-    const outline =
-      style.outlineStyle !== 'none' &&
-      style.outlineStyle !== 'hidden' &&
-      parseFloat(style.outlineWidth) > 0 &&
-      style.outlineColor !== 'transparent' &&
-      style.outlineColor !== 'rgba(0, 0, 0, 0)';
-    return {
-      tag: el.tagName.toLowerCase(),
-      id: el.id,
-      focusVisible: el.matches(':focus-visible'),
-      visible,
-      outline,
-      outlineStyle: style.outlineStyle,
-      outlineWidth: style.outlineWidth,
-      outlineColor: style.outlineColor,
-    };
-  });
+  const readFocusProof = () =>
+    reopened.evaluate(() => {
+      const el = document.activeElement;
+      if (!el) return null;
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const visible =
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        style.opacity !== '0' &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.bottom > 0 &&
+        rect.right > 0 &&
+        rect.top < window.innerHeight &&
+        rect.left < window.innerWidth &&
+        (!el.checkVisibility ||
+          el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+      const outline =
+        style.outlineStyle !== 'none' &&
+        style.outlineStyle !== 'hidden' &&
+        parseFloat(style.outlineWidth) > 0 &&
+        style.outlineColor !== 'transparent' &&
+        style.outlineColor !== 'rgba(0, 0, 0, 0)';
+      return {
+        tag: el.tagName.toLowerCase(),
+        id: el.id,
+        focusVisible: el.matches(':focus-visible'),
+        visible,
+        outline,
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+        outlineColor: style.outlineColor,
+      };
+    });
+  let focusProof = await readFocusProof();
+  assert(
+    focusProof?.tag === 'select' &&
+      focusProof.id === 'role-act-as' &&
+      focusProof.focusVisible &&
+      focusProof.visible,
+    `keyboard first focus proof failed: ${JSON.stringify(focusProof)}`,
+  );
+  for (
+    let i = 0;
+    i < 4 && !(focusProof?.tag === 'input' && focusProof.id === 'campaign-name');
+    i += 1
+  ) {
+    await reopened.keyboard.press('Tab');
+    focusProof = await readFocusProof();
+  }
   assert(
     focusProof?.tag === 'input' &&
       focusProof.id === 'campaign-name' &&

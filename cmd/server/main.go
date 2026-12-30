@@ -21,12 +21,14 @@ import (
 )
 
 const (
-	readHeaderTimeout = 5 * time.Second
-	readTimeout       = 15 * time.Second
-	writeTimeout      = 30 * time.Second
-	idleTimeout       = 60 * time.Second
-	shutdownTimeout   = 10 * time.Second
-	maxHeaderBytes    = 64 << 10
+	readHeaderTimeout                 = 5 * time.Second
+	readTimeout                       = 15 * time.Second
+	writeTimeout                      = 30 * time.Second
+	idleTimeout                       = 60 * time.Second
+	shutdownTimeout                   = 10 * time.Second
+	maxHeaderBytes                    = 64 << 10
+	schedulerTickInterval             = time.Hour
+	schedulerNotificationTickInterval = time.Minute
 )
 
 type fatalError struct {
@@ -127,11 +129,8 @@ func run(ctx context.Context, cmd string) error {
 	if origin == provider {
 		return fail("config", "LEDGER_ORIGIN and LEDGER_PROVIDER_ORIGIN must differ")
 	}
-	workerFolderID, err := requireEnv("LEDGER_WORKER_FOLDER_ID")
-	if err != nil {
-		return err
-	}
-	if !ledger.ValidDigest(workerFolderID) {
+	workerFolderID := os.Getenv("LEDGER_WORKER_FOLDER_ID")
+	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
 		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
 	}
 
@@ -145,11 +144,49 @@ func run(ctx context.Context, cmd string) error {
 	if err != nil {
 		return fail("application", "web assets are missing; build the web client before starting the server")
 	}
-	app := &ledger.App{Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets}
+	app := &ledger.App{
+		Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets,
+		DiscordPublicKey: os.Getenv("LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY"),
+		DiscordAppID:     os.Getenv("LEDGER_DISCORD_SYNTHETIC_APP_ID"),
+	}
 	handler, err := app.Handler()
 	if err != nil {
 		return fail("application", "handler setup failed; check LEDGER_ORIGIN and LEDGER_PROVIDER_ORIGIN")
 	}
+
+	if err := app.RunSchedulerTick(ctx, time.Now().UTC()); err != nil {
+		log.Printf("server: scheduler tick: %v", err)
+	}
+	if err := app.MaterializeSchedulerNotifications(ctx, time.Now().UTC()); err != nil {
+		log.Printf("server: scheduler notification tick: %v", err)
+	}
+	tickCtx, stopScheduler := context.WithCancel(ctx)
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		ticker := time.NewTicker(schedulerTickInterval)
+		defer ticker.Stop()
+		notificationTicker := time.NewTicker(schedulerNotificationTickInterval)
+		defer notificationTicker.Stop()
+		for {
+			select {
+			case <-tickCtx.Done():
+				return
+			case <-ticker.C:
+				if err := app.RunSchedulerTick(tickCtx, time.Now().UTC()); err != nil {
+					log.Printf("server: scheduler tick: %v", err)
+				}
+			case <-notificationTicker.C:
+				if err := app.MaterializeSchedulerNotifications(tickCtx, time.Now().UTC()); err != nil {
+					log.Printf("server: scheduler notification tick: %v", err)
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopScheduler()
+		<-tickDone
+	}()
 
 	ln, err := net.Listen("tcp4", addr)
 	if err != nil {

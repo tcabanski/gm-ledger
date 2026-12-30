@@ -160,7 +160,8 @@ a:hover {
 
 .summary,
 .configure,
-.inspection {
+.inspection,
+.schedule-panel {
   padding: clamp(1rem, 4vw, 1.5rem);
   background: var(--surface);
   border: 1px solid var(--divider);
@@ -172,6 +173,23 @@ a:hover {
   display: grid;
   align-content: start;
   gap: 0.9rem;
+}
+
+.schedule {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.schedule-panel {
+  display: grid;
+  align-content: start;
+  gap: 0.9rem;
+}
+
+.schedule-panel > .section-head,
+.schedule-panel > p,
+.schedule-panel > .hint {
+  margin: 0;
 }
 
 .configure > h2,
@@ -257,7 +275,8 @@ label {
 }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   max-width: 100%;
   min-height: 44px;
@@ -269,13 +288,19 @@ select {
   font: inherit;
 }
 
+textarea {
+  resize: vertical;
+}
+
 input:hover,
-select:hover {
+select:hover,
+textarea:hover {
   border-color: var(--gold);
 }
 
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+textarea:focus-visible {
   border-color: var(--focus);
 }
 
@@ -519,10 +544,373 @@ main p a {
   font-size: 0.9rem;
 }
 
+.schedule-campaign-list {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.schedule-card {
+  padding: 0.85rem 1rem;
+  background: var(--surface-raised);
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+}
+
+.schedule-card.is-selected {
+  border-color: var(--gold);
+  box-shadow: inset 4px 0 0 var(--gold);
+}
+
+.schedule-card-link {
+  display: grid;
+  gap: 0.4rem;
+  min-height: 44px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.schedule-card-link:hover {
+  color: var(--gold-bright);
+  text-decoration: underline;
+}
+
+.schedule-card-title {
+  font-family: var(--serif);
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+.schedule-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.schedule-card-description {
+  margin: 0.5rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.schedule-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.5rem;
+  background: var(--input-bg);
+  color: var(--text);
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.schedule-controls {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.85rem;
+  background: var(--surface-raised);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.schedule-controls legend {
+  margin-bottom: 0.35rem;
+  font-size: 1.05rem;
+}
+
+.schedule-control-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+}
+
+.schedule-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  margin: 0;
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.schedule-choice input[type="radio"],
+.schedule-choice input[type="checkbox"] {
+  width: 1.25rem;
+  height: 1.25rem;
+  min-height: 1.25rem;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--gold);
+  background: var(--input-bg);
+  cursor: pointer;
+}
+
+.schedule-skip-toggle {
+  justify-self: start;
+}
+
+.schedule-rows {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.schedule-timeline {
+  margin-left: 0.35rem;
+  padding-left: 1rem;
+  border-left: 2px solid var(--divider);
+}
+
+.schedule-row {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.85rem 1rem;
+  background: var(--surface-raised);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.schedule-timeline .schedule-row {
+  position: relative;
+}
+
+.schedule-timeline .schedule-row::before {
+  content: "";
+  position: absolute;
+  top: 1.15rem;
+  left: -1.42rem;
+  width: 0.65rem;
+  height: 0.65rem;
+  background: var(--gold);
+  border-radius: 50%;
+}
+
+.schedule-row.is-skipped {
+  border-style: dashed;
+}
+
+.schedule-row-when {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.65rem;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.schedule-row-when time {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.schedule-row-zone {
+  color: var(--text-muted);
+}
+
+.schedule-row-body {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.schedule-row-title {
+  margin: 0;
+  color: var(--text);
+  font-weight: 700;
+}
+
+.schedule-row-teaser {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.schedule-row-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.schedule-count {
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.schedule-filters {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.schedule-filters legend {
+  margin-bottom: 0.25rem;
+  font-size: 1.05rem;
+}
+
+.schedule-action {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.9rem;
+  background: var(--surface-raised);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.schedule-action h3 {
+  margin: 0;
+}
+
+.schedule-action form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.schedule-action-grid {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.schedule-rule-list {
+  display: grid;
+  gap: 0.5rem;
+  padding-left: 1.25rem;
+  font-size: 0.9rem;
+}
+
+.schedule-rule-list button {
+  margin-left: 0.5rem;
+}
+
+.confirm-box {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  background: var(--input-bg);
+  border: 1px solid var(--gold);
+  border-radius: var(--radius);
+}
+
+.confirm-box p {
+  margin: 0;
+}
+
+.schedule-slot-actions {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+
+.schedule-slot-editor {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.85rem;
+  background: var(--input-bg);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.schedule-move-list {
+  display: grid;
+  gap: 0.25rem;
+  padding-left: 1.25rem;
+}
+
+.role-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin: 0;
+  padding: 0.5rem 0;
+}
+
+.role-switcher-line {
+  margin: 0;
+}
+
+.role-switcher .error {
+  flex-basis: 100%;
+}
+
+.schedule-configure {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.schedule-cast-list {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.schedule-cast-item {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  background: var(--input-bg);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.schedule-cast-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.schedule-badge {
+  padding: 0.1rem 0.45rem;
+  background: var(--surface-raised);
+  border: 1px solid var(--gold);
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.schedule-choice-group {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.schedule-attendance {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.schedule-attendance-panel {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.schedule-attendance-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
 @media (min-width: 34rem) {
   .summary dl,
-  .verified-inspection dl {
+  .verified-inspection dl,
+  .schedule-action-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .schedule-row {
+    grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr);
+    gap: 0.35rem 1rem;
   }
 }
 
