@@ -1209,6 +1209,10 @@ async function main() {
   await reopened.locator('.verified-inspection').waitFor({ timeout: 10000 });
 
   // Keyboard focus proof at the verified detail state.
+  const roleSelect = reopened
+    .getByRole('form', { name: 'Act as GM' })
+    .locator('select#role-act-as');
+  await roleSelect.waitFor({ state: 'visible', timeout: 10000 });
   await reopened
     .locator('nav[aria-label="Primary"]')
     .getByRole('link', { name: 'New campaign' })
@@ -1254,30 +1258,25 @@ async function main() {
     focusProof?.tag === 'select' &&
       focusProof.id === 'role-act-as' &&
       focusProof.focusVisible &&
-      focusProof.visible,
-    `keyboard first focus proof failed: ${JSON.stringify(focusProof)}`,
+      focusProof.visible &&
+      focusProof.outline,
+    `keyboard Act as GM selector focus proof failed: ${JSON.stringify(focusProof)}`,
   );
-  for (
-    let i = 0;
-    i < 4 && !(focusProof?.tag === 'input' && focusProof.id === 'campaign-name');
-    i += 1
-  ) {
-    await reopened.keyboard.press('Tab');
-    focusProof = await readFocusProof();
-  }
+  await reopened.keyboard.press('Tab');
+  focusProof = await readFocusProof();
   assert(
     focusProof?.tag === 'input' &&
       focusProof.id === 'campaign-name' &&
       focusProof.focusVisible &&
       focusProof.visible &&
       focusProof.outline,
-    `keyboard focus proof failed: ${JSON.stringify(focusProof)}`,
+    `keyboard campaign Name focus proof failed: ${JSON.stringify(focusProof)}`,
   );
   const screenshotPath = resolveScreenshotPath();
   if (screenshotPath) {
     await reopened.screenshot({ path: screenshotPath, fullPage: true });
   }
-  pass('keyboard Tab focused visible form control with visible outline');
+  pass('keyboard Tab focused Act as GM selector and campaign Name with visible outlines');
 
   await reopened.locator('nav').getByRole('link', { name: 'Campaigns' }).click();
   await reopened.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
