@@ -22,3 +22,9 @@ type PreviewClaim struct {
 type PreviewResult struct {
 	Edition *Edition `json:"edition"`
 }
+
+type LeaseRenewal struct {
+	Attempt int64 `json:"attempt"`
+}
+
+const PreviewJSONBytes = 512 << 10

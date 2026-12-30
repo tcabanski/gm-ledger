@@ -86,6 +86,13 @@ func run(ctx context.Context, cmd string) error {
 	if editorialSetting != "" && editorialSetting != "1" {
 		return fail("config", "LEDGER_SYNTHETIC_EDITORIAL must be 1 when set")
 	}
+	modelEditorialSetting := os.Getenv("LEDGER_MODEL_EDITORIAL")
+	if modelEditorialSetting != "" && modelEditorialSetting != "1" {
+		return fail("config", "LEDGER_MODEL_EDITORIAL must be 1 when set")
+	}
+	if editorialSetting == "1" && modelEditorialSetting == "1" {
+		return fail("config", "LEDGER_SYNTHETIC_EDITORIAL and LEDGER_MODEL_EDITORIAL are mutually exclusive")
+	}
 
 	if cmd == "migrate" {
 		store, err := ledger.Open(ctx, root, environment, role, true)
@@ -150,7 +157,8 @@ func run(ctx context.Context, cmd string) error {
 	}
 	app := &ledger.App{
 		Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets,
-		Editorial:        editorialSetting == "1",
+		Editorial:        editorialSetting == "1" || modelEditorialSetting == "1",
+		EditorialModel:   modelEditorialSetting == "1",
 		DiscordPublicKey: os.Getenv("LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY"),
 		DiscordAppID:     os.Getenv("LEDGER_DISCORD_SYNTHETIC_APP_ID"),
 	}

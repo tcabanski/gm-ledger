@@ -21,7 +21,7 @@ const (
 	editorialFlagEnv     = "LEDGER_SYNTHETIC_EDITORIAL"
 	editorialStateDir    = "editorial-state"
 	editorialFixtureName = "Private Recap Fixture.zip"
-	editorialJournalMax  = 64 << 10
+	editorialJournalMax  = 1 << 20
 	editorialReserved    = "reserved"
 	editorialReady       = "ready"
 )
@@ -284,6 +284,16 @@ func validEditorialEdition(edition *editorial.Edition) bool {
 		len(edition.Review.Findings) == 0
 }
 
+func validEditorialStoredEdition(edition *editorial.Edition) bool {
+	if edition == nil {
+		return false
+	}
+	if len(edition.Documents) == 0 {
+		return validEditorialEdition(edition)
+	}
+	return editorial.ValidPreviewEdition(edition)
+}
+
 func validateEditorialJournal(record *editorialJournal, runID string) error {
 	if record.RunID != runID || record.Attempt < 1 {
 		return errors.New("invalid editorial journal")
@@ -298,7 +308,7 @@ func validateEditorialJournal(record *editorialJournal, runID string) error {
 			record.Settlement.Attempt != record.Attempt ||
 			record.Settlement.Status != "ready" ||
 			record.Settlement.Reason != "" ||
-			!validEditorialEdition(record.Edition) {
+			!validEditorialStoredEdition(record.Edition) {
 			return errors.New("invalid editorial journal")
 		}
 	default:
@@ -353,7 +363,7 @@ func (w *worker) loadEditorialEdition(runID string) (*editorial.Edition, error) 
 	if err != nil {
 		return nil, err
 	}
-	if record.State != editorialReady || record.Edition == nil || !validEditorialEdition(record.Edition) {
+	if record.State != editorialReady || record.Edition == nil || !validEditorialStoredEdition(record.Edition) {
 		return nil, errors.New("editorial edition unavailable")
 	}
 	return record.Edition, nil
@@ -537,7 +547,7 @@ func (w *worker) processEditorialClaim(ctx context.Context, claim *editorial.Cla
 	}
 }
 
-func (w *worker) pollEditorial(ctx context.Context) {
+func (w *worker) pollEditorialPreview(ctx context.Context) {
 	preview, err := w.claimEditorialPreview(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -546,6 +556,10 @@ func (w *worker) pollEditorial(ctx context.Context) {
 	} else if preview != nil {
 		w.processEditorialPreview(ctx, preview)
 	}
+}
+
+func (w *worker) pollEditorial(ctx context.Context) {
+	w.pollEditorialPreview(ctx)
 	claim, err := w.claimEditorialJob(ctx)
 	if err != nil {
 		if ctx.Err() == nil {

@@ -21,16 +21,28 @@ const STATUS_LABELS = {
 
 const POLL_ACTIVE_MS = 1500;
 const POLL_RETRY_MS = 3000;
+const PREVIEW_KINDS = [
+  'full',
+  'dramatic',
+  'snarky',
+  'limerick',
+  'campaign so far',
+  'teaser',
+];
+const PREVIEW_STATES = new Set(['accepted', 'accepted with warnings', 'held']);
+const REVIEW_VERDICTS = new Set(['clean', 'suggestion', 'minor', 'major', 'critical', 'hold']);
 
-async function editorialRequest(path, { method = 'GET', csrf, revision, signal } = {}) {
+async function editorialRequest(path, { method = 'GET', csrf, revision, signal, mode } = {}) {
   const headers = { Accept: 'application/json' };
   if (csrf) headers['X-CSRF-Token'] = csrf;
   if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
+  if (method === 'POST' && mode === 'model') headers['X-Ledger-Editorial-Mode'] = 'model';
   const response = await fetch(path, {
     method,
     headers,
     signal,
     credentials: 'same-origin',
+    cache: 'no-store',
   });
   let data = null;
   const text = await response.text();
@@ -50,11 +62,84 @@ async function editorialRequest(path, { method = 'GET', csrf, revision, signal }
   return data;
 }
 
-function normalizeView(data) {
+function normalizeView(data, fallbackMode = '') {
+  const rawMode = data?.mode;
   return {
     id: typeof data?.id === 'string' ? data.id : '',
     status: typeof data?.status === 'string' ? data.status : 'none',
     reason: typeof data?.reason === 'string' ? data.reason : '',
+    mode: rawMode === 'model' ? 'model' : rawMode === undefined ? fallbackMode : '',
+  };
+}
+
+function normalizeReview(review) {
+  return {
+    verdict: typeof review?.verdict === 'string' ? review.verdict : '',
+    findings: Array.isArray(review?.findings) ? review.findings : [],
+  };
+}
+
+function previewField(value, lower, upper) {
+  if (!value || typeof value !== 'object') return undefined;
+  return value[lower] !== undefined ? value[lower] : value[upper];
+}
+
+function normalizePreview(data) {
+  const invalid = () => {
+    throw new EditorialError(502, 'invalid_preview');
+  };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) invalid();
+  const wrapped = previewField(data, 'edition', 'Edition');
+  const edition = wrapped === undefined ? data : wrapped;
+  if (!edition || typeof edition !== 'object' || Array.isArray(edition)) invalid();
+  const documents = previewField(edition, 'documents', 'Documents');
+  if (documents !== undefined && documents !== null && !Array.isArray(documents)) invalid();
+  if (Array.isArray(documents) && documents.length > 0) {
+    if (documents.length !== PREVIEW_KINDS.length) invalid();
+    const seen = new Set();
+    const normalized = documents.map((document) => {
+      if (!document || typeof document !== 'object' || Array.isArray(document)) invalid();
+      const kind = previewField(document, 'kind', 'Kind');
+      if (typeof kind !== 'string' || !PREVIEW_KINDS.includes(kind) || seen.has(kind)) invalid();
+      seen.add(kind);
+      const draft = previewField(document, 'draft', 'Draft');
+      if (typeof draft !== 'string' || !draft.trim()) invalid();
+      const state = previewField(document, 'state', 'State');
+      if (!PREVIEW_STATES.has(state) || (kind === 'full' && state === 'held')) invalid();
+      const revision = previewField(document, 'revision', 'Revision');
+      if (!Number.isInteger(revision) || revision <= 0) invalid();
+      const review = previewField(document, 'review', 'Review');
+      if (!review || typeof review !== 'object' || Array.isArray(review)) invalid();
+      const verdict = previewField(review, 'verdict', 'Verdict');
+      const findings = previewField(review, 'findings', 'Findings');
+      if (typeof verdict !== 'string' || !REVIEW_VERDICTS.has(verdict)) invalid();
+      if (!Array.isArray(findings)) invalid();
+      return {
+        kind,
+        draft,
+        state,
+        revision,
+        review: normalizeReview({ verdict, findings }),
+      };
+    });
+    if (seen.size !== PREVIEW_KINDS.length) invalid();
+    return { legacy: false, documents: normalized };
+  }
+  const draft = previewField(edition, 'draft', 'Draft');
+  if (typeof draft !== 'string' || !draft.trim()) invalid();
+  const revision = previewField(edition, 'revision', 'Revision');
+  const review = previewField(edition, 'review', 'Review');
+  return {
+    legacy: true,
+    documents: [
+      {
+        kind: '',
+        draft,
+        state: '',
+        revision,
+        review: normalizeReview(review),
+      },
+    ],
   };
 }
 
@@ -120,11 +205,13 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
   const [actionError, setActionError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [preview, setPreview] = useState(null);
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [reloadToken, setReloadToken] = useState(0);
   const actionControllers = useRef(new Set());
   const previewController = useRef(null);
+  const previewHeadingRef = useRef(null);
 
   const abortActions = useCallback(() => {
     for (const controller of actionControllers.current) controller.abort();
@@ -146,8 +233,13 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
 
   const clearDraft = useCallback(() => {
     setPreview(null);
+    setSelectedIndex(0);
     setPreviewError('');
   }, []);
+
+  useEffect(() => {
+    if (preview && previewHeadingRef.current) previewHeadingRef.current.focus();
+  }, [preview]);
 
   useEffect(() => {
     return () => {
@@ -172,6 +264,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
     setActionError('');
     setRefreshError('');
     setPreview(null);
+    setSelectedIndex(0);
     setPreviewing(false);
     setPreviewError('');
 
@@ -203,6 +296,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
   }, [base, revision, reloadToken, onUnauthorized]);
 
   const activeStatus = status?.status === 'queued' || status?.status === 'running';
+  const statusMode = status?.mode || '';
   useEffect(() => {
     if (!loaded || hidden || loadError || !activeStatus || !base) return undefined;
     let stopped = false;
@@ -219,7 +313,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
       try {
         const data = await editorialRequest(base, { signal: controller.signal });
         if (stopped) return;
-        const next = normalizeView(data);
+        const next = normalizeView(data, statusMode);
         setRefreshError('');
         setStatus(next);
         if (next.status !== 'queued' && next.status !== 'running') {
@@ -245,6 +339,17 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
           schedule(POLL_RETRY_MS);
           return;
         }
+        if (
+          err instanceof EditorialError &&
+          (err.status === 409 ||
+            err.code === 'stale_revision' ||
+            err.code === 'invalid_if_match' ||
+            err.code === 'state_unavailable')
+        ) {
+          clearDraft();
+          setRefreshError(editorialErrorMessage(err, false));
+          return;
+        }
         setRefreshError('Could not refresh private recap status. Retrying…');
         schedule(POLL_RETRY_MS);
       }
@@ -256,7 +361,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
       if (timer) window.clearTimeout(timer);
       if (controller) controller.abort();
     };
-  }, [loaded, hidden, loadError, activeStatus, base, clearDraft, onUnauthorized]);
+  }, [loaded, hidden, loadError, activeStatus, statusMode, base, clearDraft, onUnauthorized]);
 
   useEffect(() => {
     function clearPreview() {
@@ -301,9 +406,10 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
         csrf,
         revision,
         signal: controller.signal,
+        mode: statusMode === 'model' ? 'model' : undefined,
       });
       if (controller.signal.aborted) return;
-      setStatus(normalizeView(data));
+      setStatus(normalizeView(data, statusMode));
       setLoaded(true);
       setLoadError('');
     } catch (err) {
@@ -328,24 +434,18 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
     const controller = new AbortController();
     previewController.current = controller;
     setPreviewing(true);
-    setPreview(null);
-    setPreviewError('');
+    clearDraft();
     try {
       const data = await editorialRequest(`${base}/preview`, {
         signal: controller.signal,
       });
       if (controller.signal.aborted || previewController.current !== controller) return;
-      if (!data || typeof data.draft !== 'string') {
-        throw new EditorialError(502, 'invalid_preview');
-      }
-      setPreview({
-        draft: data.draft,
-        revision: data.revision,
-        review: {
-          verdict: typeof data.review?.verdict === 'string' ? data.review.verdict : '',
-          findings: Array.isArray(data.review?.findings) ? data.review.findings : [],
-        },
-      });
+      const nextPreview = normalizePreview(data);
+      const fullIndex = nextPreview.documents.findIndex(
+        (document) => document.kind.toLowerCase() === 'full',
+      );
+      setPreview(nextPreview);
+      setSelectedIndex(fullIndex >= 0 ? fullIndex : 0);
     } catch (err) {
       if (
         err?.name === 'AbortError' ||
@@ -355,6 +455,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
         return;
       }
       setPreview(null);
+      setSelectedIndex(0);
       if (err instanceof EditorialError && err.status === 401) {
         setPreviewError('');
         onUnauthorized();
@@ -376,14 +477,17 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
   if (hidden) return null;
 
   const statusValue = status?.status || 'none';
-  const findings = preview?.review?.findings || [];
+  const modelMode = status?.mode === 'model';
+  const selectedDocument = preview?.documents?.[selectedIndex] || preview?.documents?.[0] || null;
+  const findings = selectedDocument?.review?.findings || [];
 
   return (
     <section aria-labelledby="editorial-heading" className="editorial">
       <h2 id="editorial-heading">Private editorial</h2>
       <p className="hint">
-        Private recap fixture: staged 'Private Recap Fixture.zip', simulated provider, no
-        publication.
+        {modelMode
+          ? 'Private recap uses the configured model. Captions may be sent to the model provider and model quota may be used. No publication occurs.'
+          : "Private recap fixture: staged 'Private Recap Fixture.zip', simulated provider, no publication."}
       </p>
 
       {!loaded && !loadError && <p role="status">Loading private editorial…</p>}
@@ -433,7 +537,9 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
 
           {statusValue === 'running' && (
             <p className="hint">
-              Running on the worker with the simulated provider. No publication occurs.
+              {modelMode
+                ? 'Running on the worker with the configured model. No publication occurs.'
+                : 'Running on the worker with the simulated provider. No publication occurs.'}
             </p>
           )}
 
@@ -444,14 +550,56 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
                   {previewError}
                 </p>
               )}
-              {preview && (
+              {preview && selectedDocument && (
                 <div className="editorial-preview">
-                  <h3>Private recap draft</h3>
-                  <p className="hint">
-                    Review verdict: <strong>{preview.review.verdict || 'unknown'}</strong>
-                    {' (simulated review)'}
-                    {preview.revision !== undefined ? ` · Revision ${preview.revision}` : ''}
-                  </p>
+                  <h3 ref={previewHeadingRef} tabIndex={-1}>
+                    Private recap draft
+                  </h3>
+                  {!preview.legacy && (
+                    <div className="field">
+                      <label htmlFor="editorial-draft-variant">Draft variant</label>
+                      <select
+                        id="editorial-draft-variant"
+                        value={selectedIndex}
+                        onChange={(event) => setSelectedIndex(Number(event.target.value))}
+                      >
+                        {preview.documents.map((document, index) => (
+                          <option key={`${document.kind}-${index}`} value={index}>
+                            {document.kind || `Draft ${index + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {preview.legacy ? (
+                    <p className="hint">
+                      Review verdict:{' '}
+                      <strong>{selectedDocument.review.verdict || 'unknown'}</strong>
+                      {' (simulated review)'}
+                      {selectedDocument.revision !== undefined
+                        ? ` · Revision ${selectedDocument.revision}`
+                        : ''}
+                    </p>
+                  ) : (
+                    <>
+                      <p className="hint">
+                        State: <strong>{selectedDocument.state || 'unknown'}</strong>
+                        {' · '}
+                        Revision:{' '}
+                        <strong>
+                          {selectedDocument.revision !== undefined &&
+                          selectedDocument.revision !== null
+                            ? selectedDocument.revision
+                            : 'unknown'}
+                        </strong>
+                      </p>
+                      <p className="hint">
+                        Review verdict:{' '}
+                        <strong>{selectedDocument.review.verdict || 'unknown'}</strong>
+                        {modelMode ? '' : ' (simulated review)'}
+                      </p>
+                    </>
+                  )}
                   {findings.length > 0 && (
                     <ul className="editorial-findings" aria-label="Private recap review findings">
                       {findings.map((finding, index) => {
@@ -465,7 +613,7 @@ export function EditorialPanel({ campaign, csrf, onUnauthorized }) {
                       })}
                     </ul>
                   )}
-                  <div className="editorial-draft">{preview.draft}</div>
+                  <div className="editorial-draft">{selectedDocument.draft}</div>
                 </div>
               )}
               {preview ? (

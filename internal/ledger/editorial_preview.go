@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	editorialPreviewWait      = 4 * time.Second
-	editorialPreviewMax       = 16
-	editorialPreviewJSONBytes = 64 << 10
+	editorialPreviewWait = 4 * time.Second
+	editorialPreviewMax  = 16
 )
 
 type editorialRelay struct {
@@ -30,16 +29,28 @@ type editorialRelay struct {
 type previewRequest struct {
 	ID      string
 	RunID   string
+	Mode    string
 	result  chan *editorial.Edition
 	claimed bool
 	settled bool
+}
+
+func editorialPreviewMode(edition *editorial.Edition) string {
+	if edition != nil && len(edition.Documents) > 0 {
+		return "model"
+	}
+	return ""
+}
+
+func editorialPreviewMatchesMode(edition *editorial.Edition, mode string) bool {
+	return edition != nil && editorialPreviewMode(edition) == mode
 }
 
 func newEditorialRelay() *editorialRelay {
 	return &editorialRelay{requests: make(map[string]*previewRequest)}
 }
 
-func (rel *editorialRelay) add(runID string) (*previewRequest, bool) {
+func (rel *editorialRelay) add(runID, mode string) (*previewRequest, bool) {
 	rel.mu.Lock()
 	defer rel.mu.Unlock()
 	if rel.requests == nil {
@@ -55,6 +66,7 @@ func (rel *editorialRelay) add(runID string) (*previewRequest, bool) {
 	request := &previewRequest{
 		ID:     requestID,
 		RunID:  runID,
+		Mode:   mode,
 		result: make(chan *editorial.Edition, 1),
 	}
 	rel.requests[requestID] = request
@@ -92,19 +104,22 @@ func (rel *editorialRelay) claim() (editorial.PreviewClaim, bool) {
 	return editorial.PreviewClaim{}, false
 }
 
-func (rel *editorialRelay) settle(requestID string, edition *editorial.Edition) bool {
+func (rel *editorialRelay) settle(requestID string, edition *editorial.Edition) (bool, bool) {
 	rel.mu.Lock()
 	defer rel.mu.Unlock()
 	request, ok := rel.requests[requestID]
 	if !ok || !request.claimed || request.settled {
-		return false
+		return false, false
+	}
+	if edition != nil && !editorialPreviewMatchesMode(edition, request.Mode) {
+		return false, true
 	}
 	select {
 	case request.result <- edition:
 		request.settled = true
-		return true
+		return true, false
 	default:
-		return false
+		return false, false
 	}
 }
 
@@ -119,22 +134,23 @@ func editorialPreviewAccess(actor sessionInfo, campaign scheduleCampaign) bool {
 	return isScheduleAdmin(actor) || scheduleIsGM(actor, campaign)
 }
 
-func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID string, actor sessionInfo, environment, folderID, expectedRunID string) (string, error) {
+func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID string, actor sessionInfo, environment, folderID, expectedRunID string) (string, string, error) {
 	campaign, err := loadScheduleCampaign(ctx, tx, campaignID, false)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !editorialPreviewAccess(actor, campaign) {
-		return "", scheduleForbidden()
+		return "", "", scheduleForbidden()
 	}
 	if folderID == "" {
-		return "", previewUnavailable()
+		return "", "", previewUnavailable()
 	}
 
-	var runID, status string
+	var runID, status, mode string
 	var revisionMatch, designated, workerReady bool
 	err = tx.QueryRowContext(ctx, `
 		select r.id, r.status,
+			case when r.input->>'mode' = 'model' then 'model' else '' end,
 			r.revision = c.revision,
 			r.worker_id = $3 and coalesce(c.worker_id, '') = $3 and coalesce(c.folder_id, '') = $5,
 			exists (
@@ -150,44 +166,44 @@ func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID
 		join slot s on s.campaign_id = r.campaign_id and s.id = r.slot_id
 		where r.campaign_id = $1 and r.slot_id = $2`,
 		campaignID, slotID, campaignWorkerID, environment, folderID,
-	).Scan(&runID, &status, &revisionMatch, &designated, &workerReady)
+	).Scan(&runID, &status, &mode, &revisionMatch, &designated, &workerReady)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", editorialUnavailable()
+		return "", "", editorialUnavailable()
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if expectedRunID != "" && runID != expectedRunID {
-		return "", editorialUnavailable()
+		return "", "", editorialUnavailable()
 	}
 	if status != "ready" {
-		return "", editorialUnavailable()
+		return "", "", editorialUnavailable()
 	}
 	if !revisionMatch {
-		return "", scheduleConflict("stale_revision")
+		return "", "", scheduleConflict("stale_revision")
 	}
 	if !designated || !workerReady {
-		return "", previewUnavailable()
+		return "", "", previewUnavailable()
 	}
-	return runID, nil
+	return runID, mode, nil
 }
 
-func (a App) checkEditorialPreview(r *http.Request, campaignID, slotID string, actor sessionInfo, expectedRunID string) (string, error) {
+func (a App) checkEditorialPreview(r *http.Request, campaignID, slotID string, actor sessionInfo, expectedRunID string) (string, string, error) {
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	tx, err := a.Store.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	runID, err := loadEditorialPreviewRun(ctx, tx, campaignID, slotID, actor, a.Store.Environment, a.WorkerFolderID, expectedRunID)
+	runID, mode, err := loadEditorialPreviewRun(ctx, tx, campaignID, slotID, actor, a.Store.Environment, a.WorkerFolderID, expectedRunID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return runID, nil
+	return runID, mode, nil
 }
 
 func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +214,7 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 	}
 	campaignID := r.PathValue("id")
 	slotID := r.PathValue("slot")
-	runID, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
+	runID, mode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
 	if err != nil {
 		failSchedule(w, err)
 		return
@@ -207,7 +223,7 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, previewUnavailable())
 		return
 	}
-	request, ok := a.editorialRelay.add(runID)
+	request, ok := a.editorialRelay.add(runID, mode)
 	if !ok {
 		failSchedule(w, previewUnavailable())
 		return
@@ -218,7 +234,8 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 	defer timer.Stop()
 	select {
 	case edition := <-request.result:
-		if edition == nil {
+		if edition == nil || !editorial.ValidPreviewEdition(edition) ||
+			!editorialPreviewMatchesMode(edition, request.Mode) {
 			failSchedule(w, previewUnavailable())
 			return
 		}
@@ -226,8 +243,14 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		if _, err := a.checkEditorialPreview(r, campaignID, slotID, actor, runID); err != nil {
+		currentRunID, currentMode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, runID)
+		if err != nil {
 			failSchedule(w, err)
+			return
+		}
+		if currentRunID != runID || currentMode != request.Mode ||
+			!editorialPreviewMatchesMode(edition, currentMode) {
+			failSchedule(w, previewUnavailable())
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -279,28 +302,12 @@ func (a App) claimEditorialPreview(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, claim)
 }
 
-func validPreviewEdition(edition *editorial.Edition) bool {
-	if edition == nil {
-		return false
-	}
-	if edition.Revision != 1 {
-		return false
-	}
-	if len(edition.Draft) > editorial.MaxDraftBytes {
-		return false
-	}
-	if edition.Review.Verdict != "clean" {
-		return false
-	}
-	return edition.Review.Findings != nil && len(edition.Review.Findings) == 0
-}
-
 func (a App) settleEditorialPreview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !a.authenticateEditorialWorker(w, r) {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, editorialPreviewJSONBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, editorial.PreviewJSONBytes)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var in editorial.PreviewResult
@@ -313,11 +320,20 @@ func (a App) settleEditorialPreview(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	if in.Edition != nil && !validPreviewEdition(in.Edition) {
+	if in.Edition != nil && !editorial.ValidPreviewEdition(in.Edition) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	if a.editorialRelay == nil || !a.editorialRelay.settle(r.PathValue("request"), in.Edition) {
+	if a.editorialRelay == nil {
+		fail(w, http.StatusNotFound, "not_found")
+		return
+	}
+	ok, mismatch := a.editorialRelay.settle(r.PathValue("request"), in.Edition)
+	if mismatch {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+	if !ok {
 		fail(w, http.StatusNotFound, "not_found")
 		return
 	}

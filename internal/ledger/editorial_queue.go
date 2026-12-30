@@ -15,13 +15,17 @@ import (
 )
 
 const (
-	editorialLeaseSeconds = 30
-	editorialMaxCast      = 64
+	editorialLeaseSeconds   = 30
+	editorialMaxCast        = 64
+	editorialModeHeader     = "X-Ledger-Editorial-Mode"
+	editorialCampaignHeader = "X-Ledger-Editorial-Campaign"
+	editorialSlotHeader     = "X-Ledger-Editorial-Slot"
 )
 
 type editorialStatusView struct {
 	ID     string `json:"id,omitempty"`
 	Status string `json:"status"`
+	Mode   string `json:"mode,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -35,12 +39,46 @@ func (a App) mountEditorialQueue(mux *http.ServeMux) {
 func (a App) dispatchEditorialWorker(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/worker/v1/editorial/")
 	parts := strings.Split(rest, "/")
-	if len(parts) == 2 && parts[0] != "" && parts[1] == "settle" {
+	if len(parts) == 2 && parts[0] != "" {
 		r.SetPathValue("run", parts[0])
-		a.settleEditorialRun(w, r)
-		return
+		switch parts[1] {
+		case "settle":
+			a.settleEditorialRun(w, r)
+			return
+		case "renew":
+			a.renewEditorialRun(w, r)
+			return
+		}
 	}
 	fail(w, http.StatusNotFound, "not_found")
+}
+
+func (a App) editorialClaimModeAllowed(r *http.Request) bool {
+	values := r.Header.Values(editorialModeHeader)
+	if a.editorialModelMode() {
+		return len(values) == 1 && values[0] == "model"
+	}
+	return len(values) == 0 || (len(values) == 1 && values[0] == "")
+}
+
+func editorialModelHeaders(r *http.Request) (string, string, bool) {
+	campaigns := r.Header.Values(editorialCampaignHeader)
+	slots := r.Header.Values(editorialSlotHeader)
+	if len(campaigns) != 1 || len(slots) != 1 {
+		return "", "", false
+	}
+	campaignID, slotID := campaigns[0], slots[0]
+	if !validDiscordValue(campaignID, 128) || !validDiscordValue(slotID, 128) {
+		return "", "", false
+	}
+	return campaignID, slotID, true
+}
+
+func (a App) editorialModeName() string {
+	if a.editorialModelMode() {
+		return "model"
+	}
+	return ""
 }
 
 func editorialUnavailable() error {
@@ -51,21 +89,22 @@ func editorialInvalidFolder() error {
 	return &apiError{status: http.StatusUnprocessableEntity, code: "invalid_folder"}
 }
 
-func loadEditorialView(ctx context.Context, tx *sql.Tx, campaignID, slotID string) (editorialStatusView, error) {
+func loadEditorialView(ctx context.Context, tx *sql.Tx, campaignID, slotID, currentMode string) (editorialStatusView, error) {
 	var view editorialStatusView
 	var reason sql.NullString
 	var expiredRunning, staleQueued bool
 	err := tx.QueryRowContext(ctx, `
 		select r.id, r.status, r.reason,
+			case when r.input->>'mode' = 'model' then 'model' else '' end,
 			(r.status = 'running' and (r.deadline is null or r.deadline <= clock_timestamp())),
 			(r.status = 'queued' and r.revision <> c.revision)
 		from editorial_run r
 		join campaign c on c.id = r.campaign_id
 		where r.campaign_id = $1 and r.slot_id = $2`,
 		campaignID, slotID,
-	).Scan(&view.ID, &view.Status, &reason, &expiredRunning, &staleQueued)
+	).Scan(&view.ID, &view.Status, &reason, &view.Mode, &expiredRunning, &staleQueued)
 	if errors.Is(err, sql.ErrNoRows) {
-		return editorialStatusView{Status: "none"}, nil
+		return editorialStatusView{Status: "none", Mode: currentMode}, nil
 	}
 	if err != nil {
 		return editorialStatusView{}, err
@@ -102,7 +141,7 @@ func (a App) getEditorial(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, err)
 		return
 	}
-	view, err := loadEditorialView(ctx, tx, campaignID, r.PathValue("slot"))
+	view, err := loadEditorialView(ctx, tx, campaignID, r.PathValue("slot"), a.editorialModeName())
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -141,16 +180,18 @@ func editorialCastNumericID(value string) bool {
 	return true
 }
 
-func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, workerFolderID, environment string) (editorial.Input, error) {
+func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, workerFolderID, environment string, modelMode ...bool) (editorial.Input, error) {
 	var workerID, folderID, gmID, mode, rawGuildID, rawRecordingChannelID string
+	var actualCampaignID, campaignName, campaignTimezone string
 	err := tx.QueryRowContext(ctx, `
-		select coalesce(worker_id, ''), coalesce(folder_id, ''),
+		select id, name, coalesce(worker_id, ''), coalesce(folder_id, ''),
 			coalesce(gm_id, ''), coalesce(settings->>'mode', ''),
 			coalesce(settings->>'guildId', ''),
-			coalesce(settings->>'recordingChannelId', '')
+			coalesce(settings->>'recordingChannelId', ''),
+			coalesce(settings->>'timezone', '')
 		from campaign
 		where id = $1`, campaignID,
-	).Scan(&workerID, &folderID, &gmID, &mode, &rawGuildID, &rawRecordingChannelID)
+	).Scan(&actualCampaignID, &campaignName, &workerID, &folderID, &gmID, &mode, &rawGuildID, &rawRecordingChannelID, &campaignTimezone)
 	if err != nil {
 		return editorial.Input{}, err
 	}
@@ -179,8 +220,10 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 
 	var start time.Time
 	var duration int
+	var actualSlotID string
+	var number int
 	err = tx.QueryRowContext(ctx, `
-		select start_at, duration_minutes
+		select id, start_at, duration_minutes, number
 		from slot
 		where campaign_id = $1 and id = $2
 			and number is not null
@@ -188,7 +231,7 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 			and not cancelled
 			and start_at + duration_minutes * interval '1 minute' < clock_timestamp()`,
 		campaignID, slotID,
-	).Scan(&start, &duration)
+	).Scan(&actualSlotID, &start, &duration, &number)
 	if errors.Is(err, sql.ErrNoRows) {
 		return editorial.Input{}, calendarConflict()
 	}
@@ -248,19 +291,36 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 	cast := make([]editorial.CastMember, 0, 1+len(players))
 	cast = append(cast, gmMember)
 	cast = append(cast, players...)
-	return editorial.Input{
+	input := editorial.Input{
 		GMID:               gmID,
 		GuildID:            guildID,
 		RecordingChannelID: recordingChannelID,
 		Start:              start.UTC(),
 		DurationMinutes:    duration,
 		Cast:               cast,
-	}, nil
+	}
+	if len(modelMode) > 0 && modelMode[0] {
+		timezone := strings.TrimSpace(campaignTimezone)
+		if timezone == "" {
+			timezone = "UTC"
+		}
+		input.Mode = "model"
+		input.CampaignID = actualCampaignID
+		input.Campaign = campaignName
+		input.SlotID = actualSlotID
+		input.Timezone = timezone
+		input.Number = number
+	}
+	return input, nil
 }
 
 func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 	actor, ok := a.liveRole(w, r, true)
 	if !ok {
+		return
+	}
+	if !a.editorialClaimModeAllowed(r) {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
@@ -293,20 +353,25 @@ func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var existingID string
+	var existingID, existingMode string
 	var existingRevision int64
 	err = tx.QueryRowContext(ctx, `
-		select id, revision
+		select id, revision,
+			case when input->>'mode' = 'model' then 'model' else '' end
 		from editorial_run
 		where campaign_id = $1 and slot_id = $2
 		for update`, campaignID, slotID,
-	).Scan(&existingID, &existingRevision)
+	).Scan(&existingID, &existingRevision, &existingMode)
 	if err == nil {
 		if existingRevision != current.Revision {
 			fail(w, http.StatusConflict, "stale_revision")
 			return
 		}
-		view, err := loadEditorialView(ctx, tx, campaignID, slotID)
+		if existingMode != a.editorialModeName() {
+			fail(w, http.StatusConflict, "conflict")
+			return
+		}
+		view, err := loadEditorialView(ctx, tx, campaignID, slotID, a.editorialModeName())
 		if err != nil {
 			fail(w, http.StatusInternalServerError, "internal_error")
 			return
@@ -323,7 +388,7 @@ func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	input, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.WorkerFolderID, a.Store.Environment)
+	input, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.WorkerFolderID, a.Store.Environment, a.editorialModelMode())
 	if err != nil {
 		failSchedule(w, err)
 		return
@@ -346,7 +411,7 @@ func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	view, err := loadEditorialView(ctx, tx, campaignID, slotID)
+	view, err := loadEditorialView(ctx, tx, campaignID, slotID, a.editorialModeName())
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -475,7 +540,7 @@ func editorialHoldStaleQueued(ctx context.Context, tx *sql.Tx) error {
 	}
 }
 
-func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID string) (*editorial.Claim, error) {
+func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID, mode, targetCampaignID, targetSlotID string) (*editorial.Claim, error) {
 	if folderID == "" {
 		return nil, nil
 	}
@@ -489,12 +554,17 @@ func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID
 			where r.worker_id = $1 and r.status = 'queued'
 				and c.worker_id = $1 and c.folder_id = $2
 				and w.environment = $3 and r.revision = c.revision
+				and coalesce(r.input->>'mode', '') = $4
+				and ($5::text = '' or (
+					r.campaign_id = $5 and r.slot_id = $6
+					and r.input->>'campaignID' = $5 and r.input->>'slotID' = $6
+				))
 				and exists (
 					select 1 from worker_folder f
 					where f.worker_id = c.worker_id and f.id = c.folder_id
 				)
 			order by r.created_at, r.id
-			limit 1`, campaignWorkerID, folderID, environment,
+			limit 1`, campaignWorkerID, folderID, environment, mode, targetCampaignID, targetSlotID,
 		).Scan(&runID, &campaignID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -553,9 +623,10 @@ func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID
 			update editorial_run
 			set status = 'running', attempt = attempt + 1,
 				deadline = clock_timestamp() + ($2::int * interval '1 second')
-			where id = $1 and status = 'queued' and revision = $3
+			where id = $1 and worker_id = $4 and status = 'queued'
+				and revision = $3 and coalesce(input->>'mode', '') = $5
 			returning attempt`,
-			runID, editorialLeaseSeconds, revision,
+			runID, editorialLeaseSeconds, revision, campaignWorkerID, mode,
 		).Scan(&attempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -588,6 +659,20 @@ func (a App) claimEditorial(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
+	if !a.editorialClaimModeAllowed(r) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	claimMode := a.editorialModeName()
+	targetCampaignID, targetSlotID := "", ""
+	if a.editorialModelMode() {
+		var ok bool
+		targetCampaignID, targetSlotID, ok = editorialModelHeaders(r)
+		if !ok {
+			fail(w, http.StatusUnprocessableEntity, "invalid_request")
+			return
+		}
+	}
 	if err := editorialExpireRuns(ctx, tx); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -596,7 +681,7 @@ func (a App) claimEditorial(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	claim, err := editorialClaimQueued(ctx, tx, a.Store.Environment, a.WorkerFolderID)
+	claim, err := editorialClaimQueued(ctx, tx, a.Store.Environment, a.WorkerFolderID, claimMode, targetCampaignID, targetSlotID)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -620,7 +705,8 @@ func validEditorialSettlement(in editorial.Settlement) bool {
 	case "ready":
 		return in.Reason == ""
 	case "held":
-		return in.Reason == "source_rejected" ||
+		return in.Reason == "model_rejected" ||
+			in.Reason == "source_rejected" ||
 			in.Reason == "uncertain" ||
 			in.Reason == "state_unavailable"
 	default:
@@ -670,18 +756,19 @@ func (a App) settleEditorialRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var workerID, status string
+	var workerID, status, storedMode string
 	var runRevision, attempt int64
 	var reason sql.NullString
 	var expired, unexpired bool
 	err = tx.QueryRowContext(ctx, `
 		select worker_id, revision, status, attempt, reason,
+			case when input->>'mode' = 'model' then 'model' else '' end,
 			(status = 'running' and (deadline is null or deadline <= clock_timestamp())),
 			(status = 'running' and deadline is not null and deadline > clock_timestamp())
 		from editorial_run
 		where id = $1 and campaign_id = $2
 		for update`, runID, campaignID,
-	).Scan(&workerID, &runRevision, &status, &attempt, &reason, &expired, &unexpired)
+	).Scan(&workerID, &runRevision, &status, &attempt, &reason, &storedMode, &expired, &unexpired)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, http.StatusNotFound, "not_found")
 		return
@@ -692,6 +779,10 @@ func (a App) settleEditorialRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if workerID != campaignWorkerID || campaignWorker != campaignWorkerID {
 		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if storedMode != a.editorialModeName() {
+		fail(w, http.StatusConflict, "conflict")
 		return
 	}
 	if status == "running" && expired {
@@ -767,6 +858,158 @@ func (a App) settleEditorialRun(w http.ResponseWriter, r *http.Request) {
 			and attempt = $5 and revision = $6
 			and deadline is not null and deadline > clock_timestamp()`,
 		runID, in.Status, settleReason, campaignWorkerID, in.Attempt, campaignRevision,
+	)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if affected != 1 {
+		if _, err := tx.ExecContext(ctx, `
+			update editorial_run
+			set status = 'held', deadline = null, reason = 'uncertain'
+			where id = $1 and status = 'running'
+				and (deadline is null or deadline <= clock_timestamp())`,
+			runID,
+		); err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		fail(w, http.StatusConflict, "stale_generation")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a App) renewEditorialRun(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	tx, err := a.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if !a.authorizeWorker(w, r, ctx, tx) {
+		return
+	}
+	var in editorial.LeaseRenewal
+	if err := readJSON(w, r, &in); err != nil || in.Attempt < 1 {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+
+	runID := r.PathValue("run")
+	var campaignID string
+	err = tx.QueryRowContext(ctx, `
+		select campaign_id from editorial_run where id = $1`, runID,
+	).Scan(&campaignID)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	campaignRevision, campaignWorker, campaignFolder, err := lockEditorialCampaign(ctx, tx, campaignID)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+
+	var workerID, status, storedMode string
+	var runRevision, attempt int64
+	var expired, unexpired bool
+	err = tx.QueryRowContext(ctx, `
+		select worker_id, revision, status, attempt,
+			case when input->>'mode' = 'model' then 'model' else '' end,
+			(status = 'running' and (deadline is null or deadline <= clock_timestamp())),
+			(status = 'running' and deadline is not null and deadline > clock_timestamp())
+		from editorial_run
+		where id = $1 and campaign_id = $2
+		for update`, runID, campaignID,
+	).Scan(&workerID, &runRevision, &status, &attempt, &storedMode, &expired, &unexpired)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if workerID != campaignWorkerID || campaignWorker != campaignWorkerID {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if storedMode != a.editorialModeName() {
+		fail(w, http.StatusConflict, "conflict")
+		return
+	}
+	if status == "running" && expired {
+		if _, err := tx.ExecContext(ctx, `
+			update editorial_run
+			set status = 'held', deadline = null, reason = 'uncertain'
+			where id = $1 and status = 'running'
+				and (deadline is null or deadline <= clock_timestamp())`,
+			runID,
+		); err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		fail(w, http.StatusConflict, "stale_generation")
+		return
+	}
+	if runRevision != campaignRevision {
+		fail(w, http.StatusConflict, "stale_revision")
+		return
+	}
+	if a.WorkerFolderID == "" || campaignFolder != a.WorkerFolderID {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	granted, err := editorialFolderGranted(ctx, tx, campaignWorker, campaignFolder, a.Store.Environment)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if !granted {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if status != "running" || attempt != in.Attempt || !unexpired {
+		fail(w, http.StatusConflict, "stale_generation")
+		return
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		update editorial_run
+		set deadline = clock_timestamp() + ($2::int * interval '1 second')
+		where id = $1 and worker_id = $3 and status = 'running'
+			and attempt = $4 and revision = $5
+			and deadline is not null and deadline > clock_timestamp()`,
+		runID, editorialLeaseSeconds, campaignWorkerID, in.Attempt, campaignRevision,
 	)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")

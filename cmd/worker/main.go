@@ -28,6 +28,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"gm-ledger/internal/editorial"
 )
 
 const (
@@ -93,6 +95,7 @@ type worker struct {
 	env      string
 	label    string
 	folderID string
+	rootPath string
 	root     *os.Root
 	client   *http.Client
 	logger   *log.Logger
@@ -331,6 +334,10 @@ func transientStatus(status int) bool {
 }
 
 func (w *worker) doOnce(ctx context.Context, method, requestPath string, payload []byte) (int, []byte, error) {
+	return w.doOnceWithHeaders(ctx, method, requestPath, payload, nil)
+}
+
+func (w *worker) doOnceWithHeaders(ctx context.Context, method, requestPath string, payload []byte, headers map[string]string) (int, []byte, error) {
 	var body io.Reader
 	if payload != nil {
 		body = bytes.NewReader(payload)
@@ -345,6 +352,9 @@ func (w *worker) doOnce(ctx context.Context, method, requestPath string, payload
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
 	resp, err := w.client.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -479,6 +489,13 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	modelEditorial, err := modelEditorialEnabled()
+	if err != nil {
+		return err
+	}
+	if editorialActive && modelEditorial {
+		return fail("config", "LEDGER_SYNTHETIC_EDITORIAL and LEDGER_MODEL_EDITORIAL are mutually exclusive")
+	}
 	rootPath, err := requireEnv("LEDGER_SANDBOX")
 	if err != nil {
 		return err
@@ -554,15 +571,28 @@ func run(ctx context.Context) error {
 		env:      environment,
 		label:    label,
 		folderID: digest(environment + "\n" + label),
+		rootPath: rootPath,
 		root:     root,
 		client:   client,
 		logger:   log.New(os.Stderr, "worker: ", log.LstdFlags|log.LUTC),
 	}
-	if editorialActive {
+	if editorialActive || modelEditorial {
 		if err := w.initEditorialState(); err != nil {
 			return fail("config", "editorial state must be an owner-only directory without links")
 		}
 	}
+	var modelSetup *editorialModelSetup
+	if modelEditorial {
+		modelSetup, err = w.loadEditorialModelSetup()
+		if err != nil {
+			return err
+		}
+		if err := w.initModelState(); err != nil {
+			return fail("config", "model state must be an owner-only directory without links")
+		}
+	}
+	var modelWG sync.WaitGroup
+	defer modelWG.Wait()
 
 	hbCtx, cancelHeartbeat := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -590,12 +620,40 @@ func run(ctx context.Context) error {
 		wg.Wait()
 	}()
 
+	var modelDone chan struct{}
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 		if editorialActive {
 			w.pollEditorial(ctx)
+		} else if modelEditorial {
+			w.pollEditorialPreview(ctx)
+		}
+		if modelEditorial && modelDone != nil {
+			select {
+			case <-modelDone:
+				modelDone = nil
+			default:
+			}
+		}
+		if modelEditorial && modelDone == nil {
+			claim, claimErr := w.claimEditorialModelJob(ctx, modelSetup)
+			if claimErr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				w.logger.Printf("editorial claim failed")
+			} else if claim != nil {
+				done := make(chan struct{})
+				modelDone = done
+				modelWG.Add(1)
+				go func(claim *editorial.Claim, done chan struct{}) {
+					defer modelWG.Done()
+					defer close(done)
+					w.processModelEditorialClaim(ctx, modelSetup, claim)
+				}(claim, done)
+			}
 		}
 		job, err := w.claim(ctx)
 		if err != nil {

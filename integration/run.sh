@@ -51,8 +51,14 @@ fatal() {
 if [ "${LEDGER_CHECK_M2:-}" = 1 ] && [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
     fatal "LEDGER_CHECK_M2 and LEDGER_CHECK_M3 cannot be combined"
 fi
+if [ "${LEDGER_CHECK_MODEL:-}" = 1 ] && { [ "${LEDGER_CHECK_M2:-}" = 1 ] || [ "${LEDGER_CHECK_M3:-}" = 1 ]; }; then
+    fatal "LEDGER_CHECK_MODEL cannot be combined with LEDGER_CHECK_M2 or LEDGER_CHECK_M3"
+fi
 if [ "$mode" = demo ] && [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
     fatal "LEDGER_CHECK_M3 is only supported in check mode"
+fi
+if [ "$mode" = demo ] && [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; then
+    fatal "LEDGER_CHECK_MODEL is only supported in check mode"
 fi
 
 pid_running() {
@@ -196,6 +202,8 @@ if [ "$mode" = check ]; then
     check_script=integration/check.mjs
     if [ "${LEDGER_CHECK_M2:-}" = 1 ]; then
         check_script=integration/check-m2.mjs
+    elif [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; then
+        check_script=integration/check-model.mjs
     fi
     [ -f "$repo/$check_script" ] || fatal "$check_script is missing"
 fi
@@ -207,9 +215,14 @@ fi
 unset PGSERVICE PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 unset LEDGER_SYNTHETIC_EDITORIAL
+unset LEDGER_MODEL_EDITORIAL
 if [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
     export LEDGER_CHECK_M3=1
     export LEDGER_SYNTHETIC_EDITORIAL=1
+fi
+if [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; then
+    export LEDGER_CHECK_MODEL=1
+    export LEDGER_MODEL_EDITORIAL=1
 fi
 
 tmp_base=${TMPDIR:-/tmp}

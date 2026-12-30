@@ -35,6 +35,9 @@ var migration003SQL string
 //go:embed 004.sql
 var migration004SQL string
 
+//go:embed 005.sql
+var migration005SQL string
+
 const (
 	databaseName     = "gm_ledger_test"
 	markerName       = ".gm-ledger-synthetic"
@@ -48,7 +51,8 @@ const (
 	metadataOldColumns   = "singleton,environment,migration_checksum"
 	metadataMidColumns   = "singleton,environment,migration_checksum,migration_002_checksum"
 	metadataV3Columns    = "singleton,environment,migration_checksum,migration_002_checksum,migration_003_checksum"
-	metadataFinalColumns = "singleton,environment,migration_checksum,migration_002_checksum,migration_003_checksum,migration_004_checksum"
+	metadataV4Columns    = "singleton,environment,migration_checksum,migration_002_checksum,migration_003_checksum,migration_004_checksum"
+	metadataFinalColumns = "singleton,environment,migration_checksum,migration_002_checksum,migration_003_checksum,migration_004_checksum,migration_005_checksum"
 	baseTables           = "account,audit,campaign,cast_member,claim_receipt,gm_ledger_meta,job,job_event,login_session,oauth_state,operator_grant,slot,worker,worker_folder"
 	midTables            = "account,acting_audit,audit,campaign,cast_member,claim_receipt,gm_ledger_meta,job,job_event,login_session,oauth_state,operator_grant,slot,worker,worker_folder"
 	v3Tables             = "account,acting_audit,api_key,attendance,audit,campaign,cast_member,claim_receipt,content,discord_guild,discord_interaction_receipt,discord_preference,gm_ledger_meta,job,job_event,login_session,notification_delivery,notification_intent,notification_job,notification_redaction_target,oauth_state,operator_grant,recurrence_rule,slot,worker,worker_folder"
@@ -112,12 +116,13 @@ func Open(ctx context.Context, root, environment, role string, migrate bool) (*S
 	checksum002 := sqlChecksum(migration002SQL)
 	checksum003 := sqlChecksum(migration003SQL)
 	checksum004 := sqlChecksum(migration004SQL)
+	checksum005 := sqlChecksum(migration005SQL)
 	if migrate {
-		if err := runMigration(ctx, db, environment, checksum001, checksum002, checksum003, checksum004); err != nil {
+		if err := runMigration(ctx, db, environment, checksum001, checksum002, checksum003, checksum004, checksum005); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
-	} else if err := checkMetadata(ctx, db, environment, checksum001, checksum002, checksum003, checksum004); err != nil {
+	} else if err := checkMetadata(ctx, db, environment, checksum001, checksum002, checksum003, checksum004, checksum005); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -311,10 +316,10 @@ func publicTables(ctx context.Context, q rowQuerier) (string, error) {
 	return tables, err
 }
 
-func readMetadata(ctx context.Context, q rowQuerier) (environment, checksum001, checksum002, checksum003, checksum004 string, version int, err error) {
+func readMetadata(ctx context.Context, q rowQuerier) (environment, checksum001, checksum002, checksum003, checksum004, checksum005 string, version int, err error) {
 	columns, err := catalogColumns(ctx, q, metadataTable)
 	if err != nil {
-		return "", "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: %w", err)
+		return "", "", "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: %w", err)
 	}
 	switch columns {
 	case metadataOldColumns:
@@ -332,21 +337,26 @@ func readMetadata(ctx context.Context, q rowQuerier) (environment, checksum001, 
 			`select environment, migration_checksum, migration_002_checksum, migration_003_checksum from public.`+metadataTable+` where singleton`,
 		).Scan(&environment, &checksum001, &checksum002, &checksum003)
 		version = 3
-	case metadataFinalColumns:
+	case metadataV4Columns:
 		err = q.QueryRowContext(ctx,
 			`select environment, migration_checksum, migration_002_checksum, migration_003_checksum, migration_004_checksum from public.`+metadataTable+` where singleton`,
 		).Scan(&environment, &checksum001, &checksum002, &checksum003, &checksum004)
 		version = 4
+	case metadataFinalColumns:
+		err = q.QueryRowContext(ctx,
+			`select environment, migration_checksum, migration_002_checksum, migration_003_checksum, migration_004_checksum, migration_005_checksum from public.`+metadataTable+` where singleton`,
+		).Scan(&environment, &checksum001, &checksum002, &checksum003, &checksum004, &checksum005)
+		version = 5
 	default:
-		return "", "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: unknown metadata schema %q", columns)
+		return "", "", "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: unknown metadata schema %q", columns)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", "", "", 0, errors.New("ledger: migration metadata is missing")
+		return "", "", "", "", "", "", 0, errors.New("ledger: migration metadata is missing")
 	}
 	if err != nil {
-		return "", "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: %w", err)
+		return "", "", "", "", "", "", 0, fmt.Errorf("ledger: read migration metadata: %w", err)
 	}
-	return environment, checksum001, checksum002, checksum003, checksum004, version, nil
+	return environment, checksum001, checksum002, checksum003, checksum004, checksum005, version, nil
 }
 
 func checkSchema(ctx context.Context, q rowQuerier, version int) error {
@@ -411,18 +421,18 @@ func checkSchema(ctx context.Context, q rowQuerier, version int) error {
 	return nil
 }
 
-func checkMetadata(ctx context.Context, q rowQuerier, environment, checksum001, checksum002, checksum003, checksum004 string) error {
-	gotEnvironment, gotChecksum001, gotChecksum002, gotChecksum003, gotChecksum004, version, err := readMetadata(ctx, q)
+func checkMetadata(ctx context.Context, q rowQuerier, environment, checksum001, checksum002, checksum003, checksum004, checksum005 string) error {
+	gotEnvironment, gotChecksum001, gotChecksum002, gotChecksum003, gotChecksum004, gotChecksum005, version, err := readMetadata(ctx, q)
 	if err != nil {
 		return err
 	}
-	if version != 4 {
+	if version != 5 {
 		return errors.New("ledger: migration metadata is from an old schema; run migrate")
 	}
-	if gotEnvironment != environment || gotChecksum001 != checksum001 || gotChecksum002 != checksum002 || gotChecksum003 != checksum003 || gotChecksum004 != checksum004 {
+	if gotEnvironment != environment || gotChecksum001 != checksum001 || gotChecksum002 != checksum002 || gotChecksum003 != checksum003 || gotChecksum004 != checksum004 || gotChecksum005 != checksum005 {
 		return errors.New("ledger: migration metadata does not match embedded migrations")
 	}
-	return checkSchema(ctx, q, 4)
+	return checkSchema(ctx, q, 5)
 }
 
 func addAndApplyMigration002(ctx context.Context, tx *sql.Tx, checksum002 string) error {
@@ -497,7 +507,31 @@ func addAndApplyMigration004(ctx context.Context, tx *sql.Tx, checksum004 string
 	return checkSchema(ctx, tx, 4)
 }
 
-func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, checksum002, checksum003, checksum004 string) error {
+func addAndApplyMigration005(ctx context.Context, tx *sql.Tx, checksum005 string) error {
+	if _, err := tx.ExecContext(ctx, `
+		alter table public.`+metadataTable+`
+			add column migration_005_checksum text
+			check (migration_005_checksum ~ '^[0-9a-f]{64}$')`); err != nil {
+		return fmt.Errorf("ledger: extend migration metadata for 005: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, migration005SQL); err != nil {
+		return fmt.Errorf("ledger: apply migration 005: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`update public.`+metadataTable+` set migration_005_checksum = $1 where singleton`,
+		checksum005,
+	); err != nil {
+		return fmt.Errorf("ledger: record migration 005 checksum: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`alter table public.`+metadataTable+` alter column migration_005_checksum set not null`,
+	); err != nil {
+		return fmt.Errorf("ledger: pin migration 005 checksum: %w", err)
+	}
+	return checkSchema(ctx, tx, 5)
+}
+
+func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, checksum002, checksum003, checksum004, checksum005 string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("ledger: begin migration transaction: %w", err)
@@ -520,7 +554,7 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 		return fmt.Errorf("ledger: check migration metadata: %w", err)
 	}
 	if exists {
-		gotEnvironment, gotChecksum001, gotChecksum002, gotChecksum003, gotChecksum004, version, err := readMetadata(ctx, tx)
+		gotEnvironment, gotChecksum001, gotChecksum002, gotChecksum003, gotChecksum004, gotChecksum005, version, err := readMetadata(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -528,6 +562,17 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 			return errors.New("ledger: migration metadata environment does not match")
 		}
 		switch version {
+		case 5:
+			if gotChecksum001 != checksum001 || gotChecksum002 != checksum002 || gotChecksum003 != checksum003 || gotChecksum004 != checksum004 || gotChecksum005 != checksum005 {
+				return errors.New("ledger: migration metadata does not match embedded migrations")
+			}
+			if err := checkSchema(ctx, tx, 5); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("ledger: commit migration verification: %w", err)
+			}
+			return nil
 		case 4:
 			if gotChecksum001 != checksum001 || gotChecksum002 != checksum002 || gotChecksum003 != checksum003 || gotChecksum004 != checksum004 {
 				return errors.New("ledger: migration metadata does not match embedded migrations")
@@ -535,8 +580,11 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 			if err := checkSchema(ctx, tx, 4); err != nil {
 				return err
 			}
+			if err := addAndApplyMigration005(ctx, tx, checksum005); err != nil {
+				return err
+			}
 			if err := tx.Commit(); err != nil {
-				return fmt.Errorf("ledger: commit migration verification: %w", err)
+				return fmt.Errorf("ledger: commit migration 005: %w", err)
 			}
 			return nil
 		case 3:
@@ -549,8 +597,11 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 			if err := addAndApplyMigration004(ctx, tx, checksum004); err != nil {
 				return err
 			}
+			if err := addAndApplyMigration005(ctx, tx, checksum005); err != nil {
+				return err
+			}
 			if err := tx.Commit(); err != nil {
-				return fmt.Errorf("ledger: commit migration 004: %w", err)
+				return fmt.Errorf("ledger: commit migrations 004-005: %w", err)
 			}
 			return nil
 		case 2:
@@ -566,8 +617,11 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 			if err := addAndApplyMigration004(ctx, tx, checksum004); err != nil {
 				return err
 			}
+			if err := addAndApplyMigration005(ctx, tx, checksum005); err != nil {
+				return err
+			}
 			if err := tx.Commit(); err != nil {
-				return fmt.Errorf("ledger: commit migrations 003-004: %w", err)
+				return fmt.Errorf("ledger: commit migrations 003-005: %w", err)
 			}
 			return nil
 		case 1:
@@ -586,8 +640,11 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 			if err := addAndApplyMigration004(ctx, tx, checksum004); err != nil {
 				return err
 			}
+			if err := addAndApplyMigration005(ctx, tx, checksum005); err != nil {
+				return err
+			}
 			if err := tx.Commit(); err != nil {
-				return fmt.Errorf("ledger: commit migrations 002-004: %w", err)
+				return fmt.Errorf("ledger: commit migrations 002-005: %w", err)
 			}
 			return nil
 		default:
@@ -650,6 +707,9 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 		return err
 	}
 	if err := addAndApplyMigration004(ctx, tx, checksum004); err != nil {
+		return err
+	}
+	if err := addAndApplyMigration005(ctx, tx, checksum005); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

@@ -15,7 +15,11 @@ import (
 	"unicode/utf8"
 )
 
-const MaxDraftBytes = 8 << 10
+const (
+	MaxDraftBytes          = 8 << 10
+	maxPreviewDraftBytes   = 48 << 10
+	maxPreviewFindingBytes = 8 << 10
+)
 
 type CastMember struct {
 	Character string `json:"character"`
@@ -30,6 +34,25 @@ type Input struct {
 	Start              time.Time    `json:"start"`
 	DurationMinutes    int          `json:"durationMinutes"`
 	Cast               []CastMember `json:"cast"`
+	Mode               string       `json:"mode,omitempty"`
+	CampaignID         string       `json:"campaignID,omitempty"`
+	Campaign           string       `json:"campaign,omitempty"`
+	SlotID             string       `json:"slotID,omitempty"`
+	Timezone           string       `json:"timezone,omitempty"`
+	Number             int          `json:"number,omitempty"`
+}
+
+func (in *Input) UnmarshalJSON(data []byte) error {
+	type plain Input
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	if value.Number < 0 || (value.Mode != "" && value.Mode != "model") {
+		return errors.New("invalid input")
+	}
+	*in = Input(value)
+	return nil
 }
 
 type Citation struct {
@@ -52,10 +75,129 @@ type Review struct {
 	Findings []ReviewFinding `json:"findings"`
 }
 
-type Edition struct {
+type PreviewDocument struct {
+	Kind     string `json:"kind"`
 	Draft    string `json:"draft"`
-	Review   Review `json:"review"`
+	State    string `json:"state"`
 	Revision int    `json:"revision"`
+	Review   Review `json:"review"`
+}
+
+type Edition struct {
+	Draft     string            `json:"draft"`
+	Review    Review            `json:"review"`
+	Revision  int               `json:"revision"`
+	Documents []PreviewDocument `json:"documents,omitempty"`
+}
+
+func ValidPreviewEdition(edition *Edition) bool {
+	if edition == nil {
+		return false
+	}
+	if len(edition.Documents) == 0 {
+		return edition.Revision == 1 &&
+			strings.TrimSpace(edition.Draft) != "" &&
+			utf8.ValidString(edition.Draft) &&
+			len(edition.Draft) <= MaxDraftBytes &&
+			edition.Review.Verdict == "clean" &&
+			edition.Review.Findings != nil &&
+			len(edition.Review.Findings) == 0
+	}
+	if edition.Draft != "" || edition.Revision != 0 ||
+		edition.Review.Verdict != "" || len(edition.Review.Findings) != 0 {
+		return false
+	}
+	if len(edition.Documents) != 6 {
+		return false
+	}
+	seen := make(map[string]bool, 6)
+	for _, doc := range edition.Documents {
+		if !supportedPreviewKind(doc.Kind) || seen[doc.Kind] {
+			return false
+		}
+		seen[doc.Kind] = true
+		if doc.Revision <= 0 ||
+			strings.TrimSpace(doc.Draft) == "" ||
+			!utf8.ValidString(doc.Draft) ||
+			len(doc.Draft) > maxPreviewDraftBytes {
+			return false
+		}
+		switch doc.State {
+		case "accepted", "accepted with warnings":
+		case "held":
+			if doc.Kind == "full" {
+				return false
+			}
+		default:
+			return false
+		}
+		if !validPreviewReview(doc.Review) {
+			return false
+		}
+	}
+	return len(seen) == 6
+}
+
+func supportedPreviewKind(kind string) bool {
+	switch kind {
+	case "full", "dramatic", "snarky", "limerick", "campaign so far", "teaser":
+		return true
+	}
+	return false
+}
+
+func validPreviewReview(review Review) bool {
+	switch review.Verdict {
+	case "clean", "suggestion", "minor", "major", "critical", "hold":
+	default:
+		return false
+	}
+	if review.Findings == nil {
+		return false
+	}
+	highest := "clean"
+	rank := map[string]int{"clean": 0, "suggestion": 1, "minor": 2, "major": 3, "critical": 4}
+	for _, finding := range review.Findings {
+		if strings.TrimSpace(finding.Description) == "" ||
+			!utf8.ValidString(finding.Description) ||
+			len(finding.Description) > maxPreviewFindingBytes ||
+			len(finding.Citations) != 0 {
+			return false
+		}
+		protected, ok := previewFindingCode(finding.Code)
+		if !ok {
+			return false
+		}
+		switch finding.Severity {
+		case "suggestion", "minor", "major", "critical":
+		default:
+			return false
+		}
+		if protected && finding.Severity != "major" {
+			return false
+		}
+		if rank[finding.Severity] > rank[highest] {
+			highest = finding.Severity
+		}
+	}
+	if review.Verdict == "suggestion" && highest != "suggestion" {
+		return false
+	}
+	if len(review.Findings) != 0 && review.Verdict != "hold" && rank[review.Verdict] != rank[highest] {
+		return false
+	}
+	return true
+}
+
+func previewFindingCode(code FindingCode) (bool, bool) {
+	switch code {
+	case "fact", "omission", "writing", "voice", "format",
+		"spelling", "punctuation", "grammar", "formatting", "style":
+		return false, true
+	case "privacy", "spoiler", "boundary", "safety", "personal_info", "secret", "mechanical":
+		return true, true
+	}
+	return false, false
 }
 
 type dialogueTurn struct {
@@ -65,6 +207,9 @@ type dialogueTurn struct {
 }
 
 func Run(data []byte, in Input) (Edition, error) {
+	if in.Number < 0 || (in.Mode != "" && in.Mode != "model") {
+		return Edition{}, errors.New("invalid input")
+	}
 	source, err := ParseSource(data, "zip")
 	if err != nil {
 		return Edition{}, err

@@ -14,7 +14,7 @@
 | M0 Reference contracts | Complete for pinned local references | Verified sources, machine-readable port inventory and synthetic baseline vectors |
 | M1 First slice | Complete on disposable synthetic data | Built browser, server and worker verified against socket-only PostgreSQL; see below |
 | M2 Schedule and community | Verified local synthetic port; not exact parity sign-off | Synthetic M2 harness, pinned parity vectors and dry-run importer below; isolated conversion, restored backups and operator sign-off still required |
-| M3 Private editorial work | First local synthetic slice, explicit nonpublishing editorial worker and fresh-database M2→M3 schema check verified; not full M3 | Check-only synthetic nested Craig ZIP → worker journal → no-store preview → deterministic fake recap/simulated review; explicit worker runs pinned Chronicler engine for six formats with private SQLite state and result JSON; browser remains synthetic; managed scheduling/preview wiring and managed intake (scan/upload) not shipped; release/deploy/live approval remains separate, including real providers, publication/deploy and live data |
+| M3 Private editorial work | First local synthetic slice, explicit nonpublishing editorial worker and fresh-database M2→M3 schema check documented; model browser path has no claimed live success; not full M3 | Dedicated single-slot model browser path reads worker-local owner-only `editorial-model.json` and runs pinned Chronicler engine for six formats with no-store preview and worker-local state/result JSON; optional old fake check path; explicit nonpublishing worker; not general upload, publication or deployment; automatic scan/upload and production deployment not shipped; release/deploy/live approval remains separate, including real providers, publication/deploy and live data |
 | M4 Safe file publication | Not started | Disposable folder round trip, conflicts, restart and simulated delivery |
 | M5 Rehearsal | Not authorized | Separate test vault, isolated conversion, restored backups and operator sign-off |
 | M6 Production | Not authorized | Explicit cutover, one writer, reconciliation and rollback evidence |
@@ -123,6 +123,21 @@ Changed in this entry: `config/editorial-models.example.toml`, `README.md`, this
 - Model example: configurable `writing` sol/high and `analysis_review` astra/high, local placeholder exact `/chat/completions` endpoint, empty `[verifier]` table enabling verification via the writing route, bounded budgets, creative temperature 0.8 default when blank with writer effort not overridden.
 - Recorded synthetic evidence: actual engine + loopback mock provider, not live model inference. `TestLedgerGenerateReachesAnalystAndDoesNotReplay` passed single astra/high analyst call, no temperature, repeated Generate held with no replay; `TestLedgerGenerateCompletesSuccessFlowWithoutPublishing` passed six formats (full, snarky, limerick, dramatic, campaign so far, teaser), review status, no publication receipts, unchanged vault, high effort, 0.8 only on creative writer/limerick calls, and repeat no replay. Covers Sol exact-span correction and no replay.
 
+### M3 dedicated single-slot model browser path
+
+Changed paths include `cmd/worker/editorial_model.go`, `internal/ledger/005.sql`, `integration/check-model.mjs`, `integration/model-fixture.py`, `integration/model-provider.py`, `integration/run.sh`, `README.md` and `HANDOFF.md`.
+
+- Current dedicated single-slot path: `LEDGER_MODEL_EDITORIAL=1` on server and worker; worker reads worker-local owner-only `editorial-model.json` strict JSON read struct (`campaignId`, `slotId`, `folder`, `archivePath`, `archiveSha256`, `vaultDir`, `modelsPath`, `mapping`) and claims only that configured campaign/slot.
+- Flags: `LEDGER_MODEL_EDITORIAL=1` and `LEDGER_SYNTHETIC_EDITORIAL=1` are mutually exclusive; old fake deterministic path is optional. Worker requires launcher approval env `LEDGER_EDITORIAL_MODEL_ENDPOINT` and `LEDGER_EDITORIAL_CREDENTIAL_ENV` (env var name, never secret). Explicit nonpublishing `worker editorial /abs/manifest.json` command remains separate.
+- Leases renew every 5 seconds; failed renewal cancels in-flight engine work without settlement; expired or uncertain leases are held, not replayed.
+- Browser preview returns all six formats bounded in-memory with `Cache-Control: no-store`, live role recheck and no server draft storage; private state/result JSON stays worker-local; no vault write or publication. This is not general upload, publication or deployment.
+- Migration `005` extends the `editorial_run` reason constraint to allow `model_rejected`, with migration checksum metadata.
+- Canonical check command (no live test success claim):
+
+```sh
+LEDGER_CHECK_MODEL=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+```
+
 Provenance:
 
 | Source | Pin / SHA256 | Use |
@@ -133,6 +148,6 @@ Provenance:
 
 License: `GPL-3.0-or-later`.
 
-Explicitly not shipped: managed scheduling/preview wiring and managed intake (scan/upload); browser/check editorial remains synthetic. The real pinned Chronicler engine and all six formats are available via the explicit nonpublishing worker, using private SQLite state and result JSON. Later release/deploy/live approval is separate and includes real providers, publication/deploy and live data. Uncertain work is held explicitly rather than automatically recovered; no replay.
+Explicitly not shipped: automatic scan/upload and production deployment; the current browser path is the dedicated single-slot model path, the old fake check path is optional, and this is not general upload, publication or deployment. The real pinned Chronicler engine and all six formats are also available via the explicit nonpublishing worker using private SQLite state and result JSON. Later release/deploy/live approval is separate and includes real providers, publication/deploy and live data. Uncertain work is held explicitly rather than automatically recovered; no replay.
 
 Next entry format: milestone, changed paths, revision state, exact checks and outcomes, known gaps, decision needed, next runnable task. Do not put installation names, private logs or credentials here.

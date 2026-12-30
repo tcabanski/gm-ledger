@@ -31,7 +31,13 @@ type App struct {
 	DiscordAppID     string
 	Notify           NotificationSender
 	Editorial        bool
+	EditorialModel   bool
+	ModelEditorial   bool
 	editorialRelay   *editorialRelay
+}
+
+func (a App) editorialModelMode() bool {
+	return a.EditorialModel || a.ModelEditorial
 }
 
 func (a *App) Handler() (http.Handler, error) {
@@ -101,7 +107,7 @@ func (a *App) Handler() (http.Handler, error) {
 	app.mountScheduleNotifySend(mux)
 	app.mountScheduleKeys(mux)
 	app.mountScheduleLegacy(mux)
-	if app.Editorial {
+	if app.Editorial || app.editorialModelMode() {
 		app.editorialRelay = newEditorialRelay()
 		app.mountEditorialQueue(mux)
 		mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/preview", app.previewEditorial)
