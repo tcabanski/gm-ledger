@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { deepStrictEqual } from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import { chromium } from '../web/node_modules/playwright-core/index.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
+const deepEqual = (actual, expected, message) => { try { deepStrictEqual(actual, expected); } catch { throw new Error(message); } };
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const pass = (label) => console.log(`ok: ${label}`);
 const fatal = (message) => Object.assign(new Error(message), { fatal: true });
@@ -74,9 +76,11 @@ function seedCampaign(campaignId, slotId, name, status = 'active') {
     insert into cast_member (campaign_id, id, character, discord_id, is_gm) values (${q(campaignId)}, 'gm', 'Niko Vane', '910000000000000001', true), (${q(campaignId)}, 'player', 'Mara Quill', '910000000000000002', false);
     insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual, timezone) values (${q(campaignId)}, ${q(slotId)}, 1, '2026-01-02', '2026-01-02T19:00:00Z', 30, true, 'UTC');`);
 }
-async function startModelProvider(providerLog, delay = '33') {
+async function startModelProvider(providerLog, delay = '33', extraEnv = {}) {
   fs.rmSync(providerLog, { force: true });
-  const provider = launch('python3', [path.join(here, 'model-provider.py'), String(modelPort), providerLog], { ...process.env, MODEL_TEST_DELAY: delay });
+  const env = { ...process.env };
+  delete env.MODEL_TEST_RELEASE_FILE;
+  const provider = launch('python3', [path.join(here, 'model-provider.py'), String(modelPort), providerLog], { ...env, MODEL_TEST_DELAY: delay, ...extraEnv });
   await waitHealthy(`http://127.0.0.1:${modelPort}/health`, provider, 'model provider health');
   return provider;
 }
@@ -968,6 +972,155 @@ async function managedMain() {
   assert(stopRowQuery() === 'held|1|uncertain|true|true|false|false', 'reconnect changed stopped run DB row');
   assert(JSON.stringify(snap()) === JSON.stringify(stopBaseline), 'reconnect changed managed vault or inbox');
   pass('managed cooperative Stop via browser finished in-flight call, settled held/uncertain without replay, refused unsafe resume, and preserved private checkpoint on reconnect');
+
+  const baselineCalls = calls, baselineFull = saved.documents.find((d) => d.kind === 'full'), baselineReceipts = saved.modelReceipts;
+  assert(baselineFull?.state === 'accepted' && baselineFull.text && Number.isInteger(baselineFull.revision) && baselineFull.review && Array.isArray(baselineReceipts) && baselineReceipts.length === baselineCalls.length, 'baseline managed full or receipts unavailable');
+  const compressorIndex = baselineCalls.findIndex((c) => c.version.startsWith('compressor'));
+  assert(compressorIndex >= 0 && compressorIndex + 1 < baselineCalls.length, 'baseline missing compressor or suffix');
+  const prefixCalls = baselineCalls.slice(0, compressorIndex + 1), suffixCalls = baselineCalls.slice(compressorIndex + 1);
+  const slotResume = 'managed-slot-resume', resumeZipAbs = path.join(fixtureDir, 'resume.zip');
+  psql(`insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual, timezone) values (${q(campaignId)}, ${q(slotResume)}, 5, '2026-01-06', '2026-01-06T19:00:00Z', 30, false, 'UTC');`);
+  const resumeRepack = 'import copy, sys, zipfile\nsrc, dst = sys.argv[1:3]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            old = text\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: rec-model-lantern-resume")\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: 2026-01-06T19:00:00Z")\n            if text == old: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
+  const resumeRepacked = spawnSync('python3', ['-c', resumeRepack, zipAbs, resumeZipAbs], { encoding: 'utf8' });
+  assert(resumeRepacked.status === 0, 'resume fixture repack failed');
+  const resumeZipBytes = fs.readFileSync(resumeZipAbs), resumeDigest = sha256(resumeZipBytes), resumeIdentity = sha256('rec-model-lantern-resume');
+  assert(resumeDigest !== fixtureDigest && resumeDigest !== repackedDigest && resumeDigest !== stopDigest && resumeIdentity !== sha256('rec-model-lantern-check') && resumeIdentity !== stopIdentity, 'safe resume fixture was not distinct');
+  const releaseFile = path.join(cfg.sandbox, 'managed-safe-release');
+  fs.rmSync(releaseFile, { force: true });
+  await stop(provider);
+  provider = await startModelProvider(providerLog, '0', { MODEL_TEST_RELEASE_FILE: releaseFile });
+  fs.writeFileSync(inboxZip, resumeZipBytes);
+  fs.chmodSync(inboxZip, 0o600);
+  const safeBaseline = snap(), safeRevision = Number(psql(`select revision from campaign where id = ${q(campaignId)}`));
+  const safeRecPath = `/api/campaigns/${campaignId}/slots/${slotResume}/editorial/recordings`;
+  const safeEqPath = `/api/campaigns/${campaignId}/slots/${slotResume}/editorial`;
+  const safePreviewUrl = `${cfg.origin}${safeEqPath}/preview`;
+  const sqliteRun = (runId) => {
+    const script = 'import sqlite3, sys\nfrom pathlib import Path\nc = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)\ntry:\n    print(c.execute("select cast(body as text) from runs where id = ?", (sys.argv[2],)).fetchone()[0])\nfinally:\n    c.close()\n';
+    const r = spawnSync('python3', ['-c', script, path.join(cfg.sandbox, 'model-state', runId, 'chronicler.sqlite'), runId], { encoding: 'utf8' });
+    assert(r.status === 0, 'worker SQLite read-only query failed');
+    return JSON.parse(r.stdout);
+  };
+  const openSlot = async (target, number) => {
+    const row = target.locator('.schedule-row').filter({ has: target.locator('.schedule-row-title', { hasText: new RegExp(`^Session ${number}\\b`) }) });
+    await row.getByRole('button', { name: 'Private recap' }).click();
+    const panel = row.locator('.editorial');
+    await panel.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 10000 });
+    return panel;
+  };
+  const alive = () => { if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`); };
+  const safeScanQueue = await api(ctx, safeRecPath, { method: 'POST', headers: { ...basePost, 'If-Match': `"${safeRevision}"` } });
+  assert(safeScanQueue.status === 201 && safeScanQueue.body?.status === 'queued', 'safe scan queue rejected');
+  const safeScan = await waitUntil(async () => {
+    alive();
+    const r = await api(ctx, safeRecPath);
+    if (r.body?.status === 'held') throw fatal(`safe scan held: ${r.body.reason}`);
+    return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 1 ? r.body : null;
+  }, 30000, 250, 'safe scan did not find recording');
+  const safeCandidate = safeScan.candidates[0];
+  assert(safeCandidate.digest === resumeDigest && safeCandidate.identity === resumeIdentity, 'safe candidate mismatch');
+  const safeQueue = await api(ctx, safeEqPath, { method: 'POST', headers: { ...basePost, 'If-Match': `"${safeRevision}"`, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' }, body: JSON.stringify({ digest: safeCandidate.digest, identity: safeCandidate.identity, mapping: { GM: '910000000000000001', Player: '910000000000000002' } }) });
+  assert(safeQueue.status === 201 && safeQueue.body?.status === 'queued' && safeQueue.body?.mode === 'model' && safeQueue.body?.managed === true && /^[0-9a-f]{64}$/.test(safeQueue.body?.id || ''), 'safe queue rejected');
+  const safeRunId = safeQueue.body.id;
+  const safePage = await ctx.newPage(); safePage.setDefaultTimeout(10000);
+  await safePage.goto(`${cfg.origin}/schedule/${campaignId}`, { waitUntil: 'domcontentloaded' });
+  await safePage.getByRole('heading', { name: 'Managed Lanterns sessions' }).waitFor({ timeout: 10000 });
+  const safePanel = await openSlot(safePage, 5), safeStatus = safePanel.locator('.editorial-status');
+  await safeStatus.getByText('Running', { exact: true }).waitFor({ timeout: 10000 });
+  const pausedCalls = await waitUntil(async () => {
+    alive();
+    const r = await api(ctx, safeEqPath);
+    if (r.body?.status === 'held') throw fatal(`safe run held before Stop: ${r.body.reason}${localModelFailure(safeRunId)}`);
+    const now = providerCalls();
+    return now.length === prefixCalls.length && now.at(-1)?.version.startsWith('compressor') && now.at(-1)?.model === 'sol' ? now : null;
+  }, 30000, 50, 'safe run did not reach gated compressor');
+  deepEqual(pausedCalls, prefixCalls, 'safe provider prefix differed from baseline');
+  const [safeStopResp] = await Promise.all([safePage.waitForResponse((r) => r.url() === `${cfg.origin}${safeEqPath}/stop` && r.request().method() === 'POST'), safePanel.getByRole('button', { name: 'Stop processing' }).click()]);
+  assert(safeStopResp.status() === 200, 'safe stop status');
+  const safeStopView = await safeStopResp.json();
+  assert(safeStopView.id === safeRunId && safeStopView.status === 'running' && safeStopView.stopRequested === true && safeStopView.managed === true && safeStopView.mode === 'model', 'safe stop view mismatch');
+  await safeStatus.getByText('Stopping', { exact: true }).waitFor({ timeout: 10000 });
+  assert(await safePanel.getByRole('button', { name: 'Stop processing' }).isDisabled(), 'safe Stop button not disabled');
+  await waitUntil(async () => {
+    alive();
+    const r = await api(ctx, safeEqPath);
+    if (r.body?.status === 'held') throw fatal(`safe run held before release: ${r.body.reason}${localModelFailure(safeRunId)}`);
+    return sqliteRun(safeRunId)?.status === 'stopping';
+  }, 20000, 100, 'worker SQLite did not record stopping');
+  fs.writeFileSync(releaseFile, 'release\n', { mode: 0o600 });
+  const settledSafe = await waitUntil(async () => {
+    alive();
+    const r = await api(ctx, safeEqPath);
+    if (r.body?.status === 'held' && r.body?.reason !== 'stopped') throw fatal(`safe stop held: ${r.body.reason}${localModelFailure(safeRunId)}`);
+    return r.status === 200 && r.body?.id === safeRunId && r.body?.status === 'held' && r.body?.reason === 'stopped' ? r.body : null;
+  }, 30000, 250, 'safe stopped run did not settle held/stopped');
+  deepEqual(settledSafe, { id: safeRunId, status: 'held', mode: 'model', managed: true, reason: 'stopped', stopRequested: true, resumeRequested: false, resumeCheckpoint: true, attempt: 1 }, 'safe stopped view mismatch');
+  deepEqual(providerCalls(), prefixCalls, 'safe stop changed provider prefix');
+  const stoppedResultPath = path.join(cfg.sandbox, 'model-state', safeRunId, 'result.json');
+  const stoppedResultText = fs.readFileSync(stoppedResultPath, 'utf8'), stoppedResult = JSON.parse(stoppedResultText);
+  assert(stoppedResult.runId === safeRunId && stoppedResult.status === 'stopped' && stoppedResult.stopUncertain !== true && stoppedResult.resumeAvailable === true && /^[0-9a-f]{64}$/.test(stoppedResult.modelRevision || '') && stoppedResult.modelRevision === saved.modelRevision, 'safe stopped result mismatch');
+  assert(Array.isArray(stoppedResult.receipts) && stoppedResult.receipts.length === 0 && stoppedResult.documents?.length === 1 && stoppedResult.documents[0].kind === 'full' && stoppedResult.documents[0].state === 'accepted', 'safe stopped result checkpoint mismatch');
+  const stoppedFull = stoppedResult.documents[0];
+  const fullDoc = (d) => ({ text: d.text, revision: d.revision, state: d.state, review: d.review });
+  deepEqual(fullDoc(stoppedFull), fullDoc(baselineFull), 'safe stopped full changed from baseline');
+  const receiptKey = (r) => [r.document_kind || '', r.operation || '', r.prompt_version, r.model, r.reasoning_effort || '', r.temperature ?? null];
+  const prefixReceipts = stoppedResult.modelReceipts;
+  assert(Array.isArray(prefixReceipts) && prefixReceipts.length === prefixCalls.length && prefixReceipts.at(-1)?.operation === 'compression', 'safe stopped receipts mismatch');
+  deepEqual(prefixReceipts.map(receiptKey), baselineReceipts.slice(0, prefixReceipts.length).map(receiptKey), 'safe stopped receipt prefix differs from baseline');
+  const heldPreview = await ctx.request.fetch(safePreviewUrl, { failOnStatusCode: false }), heldPreviewBody = await heldPreview.json().catch(() => null);
+  assert(heldPreview.status() === 409 && heldPreviewBody?.error === 'state_unavailable' && (heldPreview.headers()['cache-control'] || '').toLowerCase().includes('no-store') && providerCallCount() === prefixCalls.length, 'safe held preview not denied no-store without provider calls');
+  await stop(worker);
+  const idleClaim = await fetch(`${cfg.origin}/api/worker/v1/editorial/claim`, { method: 'POST', headers: { ...workerAuth, 'X-Ledger-Editorial-Managed': '1' } });
+  assert(idleClaim.status === 204, 'safe stopped run was claimable without resume');
+  worker = startWorker(); await sleep(1500);
+  if (worker.exitCode !== null) throw fatal(`restarted worker exited: ${worker.getLog()}`);
+  deepEqual((await api(ctx, safeEqPath)).body, settledSafe, 'reconnect changed stopped run'); deepEqual(providerCalls(), prefixCalls, 'reconnect replayed model calls');
+  await safePage.reload({ waitUntil: 'domcontentloaded' }); await safePage.getByRole('heading', { name: 'Managed Lanterns sessions' }).waitFor({ timeout: 10000 });
+  const safePanelReload = await openSlot(safePage, 5), safeStatusReload = safePanelReload.locator('.editorial-status');
+  await safeStatusReload.getByText('Held', { exact: true }).waitFor({ timeout: 10000 });
+  const resumeButton = safePanelReload.getByRole('button', { name: 'Resume processing' });
+  await resumeButton.waitFor({ timeout: 10000 });
+  assert(await resumeButton.isEnabled(), 'Resume processing button unavailable after reload');
+  deepEqual((await api(ctx, safeEqPath)).body, settledSafe, 'reload changed stopped run'); deepEqual(providerCalls(), prefixCalls, 'reload replayed model calls');
+  const [resumeResp] = await Promise.all([safePage.waitForResponse((r) => r.url() === `${cfg.origin}${safeEqPath}/resume` && r.request().method() === 'POST'), resumeButton.click()]);
+  assert(resumeResp.status() === 200, 'safe resume status');
+  assert(resumeResp.request().postDataJSON()?.attempt === 1, 'safe resume request did not target attempt 1');
+  deepEqual(await resumeResp.json(), { id: safeRunId, status: 'held', mode: 'model', managed: true, reason: 'stopped', stopRequested: true, resumeRequested: true, resumeCheckpoint: true, attempt: 1 }, 'safe resume acceptance mismatch');
+  const resumedReady = await waitUntil(async () => {
+    alive();
+    const r = await api(ctx, safeEqPath);
+    if (r.body?.status === 'held' && r.body?.resumeRequested !== true) throw fatal(`safe resume held: ${r.body.reason}${localModelFailure(safeRunId)}`);
+    return r.status === 200 && r.body?.id === safeRunId && r.body?.status === 'ready' && r.body?.attempt === 2 && r.body?.managed === true && r.body?.mode === 'model' ? r.body : null;
+  }, 75000, 250, 'safe resume did not settle ready attempt 2');
+  assert(resumedReady.resumeRequested === false && resumedReady.resumeCheckpoint === false && !resumedReady.stopRequested, 'safe ready flags mismatch');
+  await safeStatusReload.getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  const [safePreviewResp] = await Promise.all([safePage.waitForResponse((x) => x.url() === safePreviewUrl && x.request().method() === 'GET'), safePanelReload.getByRole('button', { name: 'Show private recap' }).click()]);
+  assert(safePreviewResp.status() === 200, 'safe preview status');
+  assert((safePreviewResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'safe preview missing no-store');
+  const safeEdition = JSON.parse(await safePreviewResp.text()); await safePanelReload.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+  const result2Path = path.join(cfg.sandbox, 'model-state', safeRunId, 'result-2.json');
+  assert(fs.readFileSync(stoppedResultPath, 'utf8') === stoppedResultText, 'resume changed stopped attempt result');
+  const resumedResult = JSON.parse(fs.readFileSync(result2Path, 'utf8'));
+  assert(resumedResult.runId === safeRunId && resumedResult.status === 'review' && !resumedResult.stopUncertain && !resumedResult.resumeAvailable && resumedResult.modelRevision === stoppedResult.modelRevision && resumedResult.modelRevision === saved.modelRevision, 'resumed result state or model revision mismatch');
+  assert(Array.isArray(resumedResult.receipts) && resumedResult.receipts.length === 0, 'resumed result had release receipts');
+  assert(resumedResult.documents?.length === 6 && kinds.every((kind) => resumedResult.documents.some((d) => d.kind === kind)), 'resumed result missing six formats');
+  const resumedFull = resumedResult.documents.find((d) => d.kind === 'full');
+  deepEqual(fullDoc(resumedFull), fullDoc(stoppedFull), 'resumed full changed stopped checkpoint');
+  deepEqual(fullDoc(resumedFull), fullDoc(baselineFull), 'resumed full differs from baseline');
+  const previewDocs = (safeEdition.documents || []).map((d) => ({ kind: d.kind, text: d.draft, revision: d.revision, state: d.state, review: d.review }));
+  deepEqual(previewDocs, resumedResult.documents.map((d) => ({ kind: d.kind, text: d.text, revision: d.revision, state: d.state, review: d.review })), 'safe preview documents did not match worker checkpoint');
+  const finalCalls = providerCalls(), callKey = (c) => [c.version, c.model, c.effort, c.temperature ?? null];
+  assert(finalCalls.length === baselineCalls.length && finalCalls.length === prefixCalls.length + suffixCalls.length, 'resumed provider call count mismatch');
+  deepEqual(finalCalls.slice(0, prefixCalls.length), prefixCalls, 'resumed provider prefix changed'); deepEqual(finalCalls.slice(prefixCalls.length).map(callKey).sort(), suffixCalls.map(callKey).sort(), 'resumed provider suffix differed from baseline');
+  const resumedReceipts = resumedResult.modelReceipts;
+  assert(Array.isArray(resumedReceipts) && resumedReceipts.length === finalCalls.length, 'resumed receipts length mismatch');
+  deepEqual(resumedReceipts.slice(0, prefixReceipts.length), prefixReceipts, 'resumed prefix receipts changed');
+  deepEqual(resumedReceipts.slice(prefixReceipts.length).map(receiptKey).sort(), baselineReceipts.slice(prefixReceipts.length).map(receiptKey).sort(), 'resumed remaining receipts differed from baseline');
+  assert(sha256(fs.readFileSync(path.join(cfg.sandbox, 'model-state', safeRunId, `${safeRunId}.zip`))) === resumeDigest, 'safe staged archive digest changed');
+  assert(psql(`select digest || '|' || identity from editorial_recording where run_id = ${q(safeRunId)}`) === `${resumeDigest}|${resumeIdentity}`, 'safe recording binding changed');
+  deepEqual(snap(), safeBaseline, 'safe run changed managed vault or inbox');
+  await safePage.close();
+  pass('managed browser safe Stop and Resume preserved checkpoint, receipts, source, baseline calls/routes, and served no-store six-document preview without publication');
 }
 
 try { await (process.env.LEDGER_CHECK_MANAGED === '1' ? managedMain() : modelMain()); } finally {

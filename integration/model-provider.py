@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 MAX_BODY = 16 << 20
 PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
 DEFAULT_DELAY_SECONDS = 33.0
+GATE_TIMEOUT_SECONDS = 90.0
 
 CLEAN_REVIEW = {"verdict": "clean", "findings": []}
 CLEAN_VERIFICATION = {
@@ -76,12 +77,23 @@ def delay_first_analyst():
     return min(seconds, 300.0) if seconds > 0 else 0.0
 
 
+def release_gate_settings():
+    path = os.environ.get("MODEL_TEST_RELEASE_FILE", "").strip()
+    if not path or "\x00" in path:
+        return None
+    return path
+
+
 class State:
     def __init__(self, log_path):
         self.log_path = log_path
         self.delay = delay_first_analyst()
         self.delay_lock = threading.Lock()
         self.delay_done = False
+        self.release_path = release_gate_settings()
+        self.release_lock = threading.Lock()
+        self.release_done = False
+        self.release_ok = False
         self.log_lock = threading.Lock()
 
     def log_call(self, version, model, effort, temperature):
@@ -115,6 +127,27 @@ class State:
                 return
             self.delay_done = True
         time.sleep(self.delay)
+
+    def maybe_gate(self, version):
+        if not self.release_path or not version.startswith("compressor"):
+            return True
+        with self.release_lock:
+            if self.release_done:
+                return self.release_ok
+            self.release_done = True
+        deadline = time.monotonic() + GATE_TIMEOUT_SECONDS
+        while True:
+            try:
+                if os.path.exists(self.release_path):
+                    with self.release_lock:
+                        self.release_ok = True
+                    return True
+            except OSError:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
 
 
 def load_object(text):
@@ -401,6 +434,9 @@ class Handler(BaseHTTPRequestHandler):
             effort = req.get("effort") if isinstance(req.get("effort"), str) else ""
         self.server.state.log_call(version, model, effort, req.get("temperature"))
         self.server.state.maybe_delay(version)
+        if not self.server.state.maybe_gate(version):
+            self._error(503, "gate_timeout")
+            return
         content = response_content(version, system, user)
         if content is None:
             self._error(500, "unexpected_request")
