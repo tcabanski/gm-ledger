@@ -119,6 +119,7 @@ The reviewed candidate is not pinned here to an exact final commit. Known passin
 - All five browser check modes, run one at a time against built artifacts: M1, M2 (including the fixed legacy response shape after recheck), old fake M3, dedicated MODEL and managed MANAGED. Geometry/role/CSRF/stale/restart/no-replay and managed/local-inbox flows are covered by those modes. The latest managed browser pass added browser private edit (one pinned reviewer call, same run revision 2→3, no-store identical reopen, no source writes); the other modes remain unchanged passes. No browser test exercises Drive, daily-tick scheduling or live inference; Go/DB checks cover Drive discovery/refresh and the daily scan schedule separately.
 - Schema upgrade probe from baseline `ad66717` to current migration `006` on a fresh disposable Unix-socket database: baseline migrate, explicit synthetic account row insert, current `server migrate` run twice preserving the account row and recording the `006` checksum, and baseline refusal of the `006` schema.
 - The two opt-in database tests, each run separately on a fresh empty socket-only database: `TestSchedulerNotifyIntegration` and `TestManagedEditorialScanScheduleIntegration`.
+- Repeatable wrapper for those two opt-in database tests: `bash integration/run.sh db-check` prepares a fresh separate empty disposable socket-only cluster per test with the exact synthetic environment, 0600 marker and only its intended opt-in environment variable, and fails closed on skip. Published baseline `6dda394` passed the prior regression. The managed browser check also asserts a 409 `stale_revision` no-store preview with an exact `{"error":"stale_revision"}` body and no extra provider calls after the scan policy revision bump.
 
 Browser safe-resume coverage is role isolation and unsafe-resume denial only; the positive safe-checkpoint resume path is engine-tested only. Browser private editing is available for ready managed runs and covered by the latest managed browser pass (one pinned reviewer call, same run revision 2→3, no-store identical reopen, no source writes); worker-local `PrivateEdit` remains separate and reviewed only. No exact final commit, live validation/provider/live Drive run, production OAuth/consent, publication, deployment, real-data migration or complete M3 pass is claimed.
 
@@ -143,7 +144,10 @@ LEDGER_CHECK_M3=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration
 LEDGER_CHECK_MODEL=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 LEDGER_CHECK_MANAGED=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 
-# Opt-in database tests (run separately on fresh empty socket DBs)
+# Repeatable wrapper for both opt-in database tests (fresh separate disposable socket-only clusters)
+bash integration/run.sh db-check
+
+# Individual opt-in database tests (run separately on fresh empty socket DBs)
 LEDGER_NOTIFY_TEST=1 LEDGER_ENV=synthetic-notify-test LEDGER_SANDBOX=/absolute/path/to/synthetic-sandbox LEDGER_DB_USER=ledger_test go test ./internal/ledger -run TestSchedulerNotifyIntegration -count=1
 LEDGER_EDITORIAL_SCAN_TEST=1 LEDGER_ENV=synthetic-editorial-scan-test LEDGER_SANDBOX=/absolute/path/to/synthetic-sandbox LEDGER_DB_USER=ledger_test go test ./internal/ledger -run TestManagedEditorialScanScheduleIntegration -count=1
 

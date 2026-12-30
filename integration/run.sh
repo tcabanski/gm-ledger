@@ -3,11 +3,12 @@
 # Disposable review demo and acceptance runner for GM Ledger.
 # Usage: bash integration/run.sh demo [loopback-port]
 #        bash integration/run.sh check
+#        bash integration/run.sh db-check
 set -Eeuo pipefail
 umask 077
 
 usage() {
-    echo "usage: bash integration/run.sh demo [port] | check" >&2
+    echo "usage: bash integration/run.sh demo [port] | check | db-check" >&2
     exit 2
 }
 
@@ -20,6 +21,11 @@ case "${1:-}" in
     check)
         [ "$#" -eq 1 ] || usage
         mode=check
+        server_port=18721
+        ;;
+    db-check)
+        [ "$#" -eq 1 ] || usage
+        mode=db-check
         server_port=18721
         ;;
     *)
@@ -36,8 +42,7 @@ provider_port=$((server_port + 1))
 scratch=""
 scratch_owned=0
 tmp_base=""
-pgdata=""
-pg_started=0
+pg_clusters=()
 provider_pid=""
 server_pid=""
 worker_pid=""
@@ -65,6 +70,9 @@ if [ "$mode" = demo ] && [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; then
 fi
 if [ "$mode" = demo ] && [ "${LEDGER_CHECK_MANAGED:-}" = 1 ]; then
     fatal "LEDGER_CHECK_MANAGED is only supported in check mode"
+fi
+if [ "$mode" = db-check ] && { [ "${LEDGER_CHECK_M2:-}" = 1 ] || [ "${LEDGER_CHECK_M3:-}" = 1 ] || [ "${LEDGER_CHECK_MODEL:-}" = 1 ] || [ "${LEDGER_CHECK_MANAGED:-}" = 1 ]; }; then
+    fatal "LEDGER_CHECK_* options are only supported in check mode"
 fi
 
 pid_running() {
@@ -106,10 +114,13 @@ cleanup() {
     check_pid=""
     stop_pid "$provider_pid"
     provider_pid=""
-    if [ "$pg_started" -eq 1 ] && [ -n "$pgdata" ]; then
-        pg_ctl -D "$pgdata" -m fast -w -t 10 stop >/dev/null 2>&1 ||
-            pg_ctl -D "$pgdata" -m immediate -w -t 10 stop >/dev/null 2>&1
-        pg_started=0
+    if [ "${#pg_clusters[@]}" -gt 0 ]; then
+        local dir
+        for dir in "${pg_clusters[@]}"; do
+            pg_ctl -D "$dir" -m fast -w -t 10 stop >/dev/null 2>&1 ||
+                pg_ctl -D "$dir" -m immediate -w -t 10 stop >/dev/null 2>&1
+        done
+        pg_clusters=()
     fi
     if [ "$scratch_owned" -eq 1 ] && [ -n "$scratch" ] && [ -n "$tmp_base" ]; then
         case "$scratch" in
@@ -175,15 +186,90 @@ sha256_hex() {
     python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
 }
 
+init_socket_pg() {
+    local root=$1 log_prefix=$2
+    local data="$root/pgdata" sock="$root/pgsock"
+    mkdir -p "$root" "$sock"
+    chmod 0700 "$root" "$sock"
+    local initdb_args=(-D "$data" -U "$db_user" --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject)
+    if [ -n "${PG_SHARE:-}" ]; then
+        initdb_args+=(-L "$PG_SHARE")
+    fi
+    run_logged "${log_prefix}initdb" initdb "${initdb_args[@]}"
+    local escaped_sock=${sock//\'/\'\'}
+    cat >>"$data/postgresql.conf" <<EOF
+
+# gm-ledger disposable synthetic test database (socket only)
+listen_addresses = ''
+port = 5432
+unix_socket_directories = '$escaped_sock'
+unix_socket_permissions = 0700
+ssl = off
+EOF
+    pg_clusters+=("$data")
+    if ! pg_ctl -D "$data" -l "$scratch/logs/${log_prefix}postgres.log" -w -t 30 start >"$scratch/logs/${log_prefix}pg-ctl-start.log" 2>&1; then
+        cat "$scratch/logs/${log_prefix}pg-ctl-start.log" >&2 || true
+        [ -f "$scratch/logs/${log_prefix}postgres.log" ] && cat "$scratch/logs/${log_prefix}postgres.log" >&2 || true
+        fatal "PostgreSQL failed to start"
+    fi
+    [ -S "$sock/.s.PGSQL.5432" ] || fatal "PostgreSQL socket was not created at $sock/.s.PGSQL.5432"
+    run_logged "${log_prefix}createdb" createdb --no-password -h "$sock" -p 5432 -U "$db_user" "$db_name"
+    local identity expected_identity
+    if ! identity=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$sock" -p 5432 -U "$db_user" -d "$db_name" \
+        -c "select current_database() || '|' || current_user || '|' || coalesce(inet_server_addr()::text, 'unix')" \
+        2>"$scratch/logs/${log_prefix}identity.log"); then
+        cat "$scratch/logs/${log_prefix}identity.log" >&2 || true
+        fatal "could not verify PostgreSQL identity"
+    fi
+    expected_identity="$db_name|$db_user|unix"
+    [ "$identity" = "$expected_identity" ] ||
+        fatal "PostgreSQL identity mismatch: got '$identity', expected '$expected_identity'"
+    echo "ok: PostgreSQL identity $identity (socket-only)"
+}
+
+run_db_check() {
+    local dir=$1 environment=$2 opt_in=$3 test_name=$4
+    local sandbox="$scratch/$dir"
+    init_socket_pg "$sandbox" "$dir-"
+    printf '%s\n' "$environment" >"$sandbox/.gm-ledger-synthetic"
+    chmod 0600 "$sandbox/.gm-ledger-synthetic"
+    local log="$scratch/logs/${dir}-test.log" rc=0
+    (
+        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST
+        export LEDGER_SANDBOX="$sandbox" LEDGER_ENV="$environment" LEDGER_DB_USER="$db_user"
+        export "$opt_in=1"
+        go test ./internal/ledger -run "^${test_name}$" -count=1 -v
+    ) >"$log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$log" >&2 || true
+        fatal "$test_name failed (exit $rc)"
+    fi
+    if grep -Eq -- "^--- SKIP: ${test_name}([[:space:]]|$)" "$log"; then
+        cat "$log" >&2 || true
+        fatal "$test_name was skipped"
+    fi
+    if ! grep -Eq -- "^--- PASS: ${test_name}([[:space:]]|$)" "$log"; then
+        cat "$log" >&2 || true
+        fatal "$test_name did not run and pass"
+    fi
+    echo "ok: $test_name"
+}
+
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
 cd "$repo"
+db_name=gm_ledger_test
+db_user=ledger_test
 
-[ -s "$repo/web/dist/index.html" ] && [ -d "$repo/web/dist/assets" ] ||
-    fatal "web/dist is not built; build the web client before running this script"
+if [ "$mode" != db-check ]; then
+    [ -s "$repo/web/dist/index.html" ] && [ -d "$repo/web/dist/assets" ] ||
+        fatal "web/dist is not built; build the web client before running this script"
+fi
 
 command -v go >/dev/null 2>&1 || fatal "go is required"
-command -v python3 >/dev/null 2>&1 || fatal "python3 is required for the loopback provider"
+if [ "$mode" != db-check ]; then
+    command -v python3 >/dev/null 2>&1 || fatal "python3 is required for the loopback provider"
+fi
 
 if [ -n "${PGBIN:-}" ]; then
     [ -d "$PGBIN" ] || fatal "PGBIN is not a directory: $PGBIN"
@@ -198,7 +284,7 @@ if [ -n "${PG_SHARE:-}" ]; then
     [ -d "$PG_SHARE" ] || fatal "PG_SHARE is not a directory: $PG_SHARE"
 fi
 
-if [ -n "${CHROME_BIN:-}" ]; then
+if [ "$mode" != db-check ] && [ -n "${CHROME_BIN:-}" ]; then
     [ -x "$CHROME_BIN" ] || fatal "CHROME_BIN is not executable: $CHROME_BIN"
     export CHROME_BIN
 fi
@@ -218,13 +304,13 @@ if [ "$(id -u)" -eq 0 ]; then
     fatal "PostgreSQL initdb cannot run as root"
 fi
 
-unset PGSERVICE PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
+unset PGSERVICE PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE PGHOSTADDR PGOPTIONS
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 unset LEDGER_SYNTHETIC_EDITORIAL
 unset LEDGER_MODEL_EDITORIAL
 unset LEDGER_MANAGED_EDITORIAL
 unset LEDGER_EDITORIAL_MODEL_ENDPOINT LEDGER_EDITORIAL_CREDENTIAL_ENV
-if [ "$mode" = demo ]; then
+if [ "$mode" = demo ] || [ "$mode" = db-check ]; then
     unset LEDGER_CHECK_M2 LEDGER_CHECK_M3 LEDGER_CHECK_MODEL LEDGER_CHECK_MANAGED
 fi
 if [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
@@ -251,10 +337,15 @@ tmp_base=$(CDPATH= cd -- "$tmp_base" && pwd -P)
 scratch=$(mktemp -d "$tmp_base/gm-ledger.XXXXXX")
 scratch_owned=1
 chmod 0700 "$scratch"
-mkdir -p "$scratch/bin" "$scratch/logs"
+mkdir -p "$scratch/logs"
+if [ "$mode" = db-check ]; then
+    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST
+    run_db_check s synthetic-editorial-scan-test LEDGER_EDITORIAL_SCAN_TEST TestManagedEditorialScanScheduleIntegration
+    run_db_check n synthetic-notify-test LEDGER_NOTIFY_TEST TestSchedulerNotifyIntegration
+    exit 0
+fi
+mkdir -p "$scratch/bin"
 pgsock="$scratch/pgsock"
-mkdir -p "$pgsock"
-chmod 0700 "$pgsock"
 
 server_bin="$scratch/bin/server"
 worker_bin="$scratch/bin/worker"
@@ -312,46 +403,7 @@ fi
 chmod 0400 "${fixture_files[@]}"
 chmod 0500 "$fixture" "$scratch/source"
 
-db_name=gm_ledger_test
-db_user=ledger_test
-pgdata="$scratch/pgdata"
-initdb_args=(-D "$pgdata" -U "$db_user" --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject)
-if [ -n "${PG_SHARE:-}" ]; then
-    initdb_args+=(-L "$PG_SHARE")
-fi
-run_logged initdb initdb "${initdb_args[@]}"
-
-escaped_pgsock=${pgsock//\'/\'\'}
-cat >>"$pgdata/postgresql.conf" <<EOF
-
-# gm-ledger disposable synthetic test database (socket only)
-listen_addresses = ''
-port = 5432
-unix_socket_directories = '$escaped_pgsock'
-unix_socket_permissions = 0700
-ssl = off
-EOF
-
-pg_started=1
-if ! pg_ctl -D "$pgdata" -l "$scratch/logs/postgres.log" -w -t 30 start >"$scratch/logs/pg-ctl-start.log" 2>&1; then
-    cat "$scratch/logs/pg-ctl-start.log" >&2 || true
-    [ -f "$scratch/logs/postgres.log" ] && cat "$scratch/logs/postgres.log" >&2 || true
-    fatal "PostgreSQL failed to start"
-fi
-[ -S "$pgsock/.s.PGSQL.5432" ] || fatal "PostgreSQL socket was not created at $pgsock/.s.PGSQL.5432"
-
-run_logged createdb createdb --no-password -h "$pgsock" -p 5432 -U "$db_user" "$db_name"
-
-if ! identity=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$pgsock" -p 5432 -U "$db_user" -d "$db_name" \
-    -c "select current_database() || '|' || current_user || '|' || coalesce(inet_server_addr()::text, 'unix')" \
-    2>"$scratch/logs/identity.log"); then
-    cat "$scratch/logs/identity.log" >&2 || true
-    fatal "could not verify PostgreSQL identity"
-fi
-expected_identity="$db_name|$db_user|unix"
-[ "$identity" = "$expected_identity" ] ||
-    fatal "PostgreSQL identity mismatch: got '$identity', expected '$expected_identity'"
-echo "ok: PostgreSQL identity $identity (socket-only)"
+init_socket_pg "$scratch" ""
 
 folder_id=$(printf '%s\n%s' "$env_name" "$label" | sha256_hex)
 token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')

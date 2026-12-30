@@ -768,6 +768,19 @@ async function managedMain() {
   assert((await policy.textContent()).includes('Scheduled scans are enabled for this campaign at 03:00 UTC.'), 'policy enabled readback missing');
   pass('policy UI opt-in saved enabled cutoff and updated campaign revision');
 
+  const stalePreviewCalls = providerCallCount();
+  const stalePreviewResp = await ctx.request.fetch(previewUrl, { failOnStatusCode: false });
+  assert(stalePreviewResp.status() === 409, `stale policy preview status=${stalePreviewResp.status()}`);
+  assert((stalePreviewResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'stale policy preview missing no-store');
+  const stalePreviewBody = await stalePreviewResp.json();
+  assert(
+    stalePreviewBody && typeof stalePreviewBody === 'object' && !Array.isArray(stalePreviewBody) &&
+    Object.keys(stalePreviewBody).length === 1 && stalePreviewBody.error === 'stale_revision',
+    'stale policy preview body mismatch',
+  );
+  assert(providerCallCount() === stalePreviewCalls, 'stale policy preview called model provider');
+  pass('scan policy revision bump rejected previous ready preview 409 stale_revision exact body no-store without provider calls');
+
   const slotTwoRec = `/api/campaigns/${campaignId}/slots/${slotTwo}/editorial/recordings`;
   const slotTwoEq = `/api/campaigns/${campaignId}/slots/${slotTwo}/editorial`;
   const invalidated = await api(ctx, slotTwoRec);

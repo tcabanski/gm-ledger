@@ -33,11 +33,16 @@ LEDGER_CHECK_M3=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration
 # Dedicated single-slot model browser check (fake loopback provider)
 LEDGER_CHECK_MODEL=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
 
-# Managed M3 browser check (fake loopback model and Drive providers)
+# Managed M3 browser check (fake loopback model and local inbox only; no fake Drive provider)
 LEDGER_CHECK_MANAGED=1 CHROME_BIN=/path/to/chromium bash integration/run.sh check
+
+# Repeatable opt-in PostgreSQL integration checks (no web build needed)
+bash integration/run.sh db-check
 ```
 
-The managed check exercises worker-local inbox scanning, immutable recording selection, model routing display, private preview, browser private edit, scan policy, manual oldest-eligible selection and lease recovery. The latest managed browser pass exercised private edit with one pinned reviewer call, same run document revision 2→3, no-store identical reopen and no source writes; the other check modes are unchanged. Engine tests cover positive safe-checkpoint resume; the browser verifies unsafe-resume denial only. Drive discovery/refresh and opt-in daily discovery scheduling are covered by separate mocked Go/DB checks, not the browser check. It does not prove live validation/provider behavior, publication or full M3.
+The managed check exercises worker-local inbox scanning, immutable recording selection, model routing display, private preview, browser private edit, scan policy (including the stale preview 409 `stale_revision` no-store negative), manual oldest-eligible selection and lease recovery. The latest managed browser pass exercised private edit with one pinned reviewer call, same run document revision 2→3, no-store identical reopen and no source writes; the other check modes are unchanged. Engine tests cover positive safe-checkpoint resume; the browser verifies unsafe-resume denial only. Drive discovery/refresh and opt-in daily discovery scheduling are covered by separate mocked Go/DB checks, not the browser check. It does not prove live validation/provider behavior, publication or full M3.
+
+`bash integration/run.sh db-check` requires Go, the PostgreSQL server binaries on `PATH` (or `PGBIN`) and a non-root user; it does not need the web build, Node, Chromium, Python provider or source fixtures. It runs only `TestManagedEditorialScanScheduleIntegration` and `TestSchedulerNotifyIntegration`, each in a fresh separate empty disposable socket-only PostgreSQL cluster with the exact synthetic environment, owner-only 0600 marker and only its intended opt-in environment variable. It fails closed if either test is skipped and uses no credentials, shared databases or TCP; this narrow repeatable regression wrapper does not change `demo`/`check` behavior or establish full M3.
 
 `integration/run.sh demo` runs the local synthetic browser demo. It is separate from the managed editorial check.
 
