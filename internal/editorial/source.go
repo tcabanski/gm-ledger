@@ -26,6 +26,39 @@ const (
 	MaxCues          = 200
 )
 
+const (
+	MaxCaptionArchiveBytes  = 512 << 20
+	MaxCaptionArchiveFiles  = 1024
+	MaxCaptionInfoBytes     = 1 << 20
+	MaxCaptionSubtitleBytes = 4 << 20
+	MaxCaptionCues          = 25000
+)
+
+type archiveLimits struct {
+	archiveBytes  int64
+	archiveFiles  int
+	infoBytes     int64
+	subtitleBytes int64
+	cues          int
+}
+
+var (
+	compactArchiveLimits = archiveLimits{
+		archiveBytes:  MaxArchiveBytes,
+		archiveFiles:  MaxArchiveFiles,
+		infoBytes:     MaxInfoBytes,
+		subtitleBytes: MaxSubtitleBytes,
+		cues:          MaxCues,
+	}
+	fullArchiveLimits = archiveLimits{
+		archiveBytes:  MaxCaptionArchiveBytes,
+		archiveFiles:  MaxCaptionArchiveFiles,
+		infoBytes:     MaxCaptionInfoBytes,
+		subtitleBytes: MaxCaptionSubtitleBytes,
+		cues:          MaxCaptionCues,
+	}
+)
+
 type Identity struct {
 	Name string `json:"name"`
 	ID   string `json:"id"`
@@ -78,14 +111,27 @@ func parseSourceReader(reader interface {
 		source.Cues, err = ParseSubtitles(data, format)
 		return source, err
 	}
-	if size > MaxArchiveBytes {
+	return parseZipArchive(reader, size, compactArchiveLimits)
+}
+
+// ParseCaptionArchive parses a full-recording ZIP directly from a seekable source.
+func ParseCaptionArchive(reader io.ReaderAt, size int64) (Source, error) {
+	return parseZipArchive(reader, size, fullArchiveLimits)
+}
+
+func parseZipArchive(reader io.ReaderAt, size int64, limits archiveLimits) (Source, error) {
+	var source Source
+	if size < 0 {
+		return source, errors.New("invalid ZIP archive")
+	}
+	if size > limits.archiveBytes {
 		return source, errors.New("archive exceeds size limit")
 	}
 	archive, err := zip.NewReader(reader, size)
 	if err != nil {
 		return source, errors.New("invalid ZIP archive")
 	}
-	if len(archive.File) > MaxArchiveFiles {
+	if len(archive.File) > limits.archiveFiles {
 		return source, errors.New("archive exceeds entry limit")
 	}
 	var info, vtt, srt []*zip.File
@@ -131,11 +177,11 @@ func parseSourceReader(reader interface {
 	if len(info) != 1 {
 		return source, errors.New("archive must contain exactly one info.txt")
 	}
-	data, err := readArchiveEntry(info[0], MaxInfoBytes)
+	data, err := readArchiveEntry(info[0], limits.infoBytes)
 	if err != nil {
 		return source, err
 	}
-	source.Info, err = ParseCraigInfo(data)
+	source.Info, err = parseCraigInfo(data, limits.infoBytes)
 	if err != nil {
 		return source, err
 	}
@@ -146,12 +192,12 @@ func parseSourceReader(reader interface {
 	if len(selected) != 1 {
 		return source, errors.New("archive must contain exactly one preferred subtitle file")
 	}
-	data, err = readArchiveEntry(selected[0], MaxSubtitleBytes)
+	data, err = readArchiveEntry(selected[0], limits.subtitleBytes)
 	if err != nil {
 		return source, err
 	}
 	source.Format = strings.TrimPrefix(format, ".")
-	source.Cues, err = ParseSubtitles(data, format)
+	source.Cues, err = parseSubtitles(data, format, limits.subtitleBytes, limits.cues)
 	return source, err
 }
 
@@ -244,8 +290,12 @@ func validRecordingID(id string) bool {
 
 // ParseCraigInfo parses the tab-separated Craig info.txt, including continued tracks.
 func ParseCraigInfo(data []byte) (CraigInfo, error) {
+	return parseCraigInfo(data, MaxInfoBytes)
+}
+
+func parseCraigInfo(data []byte, limit int64) (CraigInfo, error) {
 	var info CraigInfo
-	if len(data) > MaxInfoBytes {
+	if int64(len(data)) > limit {
 		return info, errors.New("Craig info exceeds size limit")
 	}
 	text, err := sourceText(data)
@@ -361,7 +411,11 @@ func subtitleTime(text string) (time.Duration, error) {
 
 // ParseSubtitles preserves file order, cue IDs and overlapping intervals; it never merges cues.
 func ParseSubtitles(data []byte, format string) ([]Cue, error) {
-	if len(data) > MaxSubtitleBytes {
+	return parseSubtitles(data, format, MaxSubtitleBytes, MaxCues)
+}
+
+func parseSubtitles(data []byte, format string, limit int64, maxCues int) ([]Cue, error) {
+	if int64(len(data)) > limit {
 		return nil, errors.New("subtitles exceed size limit")
 	}
 	text, err := sourceText(data)
@@ -398,7 +452,7 @@ func ParseSubtitles(data []byte, format string) ([]Cue, error) {
 		if format == "vtt" && (head == "NOTE" || strings.HasPrefix(head, "NOTE ") || strings.HasPrefix(head, "NOTE\t") || head == "STYLE" || head == "REGION") {
 			continue
 		}
-		if len(cues) >= MaxCues {
+		if len(cues) >= maxCues {
 			return nil, errors.New("subtitles exceed cue limit")
 		}
 		cue := Cue{Number: strconv.Itoa(len(cues) + 1)}

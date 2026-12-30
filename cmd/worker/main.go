@@ -625,7 +625,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	if err := run(ctx); err != nil {
+	args := os.Args[1:]
+	var err error
+	switch {
+	case len(args) == 0:
+		err = run(ctx)
+	case len(args) == 2 && args[0] == "editorial":
+		err = runEditorial(ctx, args[1])
+	default:
+		fmt.Fprintln(os.Stderr, "worker: usage: worker [editorial <absolute-manifest.json>]")
+		os.Exit(2)
+	}
+	if err != nil {
 		var fatal *fatalError
 		if errors.As(err, &fatal) {
 			fmt.Fprintf(os.Stderr, "worker: %s: %s\n", fatal.category, fatal.message)

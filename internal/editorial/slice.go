@@ -111,7 +111,14 @@ func Run(data []byte, in Input) (Edition, error) {
 	return Edition{Draft: draft, Review: review, Revision: 1}, nil
 }
 
+type captionLabel = string
+type numericDiscordID = string
+
 func admit(source Source, in Input) ([]dialogueTurn, error) {
+	return admitWithConfirmedMapping(source, in, nil)
+}
+
+func admitWithConfirmedMapping(source Source, in Input, confirmed map[captionLabel]numericDiscordID) ([]dialogueTurn, error) {
 	if len(in.Cast) == 0 {
 		return nil, errors.New("active cast is required")
 	}
@@ -179,7 +186,22 @@ func admit(source Source, in Input) ([]dialogueTurn, error) {
 	if len(labels) == 0 {
 		return nil, errors.New("no speakers found")
 	}
-	resolved, err := ResolveSpeakers(source, nil)
+	if len(confirmed) != 0 {
+		natural, err := ResolveSpeakers(source, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, label := range labels {
+			id, ok := confirmed[label]
+			if !ok {
+				return nil, errors.New("speaker mapping missing label")
+			}
+			if match, ok := natural[label]; ok && match.ID != id {
+				return nil, errors.New("speaker mapping conflicts with track match")
+			}
+		}
+	}
+	resolved, err := ResolveSpeakers(source, confirmed)
 	if err != nil {
 		return nil, err
 	}

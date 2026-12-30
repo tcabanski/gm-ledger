@@ -1,0 +1,27 @@
+# Synthetic local example for configurable editorial models.
+# No credentials or real endpoints belong in this file. The completion URL must
+# exactly match manifest ModelEndpoint and launcher LEDGER_EDITORIAL_MODEL_ENDPOINT.
+timeout_seconds = 120
+max_response_bytes = 1048576
+max_rewrites = 2
+whole_input_bytes = 400000
+
+[models.writing]
+connection = "http://127.0.0.1:18080/v1/chat/completions"
+model = "sol"
+reasoning_effort = "high"
+max_tokens = 16000
+
+[models.analysis_review]
+connection = "http://127.0.0.1:18080/v1/chat/completions"
+model = "astra"
+reasoning_effort = "high"
+max_tokens = 16000
+
+[verifier]
+# Empty table enables independent verification by inheriting the writing route
+# (sol/high), distinct from analysis_review (astra).
+
+[creative_drafting]
+# temperature defaults to 0.8 when omitted/blank; set only when approved.
+# reasoning_effort is intentionally omitted so format writers keep their effort.

@@ -14,7 +14,7 @@
 | M0 Reference contracts | Complete for pinned local references | Verified sources, machine-readable port inventory and synthetic baseline vectors |
 | M1 First slice | Complete on disposable synthetic data | Built browser, server and worker verified against socket-only PostgreSQL; see below |
 | M2 Schedule and community | Verified local synthetic port; not exact parity sign-off | Synthetic M2 harness, pinned parity vectors and dry-run importer below; isolated conversion, restored backups and operator sign-off still required |
-| M3 Private editorial work | First local synthetic slice and fresh-database M2→M3 schema check verified; not full M3 | Check-only synthetic nested Craig ZIP → worker journal → no-store preview → deterministic fake recap/simulated review; full M3 still requires real editorial logic (Chronicler model/evidence/editorial orchestration), formats and managed intake (scan/upload); release/deploy/live approval remains separate, including real providers, publication/deploy and live data |
+| M3 Private editorial work | First local synthetic slice, explicit nonpublishing editorial worker and fresh-database M2→M3 schema check verified; not full M3 | Check-only synthetic nested Craig ZIP → worker journal → no-store preview → deterministic fake recap/simulated review; explicit worker runs pinned Chronicler engine for six formats with private SQLite state and result JSON; browser remains synthetic; managed scheduling/preview wiring and managed intake (scan/upload) not shipped; release/deploy/live approval remains separate, including real providers, publication/deploy and live data |
 | M4 Safe file publication | Not started | Disposable folder round trip, conflicts, restart and simulated delivery |
 | M5 Rehearsal | Not authorized | Separate test vault, isolated conversion, restored backups and operator sign-off |
 | M6 Production | Not authorized | Explicit cutover, one writer, reconciliation and rollback evidence |
@@ -98,7 +98,7 @@ The sandbox marker must contain `synthetic-notify-test` and its socket directory
 
 ### M3 first slice evidence (tested; not full M3)
 
-Changed paths: M3 server/worker/editorial implementation, guarded `004.sql`, integration M3 check and first-slice M3 browser check, `README.md` and this handoff. This is a local synthetic slice only.
+Changed paths: M3 server/worker/editorial implementation, guarded `004.sql`, integration M3 check and first-slice M3 browser check, `config/editorial-models.example.toml`, `README.md` and this handoff. This is a local synthetic slice only.
 
 Canonical check, after the web build:
 
@@ -107,11 +107,21 @@ LEDGER_CHECK_M3=1 LEDGER_TEST_RO=1 CHROME_BIN=/path/to/chromium bash integration
 ```
 
 - Check-only with an automatic synthetic fixture and a fixed fixture name; there is no M3 demo and no source writes.
-- The fixture is a synthetic nested Craig ZIP. The Ledger server is authoritative and freezes the cast; the designated worker validates ZIP venue/timing from the completed slot and resolves speakers against that snapshot.
-- The worker keeps an owner-only file journal (not SQLite). The server keeps no draft storage; preview is bounded, in-memory, and no-store with a live role recheck.
+- The fixture is a synthetic nested Craig ZIP. The Ledger server is authoritative and freezes the cast; the designated worker's preflight validates the marked sandbox, private snapshot paths, hash-verified ZIP, completed session venue/timing and confirmed speaker mapping without inference.
+- The check-only worker keeps an owner-only file journal (not SQLite). The explicit editorial worker below persists private SQLite state and result JSON. The server keeps no draft storage; preview is bounded, in-memory, and no-store with a live role recheck.
 - Recap is fake, deterministic, and dialogue-based; review is simulated.
 - The first-slice M3 browser check passed: player/anonymous/CSRF/stale denial; queued server restart; ready worker restart with exact bytes; mid-flight logout denied; expired attempt held and not replayed; terminal settle replay; geometry at 320/390/1440.
 - Migration `004` is guarded. Fresh and repeat runs passed. Measured M2→M3 check on a fresh Unix-socket synthetic database: the actual previously published M2 binary ran migrate, then test SQL seeded a fixture campaign and manual slot; actual M3 serve refused the old schema; two M3 `server migrate` runs left both rows byte-identical with no editorial runs, and the checksum for `004` was recorded. This is not deployment, real data migration or full M3.
+
+### M3 explicit editorial worker (nonpublishing)
+
+Changed in this entry: `config/editorial-models.example.toml`, `README.md`, this handoff. No credentials or real data; no implicit browser run.
+
+- Invocation: `worker editorial /abs/manifest.json`. Nonpublishing; persists private SQLite state and the explicit new result JSON, never the vault. Normal runs call the real pinned Chronicler engine after launcher approval; scripted tests exercise the actual engine but not live model inference. `LEDGER_EDITORIAL_PREFLIGHT=1` validates the marked sandbox, private snapshot paths, hash-verified ZIP, completed session venue/timing and confirmed speaker mapping without inference (no model call or output write). Sol exact-span correction is covered; no replay.
+- Manifest: owner-only canonical absolute strict JSON inside sandbox (no unknown/duplicate fields), exact fields from `edition.go`/`ledger.go`: `RunID`, `CampaignID`, `Campaign`, `Folder`, `SlotID`, `Number`, `Start` (RFC3339), `DurationMinutes`, `GuildID`, `RecordingChannelID`, `Timezone`, `ArchivePath`, `ArchiveSHA256`, `StateDir`, `VaultDir`, `ModelsPath`, `ModelEndpoint`, `CredentialEnv`, `Cast` (`character`, `discordId`, `isGm`), `Mapping`, plus required `output` (new, non-overlapping result JSON path: `status`, optional `reason`, `runId`, `modelRevision`, `documents`, `events`, `receipts`, `modelReceipts`, optional `evidence`). Paths must be symlink-free inside sandbox; archive must pass hash-verified synthetic Craig ZIP checks.
+- Environment: `LEDGER_ENV=synthetic-<lowercase>` matches `.gm-ledger-synthetic` marker in absolute owner-only (0700) `LEDGER_SANDBOX`; launcher approval vars `LEDGER_EDITORIAL_MODEL_ENDPOINT` and `LEDGER_EDITORIAL_CREDENTIAL_ENV` must exactly equal manifest `ModelEndpoint` and `CredentialEnv` (env var name, never a secret). Unknown/held work is not replayed.
+- Model example: configurable `writing` sol/high and `analysis_review` astra/high, local placeholder exact `/chat/completions` endpoint, empty `[verifier]` table enabling verification via the writing route, bounded budgets, creative temperature 0.8 default when blank with writer effort not overridden.
+- Recorded synthetic evidence: actual engine + loopback mock provider, not live model inference. `TestLedgerGenerateReachesAnalystAndDoesNotReplay` passed single astra/high analyst call, no temperature, repeated Generate held with no replay; `TestLedgerGenerateCompletesSuccessFlowWithoutPublishing` passed six formats (full, snarky, limerick, dramatic, campaign so far, teaser), review status, no publication receipts, unchanged vault, high effort, 0.8 only on creative writer/limerick calls, and repeat no replay. Covers Sol exact-span correction and no replay.
 
 Provenance:
 
@@ -123,6 +133,6 @@ Provenance:
 
 License: `GPL-3.0-or-later`.
 
-Explicitly pending for full M3: real editorial logic (Chronicler model/evidence/editorial orchestration), formats and managed intake (scan/upload). Later release/deploy/live approval is separate and includes real providers, publication/deploy and live data. Uncertain work is held explicitly rather than automatically recovered.
+Explicitly not shipped: managed scheduling/preview wiring and managed intake (scan/upload); browser/check editorial remains synthetic. The real pinned Chronicler engine and all six formats are available via the explicit nonpublishing worker, using private SQLite state and result JSON. Later release/deploy/live approval is separate and includes real providers, publication/deploy and live data. Uncertain work is held explicitly rather than automatically recovered; no replay.
 
 Next entry format: milestone, changed paths, revision state, exact checks and outcomes, known gaps, decision needed, next runnable task. Do not put installation names, private logs or credentials here.
