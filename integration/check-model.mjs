@@ -202,6 +202,9 @@ async function modelMain() {
   const first = await show(); await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
   const edition = JSON.parse(first.text), kinds = ['full', 'dramatic', 'snarky', 'limerick', 'campaign so far', 'teaser'];
   assert(edition.documents?.length === 6 && kinds.every((k) => edition.documents.some((d) => d.kind === k)), 'preview did not have six documents');
+  assert(!Object.prototype.hasOwnProperty.call(edition, 'evidence'), 'unmanaged model preview JSON included evidence');
+  assert(!first.text.includes('"evidence"'), 'unmanaged model preview raw JSON included evidence');
+  assert((await ed.locator('details.editorial-evidence').count()) === 0, 'unmanaged model preview showed Verified evidence');
   assert((await ed.locator('#editorial-draft-variant option').count()) === 6, 'variant selector did not list six documents');
   const pick = async (kind) => {
     const i = edition.documents.findIndex((d) => d.kind === kind);
@@ -231,6 +234,7 @@ async function modelMain() {
   // Revoked-session preview auth is covered by the existing M3 check.
   pass('browser rendered selected drafts by option value; 320/390/1440 fit with keyboard focus; anonymous preview 401 no-store no text');
   const saved = JSON.parse(fs.readFileSync(path.join(cfg.sandbox, 'model-state', runId, 'result.json'), 'utf8'));
+  assert(Array.isArray(saved.evidence) && saved.evidence.some((entry) => entry.facts?.length === 2), 'engine result evidence fixture missing');
   assert(saved.documents.length === 6 && saved.documents.every((d) => edition.documents.some((p) => p.kind === d.kind && p.draft === d.text)), 'result.json readback mismatch');
   pass('clicked Show returned no-store six-document edition matching engine result');
   await stop(worker); const callCount = calls.length, afterRestartCalls = () => fs.readFileSync(providerLog, 'utf8').trim().split('\n').filter(Boolean).length;
@@ -360,8 +364,9 @@ async function managedMain() {
     LEDGER_EDITORIAL_MODEL_ENDPOINT: endpoint,
     LEDGER_EDITORIAL_CREDENTIAL_ENV: 'LEDGER_TEST_MODEL_KEY',
     LEDGER_TEST_MODEL_KEY: 'synthetic-loopback-secret',
+    LEDGER_EDITORIAL_MODEL_SETTINGS: '',
   };
-  const startWorker = () => launch(cfg.workerBin, [], workerEnv);
+  const startWorker = (extraEnv = {}) => launch(cfg.workerBin, [], { ...workerEnv, ...extraEnv });
   worker = startWorker();
   const settledEmpty = await waitUntil(async () => {
     if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
@@ -560,6 +565,99 @@ async function managedMain() {
   } finally { await anon.close(); }
   const saved = JSON.parse(fs.readFileSync(path.join(cfg.sandbox, 'model-state', runId, 'result.json'), 'utf8'));
   assert(saved.documents.length === 6 && saved.documents.every((d) => edition.documents.some((p) => p.kind === d.kind && p.draft === d.text)), 'managed result.json readback mismatch');
+  const rawEvidence = Array.isArray(saved.evidence) ? saved.evidence : [];
+  const expectedEvidence = {
+    facts: [],
+    coverage: { total: 0, evidence: 0, noEvent: 0, recap: 0 },
+    omitted: 0,
+    truncated: false,
+  };
+  for (const window of rawEvidence) {
+    for (const row of window.coverage || []) {
+      expectedEvidence.coverage.total += 1;
+      if (row.status === 'evidence') expectedEvidence.coverage.evidence += 1;
+      else if (row.status === 'no_event') expectedEvidence.coverage.noEvent += 1;
+      else if (row.status === 'recap') expectedEvidence.coverage.recap += 1;
+      else throw new Error(`unexpected private fixture coverage ${JSON.stringify(row)}`);
+    }
+    for (const fact of window.facts || []) {
+      const cues = [];
+      for (const citation of fact.citations || []) {
+        if (!cues.includes(citation.cue)) cues.push(citation.cue);
+      }
+      expectedEvidence.facts.push({ text: String(fact.fact || '').trim().replace(/\s+/g, ' '), cues });
+    }
+  }
+  assert(
+    rawEvidence.length === 1 && expectedEvidence.facts.length === 2 &&
+    expectedEvidence.coverage.total === 2 && expectedEvidence.coverage.evidence === 2 &&
+    expectedEvidence.facts.every((fact) => fact.cues.length === 1),
+    `unexpected private fixture evidence ${JSON.stringify(expectedEvidence)}`,
+  );
+  deepEqual(edition.evidence, expectedEvidence, 'managed preview evidence did not match private fixture');
+  const rawEvidenceJson = JSON.stringify(rawEvidence);
+  assert(rawEvidenceJson.includes('"citations"') && rawEvidenceJson.includes('"quote"'), 'private fixture missing raw quote/citation guard');
+  for (const text of [first.text, await ed.textContent()]) {
+    assert(
+      !['"quote"', '"citations"', 'GM: The lantern', 'Player: I open', '00:10:00', '00:29:00', 'synthetic-loopback-secret']
+        .some((marker) => text.includes(marker)),
+      'managed preview or UI leaked raw source or secret',
+    );
+  }
+  const evidenceDetails = ed.locator('details.editorial-evidence');
+  assert((await evidenceDetails.count()) === 1, 'managed ready preview missing Verified evidence details');
+  const evidenceSummary = evidenceDetails.locator('summary');
+  assert((await evidenceSummary.textContent()).trim() === 'Verified evidence', 'managed evidence summary label mismatch');
+  assert(await evidenceDetails.evaluate((el) => el instanceof HTMLDetailsElement && !el.open), 'managed Verified evidence was not collapsed native details');
+  assert(!(await evidenceDetails.locator('ul li').first().isVisible()), 'managed Verified evidence facts visible while collapsed');
+  const evidenceText = (await evidenceDetails.textContent()).replace(/\s+/g, ' ').trim();
+  const expectedCoverageLine = `Coverage: ${expectedEvidence.coverage.total} cues — evidence ${expectedEvidence.coverage.evidence}, no event ${expectedEvidence.coverage.noEvent}, recap ${expectedEvidence.coverage.recap}.`;
+  assert(evidenceText.includes(expectedCoverageLine), `managed evidence coverage mismatch: ${evidenceText}`);
+  const evidenceFacts = (await evidenceDetails.locator('ul li').allTextContents()).map((text) => text.replace(/\s+/g, ' ').trim());
+  assert(evidenceFacts.length === expectedEvidence.facts.length, `managed evidence fact count=${evidenceFacts.length}`);
+  for (const [index, fact] of expectedEvidence.facts.entries()) {
+    assert(
+      evidenceFacts[index].includes(fact.text) && evidenceFacts[index].includes(`Cues: ${fact.cues.join(', ')}`),
+      `managed evidence fact ${index} mismatch: ${evidenceFacts[index]}`,
+    );
+  }
+  assert(!evidenceText.includes('Omitted ') && !evidenceText.includes('shortened'), 'managed fixture showed unexpected omission notice');
+  let evidenceRequests = 0;
+  const trackEvidenceRequests = () => { evidenceRequests += 1; };
+  const evidenceCalls = providerCallCount();
+  page.on('request', trackEvidenceRequests);
+  try {
+    await page.setViewportSize({ width: 320, height: 900 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'managed evidence viewport 320 horizontal overflow');
+    await evidenceSummary.focus(); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Tab');
+    assert(await evidenceSummary.evaluate((el) => el === document.activeElement && el.matches(':focus-visible')),
+      'managed evidence summary lacked keyboard focus');
+    await page.keyboard.press('Enter');
+    await waitUntil(() => evidenceDetails.evaluate((el) => el.open === true), 2000, 50, 'managed Verified evidence did not open with keyboard');
+    assert(await evidenceDetails.locator('ul li').first().isVisible(), 'managed evidence facts hidden at 320');
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'managed evidence open viewport 320 horizontal overflow');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await evidenceSummary.focus(); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Tab');
+    assert(await evidenceSummary.evaluate((el) => el === document.activeElement && el.matches(':focus-visible')),
+      'managed evidence desktop summary lacked keyboard focus');
+    assert(await evidenceDetails.evaluate((el) => el.open === true) && await evidenceDetails.locator('ul li').first().isVisible(),
+      'managed evidence desktop open state or facts hidden');
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'managed evidence viewport 1440 horizontal overflow');
+    await page.keyboard.press('Space');
+    await waitUntil(() => evidenceDetails.evaluate((el) => el.open === false), 2000, 50, 'managed Verified evidence did not close with keyboard');
+    await page.keyboard.press('Enter');
+    await waitUntil(() => evidenceDetails.evaluate((el) => el.open === true), 2000, 50, 'managed Verified evidence did not reopen with keyboard');
+    const stored = await page.evaluate(() => {
+      const values = [];
+      for (let i = 0; i < localStorage.length; i += 1) values.push(localStorage.getItem(localStorage.key(i)) || '');
+      for (let i = 0; i < sessionStorage.length; i += 1) values.push(sessionStorage.getItem(sessionStorage.key(i)) || '');
+      return values;
+    });
+    assert(!stored.some((value) => expectedEvidence.facts.some((fact) => value.includes(fact.text))), 'managed evidence retained in browser storage');
+    assert(evidenceRequests === 0, `opening Verified evidence issued ${evidenceRequests} requests`);
+    assert(providerCallCount() === evidenceCalls, 'opening Verified evidence called model provider');
+  } finally { page.off('request', trackEvidenceRequests); }
+  pass('managed Verified evidence native details opened by keyboard, matched private fixture coverage/facts/cues, fit 320/1440 without requests or storage retention');
   pass('managed preview no-store returned all six documents, rendered all variants, anonymous 401 no leak');
 
   const schedulePage = await ctx.newPage();
@@ -638,12 +736,97 @@ async function managedMain() {
   assert(afterRestartCalls() === callCount, 'restarted managed worker replayed model calls');
   pass('restarted managed worker returned identical preview without model replay');
 
+  const previewLogStart = server.getLog().length;
+  const previewNeedles = [...edition.documents.map((d) => d.draft), 'synthetic-loopback-secret', 'The lantern burned blue.', 'The lantern burns blue.', 'The player opens the iron door.', 'Beyond the Iron Door'];
+  const containsNeedle = (text, needle) => text.includes(needle) || text.includes(JSON.stringify(needle).slice(1, -1));
+  const assertPreviewDenial = (resp, text, status, error, label) => {
+    assert(resp.status() === status, `${label} status=${resp.status()}`);
+    assert((resp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), `${label} missing no-store`);
+    assert(text.trim() === JSON.stringify({ error }), `${label} body mismatch`);
+    assert(!previewNeedles.some((needle) => containsNeedle(text, needle)), `${label} leaked private bytes`);
+  };
+  const previewWorkerAuth = { Authorization: `Bearer ${process.env.LEDGER_WORKER_TOKEN}`, 'X-Ledger-Environment': process.env.LEDGER_ENV || tc.source.environment };
+  const mockPreview = async (apiContext, label, revoke) => {
+    psql(`update worker set last_seen = clock_timestamp() where id = 'fixture-worker'`);
+    const pending = apiContext.fetch(previewUrl, { failOnStatusCode: false });
+    const claim = await waitUntil(async () => {
+      const r = await fetch(`${cfg.origin}/api/worker/v1/editorial/preview/claim`, { method: 'POST', headers: previewWorkerAuth });
+      const text = await r.text();
+      if (r.status === 200) return JSON.parse(text);
+      if (r.status !== 204 || text !== '') throw fatal(`${label} claim status=${r.status}`);
+      return null;
+    }, 2500, 25, `${label} preview request was not claimable`);
+    assert(/^[0-9a-f]{64}$/.test(claim?.id || '') && claim?.runId === runId, `${label} claim=${JSON.stringify(claim)}`);
+    await revoke();
+    const reply = await fetch(`${cfg.origin}/api/worker/v1/editorial/preview/${claim.id}`, {
+      method: 'POST', headers: { ...previewWorkerAuth, 'Content-Type': 'application/json' }, body: JSON.stringify({ edition }),
+    });
+    assert(reply.status === 204, `${label} settle status=${reply.status}`);
+    const resp = await pending;
+    return { resp, text: await resp.text() };
+  };
+
+  await stop(worker);
+  psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
+  const offlinePreview = await ctx.request.fetch(previewUrl, { failOnStatusCode: false });
+  assertPreviewDenial(offlinePreview, await offlinePreview.text(), 503, 'preview_unavailable', 'managed offline preview');
+  pass('managed offline preview 503 preview_unavailable exact no-store no private bytes');
+
+  try {
+    const roleDenied = await mockPreview(ctx.request, 'managed role-revoked preview', () => {
+      psql(`delete from operator_grant where account_id = 'fixture-operator'`);
+    });
+    assertPreviewDenial(roleDenied.resp, roleDenied.text, 403, 'forbidden', 'managed role-revoked preview');
+  } finally {
+    psql(`insert into operator_grant (account_id) values ('fixture-operator') on conflict (account_id) do nothing`);
+  }
+  assert(psql(`select count(*) from operator_grant where account_id = 'fixture-operator'`) === '1', 'managed role fixture grant not restored');
+  pass('managed role revoked after claim denied exact 403 forbidden no-store no private bytes; grant restored');
+
+  const sessionCtx = await browser.newContext();
+  try {
+    const sessionPage = await sessionCtx.newPage();
+    await sessionPage.goto(`${cfg.origin}/auth/login`, { waitUntil: 'domcontentloaded' });
+    await sessionPage.getByRole('button', { name: 'Continue as operator' }).click();
+    await sessionPage.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+    await sessionPage.close();
+    const sessionToken = (await sessionCtx.cookies()).find((c) => c.name === 'ledger_session')?.value;
+    assert(sessionToken, 'managed session-revoked fixture missing session cookie');
+    const sessionDenied = await mockPreview(sessionCtx.request, 'managed session-revoked preview', () => {
+      psql(`delete from login_session where token_hash = ${q(sha256(sessionToken))}`);
+    });
+    assertPreviewDenial(sessionDenied.resp, sessionDenied.text, 401, 'unauthorized', 'managed session-revoked preview');
+  } finally {
+    await sessionCtx.close();
+  }
+  pass('managed session revoked after claim denied exact 401 unauthorized no-store no private bytes');
+
+  psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
+  const liveCalls = providerCallCount();
+  worker = startWorker();
+  await waitUntil(() => {
+    if (worker.exitCode !== null) throw fatal(`live managed worker exited: ${worker.getLog()}`);
+    return psql(`select last_seen > clock_timestamp() - interval '8 seconds' from worker where id = 'fixture-worker'`) === 't';
+  }, 10000, 100, 'managed live worker heartbeat');
+  assert(providerCallCount() === liveCalls, 'managed live preview setup called model provider');
+  await ed.getByRole('button', { name: 'Hide private recap' }).click();
+  const control = await show();
+  await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
+  assert(control.text === first.text, 'managed live preview control changed edition');
+  assert(providerCallCount() === liveCalls, 'managed live preview control called model provider');
+  pass('managed restored authority and real worker served live no-store preview control');
+  const previewLog = server.getLog().slice(previewLogStart);
+  assert(!previewNeedles.some((needle) => containsNeedle(previewLog, needle)), 'preview sequence leaked private draft or secret bytes to server log');
+  pass('preview sequence server log contained no private draft or secret bytes');
+
   const snap = () => ({ vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) });
   assert(JSON.stringify(snap()) === JSON.stringify(immutableBefore), 'managed vault/inbox changed before conflict checks');
 
   await page.bringToFront();
   const editBaseline = snap();
   const callsBeforeEdit = afterRestartCalls();
+  const editServerLogStart = server.getLog().length;
+  const editWorkerLogStart = worker.getLog().length;
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
   await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
@@ -651,28 +834,91 @@ async function managedMain() {
   await ed.getByRole('heading', { name: 'Private recap draft' }).waitFor({ timeout: 10000 });
   const oldEdition = JSON.parse(beforeEdit.text);
   const oldFull = oldEdition.documents?.find((d) => d.kind === 'full');
-  assert(Number.isInteger(oldFull?.revision) && oldFull.revision > 0 && typeof oldFull.draft === 'string', `edit old full doc=${JSON.stringify(oldFull)}`);
+  assert(Number.isInteger(oldFull?.revision) && oldFull.revision > 0 && typeof oldFull.draft === 'string', `edit old full revision/state=${oldFull?.revision}/${oldFull?.state}`);
   const oldRevision = oldFull.revision;
+  const editCampaignRevision = Number(psql(`select revision from campaign where id = ${q(campaignId)}`));
   const replacement = 'The lantern burns blue.\n\nThe iron door opened quietly.';
   await ed.getByRole('button', { name: 'Edit draft' }).click();
   const draftInput = ed.getByLabel('Draft text');
   await draftInput.waitFor({ timeout: 10000 });
   await draftInput.fill(replacement);
-  const editPost = page.waitForResponse((r) => r.url() === `${cfg.origin}${eq}/edit` && r.request().method() === 'POST');
+  const editPostUrl = `${cfg.origin}${eq}/edit`;
+  const editStatusPrefix = `${editPostUrl}/`;
+  let browserEditPosts = 0;
+  let editRoutePosts = 0;
+  let editForwarded = 0;
+  let editForwardStatus = 0;
+  let editActionId = '';
+  let editPostBody = null;
+  let editPostHeaders = null;
+  const editStatusUrls = [];
+  let settleEditForward;
+  const editForwardDone = new Promise((resolve) => { settleEditForward = resolve; });
+  const trackEditRequest = (request) => {
+    if (request.method() === 'POST' && request.url() === editPostUrl) browserEditPosts += 1;
+    if (request.method() === 'GET' && request.url().startsWith(editStatusPrefix)) editStatusUrls.push(request.url());
+  };
+  const editPostMatcher = (url) => url.href === editPostUrl;
+  const interceptEditPost = async (route) => {
+    const request = route.request();
+    if (request.method() !== 'POST') return route.continue();
+    editRoutePosts += 1;
+    try {
+      editPostBody = request.postDataJSON();
+    } catch {
+      editPostBody = null;
+    }
+    editPostHeaders = request.headers();
+    if (typeof editPostBody?.id === 'string') editActionId = editPostBody.id;
+    try {
+      if (editForwarded === 0) {
+        editForwarded += 1;
+        const forwarded = await route.fetch();
+        editForwardStatus = forwarded.status();
+      }
+    } catch {
+      editForwardStatus = 0;
+    } finally {
+      await route.abort();
+      settleEditForward();
+    }
+  };
+  page.on('request', trackEditRequest);
+  await page.route(editPostMatcher, interceptEditPost);
+  const editStatusResp = page.waitForResponse((r) => r.request().method() === 'GET' && r.url().startsWith(editStatusPrefix));
   const editPreview = page.waitForResponse((r) => r.url() === previewUrl && r.request().method() === 'GET');
   await ed.getByRole('button', { name: 'Save and review' }).click();
-  const editResp = await editPost;
-  assert(editResp.status() === 202, `edit request status=${editResp.status()}`);
+  await editForwardDone;
+  assert(editForwarded === 1 && editForwardStatus === 202, `edit POST forward status=${editForwardStatus} forwarded=${editForwarded}`);
   const updatedResp = await editPreview;
+  const statusResp = await editStatusResp;
+  await page.unroute(editPostMatcher, interceptEditPost);
+  page.off('request', trackEditRequest);
+  assert(browserEditPosts === 1 && editRoutePosts === 1, `edit POST count browser=${browserEditPosts} route=${editRoutePosts}`);
+  assert(/^[0-9a-f]{64}$/.test(editActionId || ''), 'edit action id missing or invalid');
+  assert(statusResp.url() === `${editPostUrl}/${editActionId}` && editStatusUrls.length > 0 &&
+    editStatusUrls.every((url) => url === `${editPostUrl}/${editActionId}`),
+    `edit status readback URL mismatch (${editStatusUrls.length} GETs)`);
+  assert(statusResp.status() === 200, `edit status readback status=${statusResp.status()}`);
+  assert((statusResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'edit status readback missing no-store');
+  assert(editPostHeaders?.['if-match'] === `"${editCampaignRevision}"`, 'edit POST did not use current campaign revision');
+  assert(editPostBody?.kind === 'full' && editPostBody?.revision === oldRevision && editPostBody?.replacement === replacement, 'edit POST body mismatch');
   assert(updatedResp.status() === 200, `edited preview status=${updatedResp.status()}`);
   assert((updatedResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'edited preview missing no-store');
   const updatedText = await updatedResp.text();
   const updatedEdition = JSON.parse(updatedText);
   const newFull = updatedEdition.documents?.find((d) => d.kind === 'full');
-  assert(newFull?.revision === oldRevision + 1 && newFull.draft === replacement, `edited full doc=${JSON.stringify(newFull)}`);
-  assert(newFull.review?.verdict === 'clean' && newFull.state === 'accepted', `edited review=${JSON.stringify(newFull)}`);
+  assert(newFull?.revision === oldRevision + 1 && newFull.draft === replacement, `edited full revision=${newFull?.revision} draftMatch=${newFull?.draft === replacement}`);
+  assert(newFull.review?.verdict === 'clean' && newFull.state === 'accepted', `edited review=${JSON.stringify(newFull?.review)} state=${newFull?.state}`);
   await ed.getByText(`Private draft updated and independently reviewed (revision ${oldRevision + 1}). No publication occurred.`).waitFor({ timeout: 10000 });
+  assert((await draftInput.count()) === 0, 'edit form stayed open after accepted readback');
   await page.waitForFunction((text) => document.querySelector('.editorial-draft')?.textContent === text, replacement);
+  assert(!(await page.evaluate((text) => {
+    const values = [];
+    for (let i = 0; i < localStorage.length; i += 1) values.push(localStorage.getItem(localStorage.key(i)) || '');
+    for (let i = 0; i < sessionStorage.length; i += 1) values.push(sessionStorage.getItem(sessionStorage.key(i)) || '');
+    return values.some((value) => value.includes(text));
+  }, replacement)), 'edited draft persisted in browser storage');
   const editCalls = providerCalls().slice(callsBeforeEdit);
   assert(editCalls.length === 1 && editCalls[0].version.startsWith('review') && editCalls[0].model === 'astra' && editCalls[0].effort === 'high', `edit provider calls=${JSON.stringify(editCalls)}`);
   const sameRun = await api(ctx, eq);
@@ -685,7 +931,10 @@ async function managedMain() {
   assert(reopened.text === updatedText, 'reopened edited preview differed');
   assert(afterRestartCalls() === callsBeforeEdit + 1, 'reopening edited preview replayed model calls');
   assert(JSON.stringify(snap()) === JSON.stringify(editBaseline), 'reopening edited preview changed managed vault or inbox');
-  pass(`managed browser edit reviewed one provider call, advanced full revision ${oldRevision}->${oldRevision + 1} no-store on same run, and reopened same preview without source changes`);
+  const editNeedles = [...oldEdition.documents.map((d) => d.draft), replacement, 'synthetic-loopback-secret'];
+  const editLogs = `${server.getLog().slice(editServerLogStart)}\n${worker.getLog().slice(editWorkerLogStart)}`;
+  assert(!editNeedles.some((needle) => containsNeedle(editLogs, needle)), 'edit sequence leaked private draft or secret bytes to server or worker logs');
+  pass(`managed browser edit lost POST response and read back action via GET, reviewed one provider call, advanced full revision ${oldRevision}->${oldRevision + 1} no-store on same run, and reopened same preview without source changes`);
 
   psql(`update slot set start_at = case id
     when ${q(slotTwo)} then '2026-01-02T18:50:00Z'::timestamptz
@@ -1121,6 +1370,433 @@ async function managedMain() {
   deepEqual(snap(), safeBaseline, 'safe run changed managed vault or inbox');
   await safePage.close();
   pass('managed browser safe Stop and Resume preserved checkpoint, receipts, source, baseline calls/routes, and served no-store six-document preview without publication');
+
+  {
+  const effortBaseline = snap();
+  const callsBeforeEffort = providerCallCount();
+  const modelsPath = path.join(cfg.sandbox, modelsRel);
+  const parseModelsToml = (file) => {
+    const script =
+      'import json, sys, tomllib\n' +
+      'with open(sys.argv[1], "rb") as f:\n' +
+      '    print(json.dumps(tomllib.load(f), sort_keys=True))\n';
+    const out = spawnSync('python3', ['-c', script, file], { encoding: 'utf8' });
+    assert(out.status === 0, `models config parse failed: ${out.stderr}`);
+    return JSON.parse(out.stdout);
+  };
+  const stripEmptyConfig = (value) => {
+    if (Array.isArray(value)) return value.map(stripEmptyConfig);
+    if (value && typeof value === 'object') {
+      const out = {};
+      for (const [key, item] of Object.entries(value)) {
+        const next = stripEmptyConfig(item);
+        if (next && typeof next === 'object' && !Array.isArray(next) && Object.keys(next).length === 0) continue;
+        out[key] = next;
+      }
+      return out;
+    }
+    return value;
+  };
+  const assertViewShape = (view, editable, label) => {
+    const top = ['analysisReview', 'creativeDrafting', 'revision', 'writing'];
+    if (editable === true) top.push('editable');
+    deepEqual(Object.keys(view || {}).sort(), top.sort(), `${label} view keys=${JSON.stringify(Object.keys(view || {}).sort())}`);
+    if (editable === true) assert(view.editable === true, `${label} editable=${view.editable}`);
+    else assert(!Object.prototype.hasOwnProperty.call(view || {}, 'editable'), `${label} exposed editable=${view?.editable}`);
+    deepEqual(Object.keys(view?.writing || {}).sort(), ['model', 'reasoningEffort'], `${label} writing keys`);
+    deepEqual(Object.keys(view?.analysisReview || {}).sort(), ['model', 'reasoningEffort'], `${label} analysisReview keys`);
+    deepEqual(Object.keys(view?.creativeDrafting || {}).sort(), ['reasoningEffort', 'temperature'], `${label} creativeDrafting keys`);
+    assert(/^[0-9a-f]{64}$/.test(view?.revision || ''), `${label} revision=${view?.revision}`);
+  };
+  const assertNoModelSecrets = (text, label) => {
+    assert(
+      !text.includes(endpoint) &&
+        !text.includes('chat/completions') &&
+        !text.includes(modelsRel) &&
+        !text.includes('synthetic-loopback-secret') &&
+        !text.includes('LEDGER_TEST_MODEL_KEY') &&
+        !text.includes('credential_env') &&
+        !text.includes('credential_file'),
+      `${label} leaked endpoint, path, or credential field`,
+    );
+  };
+  const assertEffortFit = async (routed, label) => {
+    const result = await routed.evaluate((el) => {
+      const viewportWidth = window.innerWidth;
+      const nodes = [el, ...el.querySelectorAll('*')];
+      for (const node of nodes) {
+        if (node.closest('option')) continue;
+        for (const rect of [...node.getClientRects()]) {
+          if (rect.width > 0 && (rect.left < -0.5 || rect.right > viewportWidth + 0.5)) {
+            return {
+              ok: false,
+              node: node.tagName,
+              cls: String(node.className || ''),
+              left: rect.left,
+              right: rect.right,
+              viewportWidth,
+            };
+          }
+        }
+      }
+      const section = el.getBoundingClientRect();
+      return {
+        ok:
+          document.documentElement.scrollWidth <= document.documentElement.clientWidth &&
+          section.left >= -0.5 &&
+          section.right <= viewportWidth + 0.5 &&
+          el.scrollWidth <= el.clientWidth + 1,
+        docWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        sectionLeft: section.left,
+        sectionRight: section.right,
+        sectionScroll: el.scrollWidth,
+        sectionClient: el.clientWidth,
+        viewportWidth,
+      };
+    });
+    assert(result.ok, `${label} CSS fit failed: ${JSON.stringify(result)}`);
+  };
+  const assertVisibleKeyboardFocus = async (locator, label) => {
+    await locator.evaluate((el) => el.focus());
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    assert(
+      await locator.evaluate(
+        (el) =>
+          el === document.activeElement &&
+          el.matches(':focus-visible') &&
+          getComputedStyle(el).outlineStyle !== 'none' &&
+          parseFloat(getComputedStyle(el).outlineWidth) > 0,
+      ),
+      `${label} lacked visible keyboard focus`,
+    );
+  };
+
+  await page.bringToFront();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  const [preOptResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${modelViewPath}` && r.request().method() === 'GET'),
+    ed.getByRole('button', { name: 'Show approved model routing' }).click(),
+  ]);
+  assert(preOptResp.status() === 200, `pre-opt model routing status=${preOptResp.status()}`);
+  assert((preOptResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'pre-opt model routing missing no-store');
+  const preOptText = await preOptResp.text();
+  assertNoModelSecrets(preOptText, 'pre-opt model routing');
+  const preOptView = JSON.parse(preOptText);
+  assertViewShape(preOptView, null, 'pre-opt model routing');
+  assert(
+    preOptView.writing.reasoningEffort === 'high' &&
+      preOptView.analysisReview.reasoningEffort === 'high' &&
+      preOptView.creativeDrafting.reasoningEffort === '' &&
+      preOptView.creativeDrafting.temperature === 0.8,
+    `pre-opt model routing view=${preOptText}`,
+  );
+  let routed = ed.locator('section.editorial-preview').filter({ hasText: 'Approved model routing' });
+  await routed.getByRole('heading', { name: 'Approved model routing' }).waitFor({ timeout: 10000 });
+  await routed.getByText('Read-only routing from the assigned worker.', { exact: false }).waitFor({ timeout: 10000 });
+  assert(
+    (await routed.locator('select').count()) === 0 &&
+      (await routed.locator('input').count()) === 0 &&
+      (await routed.getByRole('button', { name: 'Apply effort changes' }).count()) === 0,
+    'pre-opt model routing exposed edit controls',
+  );
+  await stop(worker);
+  psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
+  worker = startWorker({ LEDGER_EDITORIAL_MODEL_SETTINGS: '1' });
+  await waitUntil(
+    () => {
+      if (worker.exitCode !== null) throw fatal(`opted-in worker exited: ${worker.getLog()}`);
+      return psql(`select last_seen > clock_timestamp() - interval '8 seconds' from worker where id = 'fixture-worker'`) === 't';
+    },
+    10000,
+    100,
+    'opted-in managed worker heartbeat',
+  );
+  assert(providerCallCount() === callsBeforeEffort, 'pre-opt model routing called model provider');
+  pass('model routing stayed read-only without edit controls before opt-in; opted-in real worker heartbeat did not call model provider');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  const modelsBeforeRaw = fs.readFileSync(modelsPath);
+  const modelsBefore = parseModelsToml(modelsPath);
+  const beforeStat = fs.lstatSync(modelsPath);
+  assert(
+    modelsBefore.models?.writing?.reasoning_effort === 'high' &&
+      modelsBefore.models?.analysis_review?.reasoning_effort === 'high' &&
+      modelsBefore.writer === undefined &&
+      modelsBefore.reviewer === undefined &&
+      (modelsBefore.creative_drafting?.reasoning_effort ?? '') === '',
+    `unexpected initial model config: ${JSON.stringify(modelsBefore)}`,
+  );
+  const [optInResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${modelViewPath}` && r.request().method() === 'GET'),
+    ed.getByRole('button', { name: 'Show approved model routing' }).click(),
+  ]);
+  assert(optInResp.status() === 200, `opt-in model routing status=${optInResp.status()}`);
+  assert((optInResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'opt-in model routing missing no-store');
+  const optInText = await optInResp.text();
+  assertNoModelSecrets(optInText, 'opt-in model routing');
+  const initialView = JSON.parse(optInText);
+  assertViewShape(initialView, true, 'opt-in model routing');
+  assert(
+    initialView.writing.model === 'sol' &&
+      initialView.writing.reasoningEffort === 'high' &&
+      initialView.analysisReview.model === 'astra' &&
+      initialView.analysisReview.reasoningEffort === 'high' &&
+      initialView.creativeDrafting.reasoningEffort === '' &&
+      initialView.creativeDrafting.temperature === 0.8,
+    `opt-in model routing view=${optInText}`,
+  );
+  assert(initialView.revision === sha256(modelsBeforeRaw), 'opt-in model routing revision did not match current config bytes');
+  routed = ed.locator('section.editorial-preview').filter({ hasText: 'Approved model routing' });
+  await routed.getByRole('heading', { name: 'Approved model routing' }).waitFor({ timeout: 10000 });
+  const writingSelect = routed.getByLabel('Writing reasoning effort', { exact: true });
+  const analysisSelect = routed.getByLabel('Analysis & review reasoning effort', { exact: true });
+  const creativeSelect = routed.getByLabel('Creative drafting reasoning effort', { exact: true });
+  await writingSelect.waitFor({ timeout: 10000 });
+  assert(
+    (await routed.locator('select').count()) === 3 && (await routed.locator('input').count()) === 0,
+    'opt-in model routing exposed unexpected endpoint or credential fields',
+  );
+  assert(
+    (await writingSelect.inputValue()) === 'high' &&
+      (await analysisSelect.inputValue()) === 'high' &&
+      (await creativeSelect.inputValue()) === '',
+    'opt-in model routing select presets did not match current view',
+  );
+  const applyButton = routed.getByRole('button', { name: 'Apply effort changes' });
+  assert(await applyButton.isDisabled(), 'Apply effort changes enabled before selection change');
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await assertEffortFit(routed, `opt-in model routing ${width}px`);
+    await assertVisibleKeyboardFocus(writingSelect, `opt-in model routing ${width}px writing select`);
+  }
+
+  await writingSelect.selectOption('low');
+  await analysisSelect.selectOption('medium');
+  await creativeSelect.selectOption('high');
+  await waitUntil(() => applyButton.isEnabled(), 5000, 50, 'Apply effort changes did not enable after changing presets');
+  await applyButton.click();
+  await routed.locator('.confirm-box').waitFor({ state: 'visible', timeout: 5000 });
+  const confirmButton = routed.getByRole('button', { name: 'Confirm apply globally' });
+  await confirmButton.waitFor({ timeout: 5000 });
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await assertEffortFit(routed, `model effort confirmation ${width}px`);
+    await assertVisibleKeyboardFocus(confirmButton, `model effort confirmation ${width}px confirm button`);
+  }
+  const expectedChange = {
+    revision: initialView.revision,
+    writingEffort: 'low',
+    analysisReviewEffort: 'medium',
+    creativeEffort: 'high',
+  };
+  const [putResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${modelViewPath}` && r.request().method() === 'PUT'),
+    confirmButton.click(),
+  ]);
+  assert(putResp.status() === 200, `model effort PUT status=${putResp.status()}`);
+  assert((putResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'model effort PUT missing no-store');
+  const putReq = putResp.request();
+  const putBody = putReq.postDataJSON();
+  deepEqual(putBody, expectedChange, `model effort PUT body=${JSON.stringify(putBody)}`);
+  assert((putReq.headers()['x-csrf-token'] || '') === csrf, 'model effort PUT omitted operator CSRF');
+  const updatedText = await putResp.text();
+  assertNoModelSecrets(updatedText, 'model effort PUT');
+  const updatedView = JSON.parse(updatedText);
+  assertViewShape(updatedView, true, 'model effort PUT');
+  assert(
+    updatedView.revision !== initialView.revision &&
+      updatedView.writing.model === 'sol' &&
+      updatedView.writing.reasoningEffort === 'low' &&
+      updatedView.analysisReview.model === 'astra' &&
+      updatedView.analysisReview.reasoningEffort === 'medium' &&
+      updatedView.creativeDrafting.reasoningEffort === 'high' &&
+      updatedView.creativeDrafting.temperature === 0.8,
+    `model effort PUT view=${updatedText}`,
+  );
+  await routed
+    .getByText('Model reasoning effort updated. It applies globally to future runs on the assigned worker. No work was queued.')
+    .waitFor({ timeout: 10000 });
+  assert(
+    (await writingSelect.inputValue()) === 'low' &&
+      (await analysisSelect.inputValue()) === 'medium' &&
+      (await creativeSelect.inputValue()) === 'high',
+    'model effort UI did not read back selected presets',
+  );
+  assert(await applyButton.isDisabled(), 'Apply effort changes stayed enabled after accepted readback');
+
+  const modelsAfterRaw = fs.readFileSync(modelsPath);
+  assert(updatedView.revision === sha256(modelsAfterRaw), 'model effort PUT revision did not match atomic config bytes');
+  const afterStat = fs.lstatSync(modelsPath);
+  assert(
+    afterStat.isFile() &&
+      !afterStat.isSymbolicLink() &&
+      afterStat.nlink === 1 &&
+      (afterStat.mode & 0o777) === 0o600 &&
+      afterStat.ino !== beforeStat.ino,
+    'model effort config was not atomically replaced owner-only single-link',
+  );
+  const leftoverTemps = fs.readdirSync(path.dirname(modelsPath)).filter((name) => name.startsWith('.models-settings-'));
+  assert(leftoverTemps.length === 0, `model effort left temporary config files: ${JSON.stringify(leftoverTemps)}`);
+  const modelsAfter = parseModelsToml(modelsPath);
+  const expectedConfig = JSON.parse(JSON.stringify(modelsBefore));
+  expectedConfig.models.writing.reasoning_effort = 'low';
+  expectedConfig.models.analysis_review.reasoning_effort = 'medium';
+  expectedConfig.creative_drafting = { ...(expectedConfig.creative_drafting || {}), reasoning_effort: 'high' };
+  deepEqual(
+    stripEmptyConfig(modelsAfter),
+    stripEmptyConfig(expectedConfig),
+    'model effort config changed unrelated fields or chosen presets',
+  );
+  assert(
+    modelsAfter.models.writing.connection === endpoint &&
+      modelsAfter.models.writing.model === 'sol' &&
+      modelsAfter.models.writing.reasoning_effort === 'low' &&
+      modelsAfter.models.writing.max_tokens === 16000 &&
+      modelsAfter.models.analysis_review.connection === endpoint &&
+      modelsAfter.models.analysis_review.model === 'astra' &&
+      modelsAfter.models.analysis_review.reasoning_effort === 'medium' &&
+      modelsAfter.models.analysis_review.max_tokens === 16000 &&
+      modelsAfter.writer === undefined &&
+      modelsAfter.reviewer === undefined &&
+      modelsAfter.timeout_seconds === 120 &&
+      modelsAfter.max_response_bytes === 1048576 &&
+      modelsAfter.max_rewrites === 2 &&
+      modelsAfter.whole_input_bytes === 400000 &&
+      modelsAfter.creative_drafting?.temperature === undefined,
+    'model effort config did not preserve surrounding settings',
+  );
+  assert(providerCallCount() === callsBeforeEffort, 'browser model effort PUT called model provider');
+  assert(JSON.stringify(snap()) === JSON.stringify(effortBaseline), 'browser model effort PUT changed managed vault or inbox');
+  pass(
+    'authorized browser opt-in model effort view fit 320/desktop with keyboard focus, select+confirm PUT updated chosen presets atomically without provider or source changes',
+  );
+
+  const staleResp = await ctx.request.fetch(`${cfg.origin}${modelViewPath}`, {
+    method: 'PUT',
+    failOnStatusCode: false,
+    headers: { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    data: JSON.stringify({ ...expectedChange, writingEffort: 'medium' }),
+  });
+  const staleBody = await staleResp.json();
+  assert(staleResp.status() === 409, `stale model effort status=${staleResp.status()}`);
+  deepEqual(staleBody, { error: 'conflict' }, 'stale model effort body shape mismatch');
+  assert((staleResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'stale model effort missing no-store');
+  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'stale model effort changed model config');
+
+  const missingCsrfResp = await ctx.request.fetch(`${cfg.origin}${modelViewPath}`, {
+    method: 'PUT',
+    failOnStatusCode: false,
+    headers: { Origin: cfg.origin, 'Content-Type': 'application/json' },
+    data: JSON.stringify({
+      revision: updatedView.revision,
+      writingEffort: 'medium',
+      analysisReviewEffort: 'low',
+      creativeEffort: '',
+    }),
+  });
+  const missingCsrfBody = await missingCsrfResp.json();
+  assert(missingCsrfResp.status() === 403, `missing CSRF model effort status=${missingCsrfResp.status()}`);
+  deepEqual(missingCsrfBody, { error: 'forbidden' }, 'missing CSRF model effort body shape mismatch');
+  assert(
+    (missingCsrfResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+    'missing CSRF model effort missing no-store',
+  );
+  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'missing CSRF model effort changed model config');
+
+  const effortPlayerCtx = await loginPlayer();
+  try {
+    const playerMe = await api(effortPlayerCtx, '/api/me');
+    assert(
+      playerMe.status === 200 && playerMe.body?.mode === 'player' && playerMe.body?.operator === false && playerMe.body?.csrf,
+      'player model effort session unavailable',
+    );
+    const playerGet = await effortPlayerCtx.request.fetch(`${cfg.origin}${modelViewPath}`, {
+      failOnStatusCode: false,
+    });
+    const playerGetBody = await playerGet.json();
+    assert(playerGet.status() === 403, `player model view GET status=${playerGet.status()}`);
+    deepEqual(playerGetBody, { error: 'forbidden' }, 'player model view GET body shape mismatch');
+    assert((playerGet.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'player model view GET missing no-store');
+    const playerPut = await effortPlayerCtx.request.fetch(`${cfg.origin}${modelViewPath}`, {
+      method: 'PUT',
+      failOnStatusCode: false,
+      headers: { Origin: cfg.origin, 'X-CSRF-Token': playerMe.body.csrf, 'Content-Type': 'application/json' },
+      data: JSON.stringify({
+        revision: updatedView.revision,
+        writingEffort: 'medium',
+        analysisReviewEffort: 'low',
+        creativeEffort: '',
+      }),
+    });
+    const playerPutBody = await playerPut.json();
+    assert(playerPut.status() === 403, `player model effort PUT status=${playerPut.status()}`);
+    deepEqual(playerPutBody, { error: 'forbidden' }, 'player model effort PUT body shape mismatch');
+    assert((playerPut.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'player model effort PUT missing no-store');
+  } finally {
+    await effortPlayerCtx.close();
+  }
+  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'denied model effort changed model config');
+  assert(providerCallCount() === callsBeforeEffort, 'denied model effort called model provider');
+  pass('stale old policy 409 conflict, missing CSRF 403, player GET/PUT 403 all no-store and unchanged without provider calls');
+
+  await stop(worker);
+  psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
+  worker = startWorker({ LEDGER_EDITORIAL_MODEL_SETTINGS: '1' });
+  await waitUntil(
+    () => {
+      if (worker.exitCode !== null) throw fatal(`restarted opted-in worker exited: ${worker.getLog()}`);
+      return psql(`select last_seen > clock_timestamp() - interval '8 seconds' from worker where id = 'fixture-worker'`) === 't';
+    },
+    10000,
+    100,
+    'restarted opted-in managed worker heartbeat',
+  );
+  await page.bringToFront();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
+  await ed.locator('.editorial-status').getByText('Ready', { exact: true }).waitFor({ timeout: 10000 });
+  const [freshResp] = await Promise.all([
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${modelViewPath}` && r.request().method() === 'GET'),
+    ed.getByRole('button', { name: 'Show approved model routing' }).click(),
+  ]);
+  assert(freshResp.status() === 200, `fresh restarted model routing status=${freshResp.status()}`);
+  assert((freshResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'fresh restarted model routing missing no-store');
+  const freshText = await freshResp.text();
+  assertNoModelSecrets(freshText, 'fresh restarted model routing');
+  const freshView = JSON.parse(freshText);
+  assertViewShape(freshView, true, 'fresh restarted model routing');
+  deepEqual(freshView, updatedView, 'fresh GET after worker restart did not return updated effort view');
+  const freshRouted = ed.locator('section.editorial-preview').filter({ hasText: 'Approved model routing' });
+  await freshRouted.getByRole('heading', { name: 'Approved model routing' }).waitFor({ timeout: 10000 });
+  assert(
+    (await freshRouted.getByLabel('Writing reasoning effort', { exact: true }).inputValue()) === 'low' &&
+      (await freshRouted.getByLabel('Analysis & review reasoning effort', { exact: true }).inputValue()) === 'medium' &&
+      (await freshRouted.getByLabel('Creative drafting reasoning effort', { exact: true }).inputValue()) === 'high',
+    'fresh restarted model routing UI did not show accepted presets',
+  );
+  assert(
+    await freshRouted.getByRole('button', { name: 'Apply effort changes' }).isDisabled(),
+    'fresh restarted model routing enabled unchanged apply',
+  );
+  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'fresh restarted model routing changed model config');
+  assert(providerCallCount() === callsBeforeEffort, 'fresh restarted model routing called model provider');
+  assert(JSON.stringify(snap()) === JSON.stringify(effortBaseline), 'model effort sequence changed managed vault or inbox');
+  assert(
+    fs.readdirSync(path.dirname(modelsPath)).every((name) => !name.startsWith('.models-settings-')),
+    'model effort sequence left temporary config file',
+  );
+  pass(
+    'fresh GET after opted-in worker restart returned same updated policy/presets no-store with no temp files, provider calls, or source changes',
+  );
+  }
 }
 
 try { await (process.env.LEDGER_CHECK_MANAGED === '1' ? managedMain() : modelMain()); } finally {

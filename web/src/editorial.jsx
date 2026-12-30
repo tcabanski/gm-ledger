@@ -107,6 +107,58 @@ function previewField(value, lower, upper) {
   return value[lower] !== undefined ? value[lower] : value[upper];
 }
 
+function normalizePreviewEvidence(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const coverage = value.coverage;
+  if (!coverage || typeof coverage !== 'object' || Array.isArray(coverage)) return null;
+  const { total, evidence, noEvent, recap } = coverage;
+  if (
+    ![total, evidence, noEvent, recap].every(
+      (count) => Number.isInteger(count) && count >= 0 && count <= 1_000_000,
+    ) ||
+    evidence + noEvent + recap !== total
+  ) {
+    return null;
+  }
+  if (!Array.isArray(value.facts) || value.facts.length > 12) return null;
+  const facts = [];
+  for (const fact of value.facts) {
+    if (!fact || typeof fact !== 'object' || Array.isArray(fact)) return null;
+    const { text, cues } = fact;
+    if (
+      typeof text !== 'string' ||
+      !text ||
+      text.trim() !== text ||
+      text.length > 512 ||
+      /[\u0000-\u001f\u007f-\u009f]/.test(text) ||
+      !Array.isArray(cues) ||
+      cues.length === 0 ||
+      cues.length > 16
+    ) {
+      return null;
+    }
+    const seen = new Set();
+    const normalizedCues = [];
+    for (const cue of cues) {
+      if (!Number.isInteger(cue) || cue <= 0 || cue > 1_000_000_000 || seen.has(cue)) return null;
+      seen.add(cue);
+      normalizedCues.push(cue);
+    }
+    facts.push({ text, cues: normalizedCues });
+  }
+  const { omitted, truncated } = value;
+  if (
+    !Number.isInteger(omitted) ||
+    omitted < 0 ||
+    omitted > 1_000_000 ||
+    typeof truncated !== 'boolean' ||
+    (omitted > 0 && !truncated)
+  ) {
+    return null;
+  }
+  return { facts, coverage: { total, evidence, noEvent, recap }, omitted, truncated };
+}
+
 function normalizePreview(data) {
   const invalid = () => {
     throw new EditorialError(502, 'invalid_preview');
@@ -146,7 +198,11 @@ function normalizePreview(data) {
       };
     });
     if (seen.size !== PREVIEW_KINDS.length) invalid();
-    return { legacy: false, documents: normalized };
+    return {
+      legacy: false,
+      documents: normalized,
+      evidence: normalizePreviewEvidence(previewField(edition, 'evidence', 'Evidence')),
+    };
   }
   const draft = previewField(edition, 'draft', 'Draft');
   if (typeof draft !== 'string' || !draft.trim()) invalid();
@@ -163,6 +219,7 @@ function normalizePreview(data) {
         review: normalizeReview(review),
       },
     ],
+    evidence: null,
   };
 }
 
@@ -931,6 +988,55 @@ export function EditorialPanel({
                     </ul>
                   )}
                   <div className="editorial-draft">{selectedDocument.draft}</div>
+                  {managed && !preview.legacy && preview.evidence && (
+                    <details className="editorial-evidence">
+                      <summary>Verified evidence</summary>
+                      <div
+                        className="editorial-evidence-body"
+                        style={{
+                          display: 'grid',
+                          gap: '0.5rem',
+                          minWidth: 0,
+                          marginTop: '0.6rem',
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
+                        <p className="hint" style={{ margin: 0 }}>
+                          Coverage: {preview.evidence.coverage.total} cues — evidence{' '}
+                          {preview.evidence.coverage.evidence}, no event{' '}
+                          {preview.evidence.coverage.noEvent}, recap{' '}
+                          {preview.evidence.coverage.recap}.
+                        </p>
+                        {preview.evidence.facts.length > 0 ? (
+                          <ul className="editorial-findings" aria-label="Verified evidence facts">
+                            {preview.evidence.facts.map((fact, index) => (
+                              <li key={index}>
+                                {fact.text}{' '}
+                                <span style={{ color: 'var(--text-muted)' }}>
+                                  Cues: {fact.cues.join(', ')}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="hint" style={{ margin: 0 }}>
+                            No verified fact text was included in this preview.
+                          </p>
+                        )}
+                        {(preview.evidence.truncated || preview.evidence.omitted > 0) && (
+                          <p className="hint" style={{ margin: 0 }}>
+                            {preview.evidence.omitted > 0
+                              ? `Omitted ${preview.evidence.omitted} ${
+                                  preview.evidence.omitted === 1
+                                    ? 'verified fact'
+                                    : 'verified facts'
+                                } from this preview.`
+                              : 'Some verified evidence was shortened for this preview.'}
+                          </p>
+                        )}
+                      </div>
+                    </details>
+                  )}
                   {managed && !preview.legacy && selectedDocument.kind && (
                     <EditorialEdit
                       key={`${base}:${selectedDocument.kind}`}
@@ -1002,7 +1108,7 @@ export function EditorialPanel({
                 {modelRoutingOpen ? 'Hide approved model routing' : 'Show approved model routing'}
               </button>
               {modelRoutingOpen && (
-                <EditorialModelView campaign={campaign} onUnauthorized={onUnauthorized} />
+                <EditorialModelView campaign={campaign} csrf={csrf} onUnauthorized={onUnauthorized} />
               )}
             </>
           )}

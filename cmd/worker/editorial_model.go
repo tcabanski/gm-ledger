@@ -684,7 +684,7 @@ func (w *worker) processModelEditorialClaim(ctx context.Context, setup *editoria
 		settle("model_rejected", false, nil)
 		return
 	}
-	edition, ok := projectModelEditorialEdition(claim.ID, result)
+	edition, ok := projectModelEditorialEdition(claim.ID, result, claim.Input.Recording != nil)
 	if !ok {
 		w.logger.Printf("editorial result rejected")
 		settle("model_rejected", false, nil)
@@ -729,7 +729,104 @@ func projectModelReview(doc chronicler.Document) (editorial.Review, bool) {
 	return review, true
 }
 
-func projectModelEditorialEdition(runID string, result chronicler.Result) (editorial.Edition, bool) {
+func boundPreviewEvidenceText(text string, limit int) (string, bool) {
+	if len(text) <= limit {
+		return text, false
+	}
+	text = text[:limit]
+	for !utf8.ValidString(text) {
+		text = text[:len(text)-1]
+	}
+	return strings.TrimRight(text, " "), true
+}
+
+func projectModelEvidence(raw json.RawMessage) (*editorial.PreviewEvidence, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, true
+	}
+	if len(raw) > editorial.PreviewJSONBytes {
+		return nil, false
+	}
+	var windows []chronicler.Evidence
+	if err := strictEditorialJSON(raw, &windows); err != nil {
+		return nil, false
+	}
+	if len(windows) == 0 {
+		return nil, true
+	}
+	summary := &editorial.PreviewEvidence{Facts: []editorial.PreviewEvidenceFact{}}
+	for _, window := range windows {
+		if window.Facts == nil || window.Coverage == nil {
+			return nil, false
+		}
+		for _, row := range window.Coverage {
+			if row.Cue <= 0 || row.Cue > editorial.MaxPreviewEvidenceCueID {
+				return nil, false
+			}
+			switch row.Status {
+			case "evidence":
+				summary.Coverage.Evidence++
+			case "no_event":
+				summary.Coverage.NoEvent++
+			case "recap":
+				summary.Coverage.Recap++
+			default:
+				return nil, false
+			}
+			summary.Coverage.Total++
+			if summary.Coverage.Total > editorial.MaxPreviewEvidenceCoverage {
+				return nil, false
+			}
+		}
+		for _, fact := range window.Facts {
+			text := strings.Join(strings.Fields(fact.Fact), " ")
+			if text == "" || strings.IndexFunc(text, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 ||
+				len(fact.Citations) == 0 {
+				return nil, false
+			}
+			cues := make([]int, 0, len(fact.Citations))
+			seen := make(map[int]bool, len(fact.Citations))
+			truncated := false
+			for _, citation := range fact.Citations {
+				if citation.Cue <= 0 || citation.Cue > editorial.MaxPreviewEvidenceCueID {
+					return nil, false
+				}
+				if seen[citation.Cue] {
+					continue
+				}
+				seen[citation.Cue] = true
+				if len(cues) >= editorial.MaxPreviewEvidenceCues {
+					truncated = true
+					continue
+				}
+				cues = append(cues, citation.Cue)
+			}
+			if len(summary.Facts) >= editorial.MaxPreviewEvidenceFacts {
+				summary.Omitted++
+				if summary.Omitted > editorial.MaxPreviewEvidenceOmitted {
+					return nil, false
+				}
+				summary.Truncated = true
+				continue
+			}
+			text, textTruncated := boundPreviewEvidenceText(text, editorial.MaxPreviewEvidenceTextBytes)
+			if text == "" {
+				return nil, false
+			}
+			if textTruncated || truncated {
+				summary.Truncated = true
+			}
+			summary.Facts = append(summary.Facts, editorial.PreviewEvidenceFact{Text: text, Cues: cues})
+		}
+	}
+	if !editorial.ValidPreviewEvidence(summary) {
+		return nil, false
+	}
+	return summary, true
+}
+
+func projectModelEditorialEdition(runID string, result chronicler.Result, includeEvidence bool) (editorial.Edition, bool) {
 	if result.RunID != runID || result.ModelRevision == "" || len(result.Documents) != 6 ||
 		(result.Status != "review" && result.Status != "held") {
 		return editorial.Edition{}, false
@@ -747,6 +844,19 @@ func projectModelEditorialEdition(runID string, result chronicler.Result) (edito
 	edition := editorial.Edition{Documents: documents}
 	if !validModelEditorialEdition(&edition) {
 		return editorial.Edition{}, false
+	}
+	if includeEvidence {
+		evidence, ok := projectModelEvidence(result.Evidence)
+		if !ok {
+			return editorial.Edition{}, false
+		}
+		if evidence != nil {
+			candidate := edition
+			candidate.Evidence = evidence
+			if validModelEditorialEdition(&candidate) {
+				edition = candidate
+			}
+		}
 	}
 	return edition, true
 }

@@ -8,10 +8,22 @@ import (
 	"unicode/utf8"
 )
 
-const ModelViewJSONBytes = 8 << 10
+const (
+	ModelViewJSONBytes         = 8 << 10
+	ModelViewStatusConflict    = "model_settings_conflict"
+	ModelViewStatusUnavailable = "model_settings_unavailable"
+)
+
+type ModelViewChange struct {
+	Revision             string `json:"revision"`
+	WritingEffort        string `json:"writingEffort"`
+	AnalysisReviewEffort string `json:"analysisReviewEffort"`
+	CreativeEffort       string `json:"creativeEffort"`
+}
 
 type ModelViewClaim struct {
-	ID string `json:"id"`
+	ID     string           `json:"id"`
+	Change *ModelViewChange `json:"change,omitempty"`
 }
 
 type ModelViewRole struct {
@@ -29,10 +41,22 @@ type ModelView struct {
 	Writing          ModelViewRole             `json:"writing"`
 	AnalysisReview   ModelViewRole             `json:"analysisReview"`
 	CreativeDrafting ModelViewCreativeDrafting `json:"creativeDrafting"`
+	Editable         *bool                     `json:"editable,omitempty"`
 }
 
 type ModelViewResult struct {
-	View *ModelView `json:"view"`
+	View   *ModelView `json:"view"`
+	Status string     `json:"status,omitempty"`
+}
+
+func (c *ModelViewChange) UnmarshalJSON(data []byte) error {
+	type plain ModelViewChange
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	*c = ModelViewChange(value)
+	return nil
 }
 
 func (v *ModelViewClaim) UnmarshalJSON(data []byte) error {
@@ -77,6 +101,21 @@ func validModelViewEffort(value string) bool {
 
 func validModelViewRole(role ModelViewRole) bool {
 	return validModelViewAlias(role.Model) && validModelViewEffort(role.ReasoningEffort)
+}
+
+func ValidModelViewChange(change *ModelViewChange) bool {
+	return change != nil && validManagedSHA256(change.Revision) &&
+		validModelViewEffort(change.WritingEffort) &&
+		validModelViewEffort(change.AnalysisReviewEffort) &&
+		validModelViewEffort(change.CreativeEffort)
+}
+
+func ValidModelViewStatus(status string) bool {
+	switch status {
+	case "", ModelViewStatusConflict, ModelViewStatusUnavailable:
+		return true
+	}
+	return false
 }
 
 func ValidModelView(view *ModelView) bool {

@@ -383,14 +383,19 @@ func TestManagedLibraryConfigRejectsUnsafeSources(t *testing.T) {
 
 func managedTestZip(t *testing.T, recordingID, guildID, channelID string, start time.Time, gmLine string) []byte {
 	t.Helper()
+	srt := "1\n00:10:00,000 --> 00:10:10,000\nGM: " + gmLine +
+		"\n\n2\n00:29:00,000 --> 00:29:10,000\nPlayer: The door stays open.\n"
+	return managedTestZipCaptions(t, recordingID, guildID, channelID, start, srt)
+}
+
+func managedTestZipCaptions(t *testing.T, recordingID, guildID, channelID string, start time.Time, srt string) []byte {
+	t.Helper()
 	info := "Recording ID: " + recordingID + "\n" +
 		"Guild: Test Guild (" + guildID + ")\n" +
 		"Channel: Table Channel (" + channelID + ")\n" +
 		"Requester: GM (" + managedTestGMID + ")\n" +
 		"Start Time: " + start.Format(time.RFC3339) + "\n" +
 		"Tracks:\nGM (" + managedTestGMID + ")\nPlayer (" + managedTestPlayerID + ")\n"
-	srt := "1\n00:10:00,000 --> 00:10:10,000\nGM: " + gmLine +
-		"\n\n2\n00:29:00,000 --> 00:29:10,000\nPlayer: The door stays open.\n"
 	var archive bytes.Buffer
 	zw := zip.NewWriter(&archive)
 	for _, entry := range []struct{ name, body string }{{"session/info.txt", info}, {"session/captions.srt", srt}} {
@@ -526,6 +531,52 @@ func TestManagedInboxDiscoveryReasons(t *testing.T) {
 		if err != nil || len(entries) != 0 {
 			t.Fatalf("mismatched recording was spooled: %v, %v", entries, err)
 		}
+	})
+
+	t.Run("wrong channel filtered", func(t *testing.T) {
+		w, dir := newManagedTestWorker(t)
+		cfg, inbox, _ := managedDiscoverySetup(t, w, dir)
+		data := managedTestZip(t, managedTestRecordingID, managedTestGuildID, "100000000000000099", managedTestStart, "Other channel.")
+		if err := os.WriteFile(filepath.Join(inbox, "other-channel.zip"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := w.discoverManagedRecordings(context.Background(), cfg, managedTestInput())
+		if !editorial.ValidScanResult(result) || result.Reason != "no_recording" || len(result.Candidates) != 0 {
+			t.Fatalf("scan result = %+v", result)
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, managedSpoolDir))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("wrong-channel recording was spooled: %v, %v", entries, err)
+		}
+	})
+
+	t.Run("equal timing candidates deterministic", func(t *testing.T) {
+		w, dir := newManagedTestWorker(t)
+		cfg, inbox, _ := managedDiscoverySetup(t, w, dir)
+		first := managedTestZip(t, "managed-recording-a", managedTestGuildID, managedTestChannelID, managedTestStart, "Alpha.")
+		second := managedTestZip(t, "managed-recording-b", managedTestGuildID, managedTestChannelID, managedTestStart, "Beta.")
+		if err := os.WriteFile(filepath.Join(inbox, "b.zip"), second, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(inbox, "a.zip"), first, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sumA := sha256.Sum256(first)
+		sumB := sha256.Sum256(second)
+		check := func(t *testing.T, result editorial.ScanResult) {
+			t.Helper()
+			if !editorial.ValidScanResult(result) || result.Reason != "" || len(result.Candidates) != 2 {
+				t.Fatalf("scan result = %+v", result)
+			}
+			if result.Candidates[0].Digest != hex.EncodeToString(sumA[:]) ||
+				result.Candidates[0].Identity != digest("managed-recording-a") ||
+				result.Candidates[1].Digest != hex.EncodeToString(sumB[:]) ||
+				result.Candidates[1].Identity != digest("managed-recording-b") {
+				t.Fatalf("candidate order = %+v", result.Candidates)
+			}
+		}
+		check(t, w.discoverManagedRecordings(context.Background(), cfg, managedTestInput()))
+		check(t, w.discoverManagedRecordings(context.Background(), cfg, managedTestInput()))
 	})
 
 	t.Run("corrupt source rejected", func(t *testing.T) {
@@ -787,6 +838,85 @@ func TestManagedClaimPreparationRequiresRecordedTrackMapping(t *testing.T) {
 	if err != nil || setup == nil || setup.Mapping["Player"] != "100000000000000099" {
 		t.Fatalf("recorded track mapping rejected: %+v, %v", setup, err)
 	}
+}
+
+func TestManagedClaimPreparationRejectsUnsafeBoundaries(t *testing.T) {
+	discover := func(t *testing.T, data []byte) (*worker, *managedEditorialSetup, editorial.RecordingCandidate) {
+		t.Helper()
+		w, dir := newManagedTestWorker(t)
+		cfg, inbox, _ := managedDiscoverySetup(t, w, dir)
+		if err := os.WriteFile(filepath.Join(inbox, "session.zip"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := w.discoverManagedRecordings(context.Background(), cfg, managedTestInput())
+		if !editorial.ValidScanResult(result) || len(result.Candidates) != 1 {
+			t.Fatalf("scan result = %+v", result)
+		}
+		return w, cfg, result.Candidates[0]
+	}
+	buildClaim := func(candidate editorial.RecordingCandidate) *editorial.Claim {
+		in := managedTestInput()
+		in.Mode = "model"
+		in.Campaign = "Test Campaign"
+		in.SlotID = "slot-one"
+		in.Timezone = "UTC"
+		in.Number = 1
+		in.GMID = managedTestGMID
+		in.Cast = []editorial.CastMember{
+			{Character: "GM", DiscordID: managedTestGMID, IsGM: true},
+			{Character: "Player", DiscordID: managedTestPlayerID},
+		}
+		in.Recording = &editorial.RecordingSelection{
+			Digest: candidate.Digest, Identity: candidate.Identity,
+			Mapping: map[string]string{"GM": managedTestGMID, "Player": managedTestPlayerID},
+		}
+		return &editorial.Claim{ID: strings.Repeat("d", 64), Attempt: 1, Input: in}
+	}
+	w, cfg, candidate := discover(t,
+		managedTestZip(t, managedTestRecordingID, managedTestGuildID, managedTestChannelID, managedTestStart, "Boundary check."))
+	if _, err := w.prepareManagedEditorialClaim(context.Background(), cfg, buildClaim(candidate)); err != nil {
+		t.Fatalf("baseline claim rejected: %v", err)
+	}
+
+	t.Run("wrong venue rejected", func(t *testing.T) {
+		claim := buildClaim(candidate)
+		claim.Input.RecordingChannelID = "100000000000000099"
+		if _, err := w.prepareManagedEditorialClaim(context.Background(), cfg, claim); err == nil {
+			t.Fatal("claim for wrong venue was accepted")
+		}
+	})
+	t.Run("missing GM rejected", func(t *testing.T) {
+		claim := buildClaim(candidate)
+		claim.Input.Cast[0].IsGM = false
+		if _, err := w.prepareManagedEditorialClaim(context.Background(), cfg, claim); err == nil {
+			t.Fatal("claim without GM was accepted")
+		}
+	})
+	t.Run("retired cast rejected", func(t *testing.T) {
+		claim := buildClaim(candidate)
+		claim.Input.Cast[1].DiscordID = "100000000000000099"
+		if _, err := w.prepareManagedEditorialClaim(context.Background(), cfg, claim); err == nil {
+			t.Fatal("claim mapping a retired account was accepted")
+		}
+	})
+	t.Run("stale cast conflicting mapping rejected", func(t *testing.T) {
+		claim := buildClaim(candidate)
+		claim.Input.Cast[1].DiscordID = "100000000000000099"
+		claim.Input.Recording.Mapping["Player"] = "100000000000000099"
+		if _, err := w.prepareManagedEditorialClaim(context.Background(), cfg, claim); err == nil {
+			t.Fatal("claim remapping a recorded track to a new active cast member was accepted")
+		}
+	})
+	t.Run("silent GM rejected", func(t *testing.T) {
+		silent := managedTestZipCaptions(t, managedTestRecordingID, managedTestGuildID, managedTestChannelID, managedTestStart,
+			"1\n00:29:00,000 --> 00:29:10,000\nPlayer: The door stays open.\n")
+		sw, scfg, scandidate := discover(t, silent)
+		claim := buildClaim(scandidate)
+		claim.Input.Recording.Mapping = map[string]string{"Player": managedTestPlayerID}
+		if _, err := sw.prepareManagedEditorialClaim(context.Background(), scfg, claim); err == nil {
+			t.Fatal("claim with silent GM was accepted")
+		}
+	})
 }
 
 func TestManagedClaimPreparationReusesModelSetup(t *testing.T) {

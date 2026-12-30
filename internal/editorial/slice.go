@@ -16,9 +16,15 @@ import (
 )
 
 const (
-	MaxDraftBytes          = 8 << 10
-	maxPreviewDraftBytes   = 48 << 10
-	maxPreviewFindingBytes = 8 << 10
+	MaxDraftBytes               = 8 << 10
+	maxPreviewDraftBytes        = 48 << 10
+	maxPreviewFindingBytes      = 8 << 10
+	MaxPreviewEvidenceFacts     = 12
+	MaxPreviewEvidenceTextBytes = 512
+	MaxPreviewEvidenceCues      = 16
+	MaxPreviewEvidenceCueID     = 1_000_000_000
+	MaxPreviewEvidenceCoverage  = 1_000_000
+	MaxPreviewEvidenceOmitted   = 1_000_000
 )
 
 type CastMember struct {
@@ -84,11 +90,111 @@ type PreviewDocument struct {
 	Review   Review `json:"review"`
 }
 
+type PreviewEvidenceFact struct {
+	Text string `json:"text"`
+	Cues []int  `json:"cues"`
+}
+
+type PreviewEvidenceCoverage struct {
+	Total    int `json:"total"`
+	Evidence int `json:"evidence"`
+	NoEvent  int `json:"noEvent"`
+	Recap    int `json:"recap"`
+}
+
+type PreviewEvidence struct {
+	Facts     []PreviewEvidenceFact   `json:"facts"`
+	Coverage  PreviewEvidenceCoverage `json:"coverage"`
+	Omitted   int                     `json:"omitted"`
+	Truncated bool                    `json:"truncated"`
+}
+
+func (fact *PreviewEvidenceFact) UnmarshalJSON(data []byte) error {
+	type plain PreviewEvidenceFact
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	*fact = PreviewEvidenceFact(value)
+	return nil
+}
+
+func (coverage *PreviewEvidenceCoverage) UnmarshalJSON(data []byte) error {
+	type plain PreviewEvidenceCoverage
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	*coverage = PreviewEvidenceCoverage(value)
+	return nil
+}
+
+func (evidence *PreviewEvidence) UnmarshalJSON(data []byte) error {
+	type plain PreviewEvidence
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	*evidence = PreviewEvidence(value)
+	return nil
+}
+
 type Edition struct {
 	Draft     string            `json:"draft"`
 	Review    Review            `json:"review"`
 	Revision  int               `json:"revision"`
 	Documents []PreviewDocument `json:"documents,omitempty"`
+	Evidence  *PreviewEvidence  `json:"evidence,omitempty"`
+}
+
+func (edition *Edition) UnmarshalJSON(data []byte) error {
+	type plain Edition
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	if value.Evidence != nil && len(value.Documents) == 0 {
+		return errors.New("invalid edition")
+	}
+	*edition = Edition(value)
+	return nil
+}
+
+func ValidPreviewEvidence(evidence *PreviewEvidence) bool {
+	if evidence == nil || evidence.Facts == nil || len(evidence.Facts) > MaxPreviewEvidenceFacts {
+		return false
+	}
+	if evidence.Omitted < 0 || evidence.Omitted > MaxPreviewEvidenceOmitted ||
+		evidence.Omitted > 0 && !evidence.Truncated {
+		return false
+	}
+	coverage := evidence.Coverage
+	if coverage.Total < 0 || coverage.Total > MaxPreviewEvidenceCoverage ||
+		coverage.Evidence < 0 || coverage.NoEvent < 0 || coverage.Recap < 0 ||
+		coverage.Evidence > MaxPreviewEvidenceCoverage ||
+		coverage.NoEvent > MaxPreviewEvidenceCoverage ||
+		coverage.Recap > MaxPreviewEvidenceCoverage ||
+		coverage.Evidence+coverage.NoEvent+coverage.Recap != coverage.Total {
+		return false
+	}
+	for _, fact := range evidence.Facts {
+		if fact.Text == "" || strings.TrimSpace(fact.Text) != fact.Text ||
+			!utf8.ValidString(fact.Text) || len(fact.Text) > MaxPreviewEvidenceTextBytes ||
+			strings.IndexFunc(fact.Text, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
+			return false
+		}
+		if fact.Cues == nil || len(fact.Cues) == 0 || len(fact.Cues) > MaxPreviewEvidenceCues {
+			return false
+		}
+		seen := make(map[int]bool, len(fact.Cues))
+		for _, cue := range fact.Cues {
+			if cue <= 0 || cue > MaxPreviewEvidenceCueID || seen[cue] {
+				return false
+			}
+			seen[cue] = true
+		}
+	}
+	return true
 }
 
 func ValidPreviewEdition(edition *Edition) bool {
@@ -96,7 +202,8 @@ func ValidPreviewEdition(edition *Edition) bool {
 		return false
 	}
 	if len(edition.Documents) == 0 {
-		return edition.Revision == 1 &&
+		return edition.Evidence == nil &&
+			edition.Revision == 1 &&
 			strings.TrimSpace(edition.Draft) != "" &&
 			utf8.ValidString(edition.Draft) &&
 			len(edition.Draft) <= MaxDraftBytes &&
@@ -106,6 +213,9 @@ func ValidPreviewEdition(edition *Edition) bool {
 	}
 	if edition.Draft != "" || edition.Revision != 0 ||
 		edition.Review.Verdict != "" || len(edition.Review.Findings) != 0 {
+		return false
+	}
+	if edition.Evidence != nil && !ValidPreviewEvidence(edition.Evidence) {
 		return false
 	}
 	if len(edition.Documents) != 6 {

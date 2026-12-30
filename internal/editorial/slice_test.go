@@ -392,3 +392,97 @@ func TestRunFailClosedOnReviewAndDraft(t *testing.T) {
 		t.Fatal("expected oversized draft rejection")
 	}
 }
+
+func TestPreviewEvidenceValidationAndCompatibility(t *testing.T) {
+	legacy := Edition{
+		Draft:    "Session recap\n[1] Aria: Hello.\n",
+		Review:   Review{Verdict: "clean", Findings: []ReviewFinding{}},
+		Revision: 1,
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"draft":"Session recap\n[1] Aria: Hello.\n","review":{"verdict":"clean","findings":[]},"revision":1}` {
+		t.Fatalf("legacy edition bytes changed: %s", raw)
+	}
+	if !ValidPreviewEdition(&legacy) {
+		t.Fatal("legacy edition rejected")
+	}
+	if err := json.Unmarshal([]byte(`{"draft":"x","review":{"verdict":"clean","findings":[]},"revision":1,"evidence":{"facts":[],"coverage":{"total":0,"evidence":0,"noEvent":0,"recap":0},"omitted":0,"truncated":false}}`), &legacy); err == nil {
+		t.Fatal("fake edition accepted evidence metadata")
+	}
+	legacyWithEvidence := Edition{
+		Draft:    legacy.Draft,
+		Review:   legacy.Review,
+		Revision: 1,
+		Evidence: &PreviewEvidence{Facts: []PreviewEvidenceFact{}, Coverage: PreviewEvidenceCoverage{}},
+	}
+	if ValidPreviewEdition(&legacyWithEvidence) {
+		t.Fatal("legacy edition with evidence accepted")
+	}
+
+	edition := Edition{
+		Documents: []PreviewDocument{},
+		Evidence: &PreviewEvidence{
+			Facts: []PreviewEvidenceFact{{Text: "Aria opened the lantern.", Cues: []int{1, 2}}},
+			Coverage: PreviewEvidenceCoverage{
+				Total: 3, Evidence: 2, NoEvent: 0, Recap: 1,
+			},
+		},
+	}
+	for _, kind := range []string{"full", "dramatic", "snarky", "limerick", "campaign so far", "teaser"} {
+		edition.Documents = append(edition.Documents, PreviewDocument{
+			Kind: kind, Draft: "Draft", State: "accepted", Revision: 1,
+			Review: Review{Verdict: "clean", Findings: []ReviewFinding{}},
+		})
+	}
+	if !ValidPreviewEdition(&edition) {
+		t.Fatal("valid evidence preview rejected")
+	}
+	encoded, err := json.Marshal(edition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"quote"`) || strings.Contains(string(encoded), `"citation"`) {
+		t.Fatalf("evidence preview leaked quote/citation: %s", encoded)
+	}
+
+	valid := *edition.Evidence
+	many := make([]PreviewEvidenceFact, MaxPreviewEvidenceFacts+1)
+	for i := range many {
+		many[i] = PreviewEvidenceFact{Text: "fact", Cues: []int{i + 1}}
+	}
+	tooManyCues := make([]int, MaxPreviewEvidenceCues+1)
+	for i := range tooManyCues {
+		tooManyCues[i] = i + 1
+	}
+	cases := []PreviewEvidence{valid, valid, valid, valid, valid, valid, valid, valid, valid, valid, valid, valid, valid}
+	cases[0].Facts = nil
+	cases[1].Coverage.Total = 4
+	cases[2].Coverage.NoEvent = -1
+	cases[3].Omitted = 1
+	cases[4].Facts = many
+	cases[5].Facts = []PreviewEvidenceFact{{Text: strings.Repeat("x", MaxPreviewEvidenceTextBytes+1), Cues: []int{1}}}
+	cases[6].Facts = []PreviewEvidenceFact{{Text: " bad", Cues: []int{1}}}
+	cases[7].Facts = []PreviewEvidenceFact{{Text: "bad\ncontrol", Cues: []int{1}}}
+	cases[8].Facts = []PreviewEvidenceFact{{Text: "fact", Cues: []int{0}}}
+	cases[9].Facts = []PreviewEvidenceFact{{Text: "fact", Cues: []int{MaxPreviewEvidenceCueID + 1}}}
+	cases[10].Facts = []PreviewEvidenceFact{{Text: "fact", Cues: []int{1, 1}}}
+	cases[11].Facts = []PreviewEvidenceFact{{Text: "fact", Cues: tooManyCues}}
+	cases[12].Facts = []PreviewEvidenceFact{{Text: "fact", Cues: []int{}}}
+	if ValidPreviewEvidence(nil) {
+		t.Fatal("nil evidence accepted")
+	}
+	for i := range cases {
+		if ValidPreviewEvidence(&cases[i]) {
+			t.Fatalf("invalid evidence %d accepted", i)
+		}
+	}
+	if err := json.Unmarshal([]byte(`{"facts":[],"coverage":{"total":0,"evidence":0,"noEvent":0,"recap":0},"omitted":0,"truncated":false,"facts":[]}`), &PreviewEvidence{}); err == nil {
+		t.Fatal("duplicate evidence fields accepted")
+	}
+	if err := json.Unmarshal([]byte(`{"facts":[],"coverage":{"total":0,"evidence":0,"noEvent":0,"recap":0},"omitted":0,"truncated":false,"notes":"x"}`), &PreviewEvidence{}); err == nil {
+		t.Fatal("unknown evidence field accepted")
+	}
+}

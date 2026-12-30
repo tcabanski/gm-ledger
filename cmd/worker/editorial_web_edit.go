@@ -333,7 +333,7 @@ func classifyEditorialWebEditResult(runID string, action editorial.EditAction, r
 	if doc.State != "accepted" && doc.State != "accepted with warnings" {
 		return "uncertain", nil
 	}
-	edition, ok := projectModelEditorialEdition(runID, result)
+	edition, ok := projectModelEditorialEdition(runID, result, true)
 	if !ok || !validModelEditorialEdition(&edition) {
 		return "uncertain", nil
 	}

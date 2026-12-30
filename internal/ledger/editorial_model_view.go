@@ -21,18 +21,42 @@ type editorialModelViewRelay struct {
 	requests map[string]*editorialModelViewRequest
 }
 
+type editorialModelViewActor struct {
+	sessionHash string
+	real        string
+	effective   string
+	mode        string
+}
+
+type editorialModelViewOutcome struct {
+	result editorial.ModelViewResult
+	err    error
+}
+
 type editorialModelViewRequest struct {
-	ID      string
-	result  chan *editorial.ModelView
-	claimed bool
-	settled bool
+	ID         string
+	result     chan editorialModelViewOutcome
+	Change     *editorial.ModelViewChange
+	CampaignID string
+	SlotID     string
+	Actor      editorialModelViewActor
+	claimed    bool
+	settled    bool
+}
+
+type editorialModelViewPending struct {
+	ID         string
+	Change     *editorial.ModelViewChange
+	CampaignID string
+	SlotID     string
+	Actor      editorialModelViewActor
 }
 
 func newEditorialModelViewRelay() *editorialModelViewRelay {
 	return &editorialModelViewRelay{requests: make(map[string]*editorialModelViewRequest)}
 }
 
-func (rel *editorialModelViewRelay) add() (*editorialModelViewRequest, bool) {
+func (rel *editorialModelViewRelay) addRequest(change *editorial.ModelViewChange, campaignID, slotID string, actor editorialModelViewActor) (*editorialModelViewRequest, bool) {
 	rel.mu.Lock()
 	defer rel.mu.Unlock()
 	if rel.requests == nil {
@@ -45,58 +69,142 @@ func (rel *editorialModelViewRelay) add() (*editorialModelViewRequest, bool) {
 	for rel.requests[requestID] != nil {
 		requestID = id()
 	}
+	var stored *editorial.ModelViewChange
+	if change != nil {
+		copy := *change
+		stored = &copy
+	}
 	request := &editorialModelViewRequest{
-		ID:     requestID,
-		result: make(chan *editorial.ModelView, 1),
+		ID:         requestID,
+		result:     make(chan editorialModelViewOutcome, 1),
+		Change:     stored,
+		CampaignID: campaignID,
+		SlotID:     slotID,
+		Actor:      actor,
 	}
 	rel.requests[requestID] = request
 	rel.pending = append(rel.pending, request)
 	return request, true
 }
 
+func (rel *editorialModelViewRelay) add() (*editorialModelViewRequest, bool) {
+	return rel.addRequest(nil, "", "", editorialModelViewActor{})
+}
+
+func (rel *editorialModelViewRelay) addChange(change editorial.ModelViewChange, campaignID, slotID string, actor editorialModelViewActor) (*editorialModelViewRequest, bool) {
+	return rel.addRequest(&change, campaignID, slotID, actor)
+}
+
 func (rel *editorialModelViewRelay) remove(requestID string) {
 	rel.mu.Lock()
 	defer rel.mu.Unlock()
-	if _, ok := rel.requests[requestID]; !ok {
+	request, ok := rel.requests[requestID]
+	if !ok {
 		return
 	}
 	delete(rel.requests, requestID)
-	for i, request := range rel.pending {
-		if request.ID == requestID {
+	for i, pending := range rel.pending {
+		if pending.ID == requestID {
 			rel.pending = append(rel.pending[:i], rel.pending[i+1:]...)
 			break
 		}
 	}
+	request.Change = nil
+	request.Actor = editorialModelViewActor{}
 }
 
-func (rel *editorialModelViewRelay) claim() (editorial.ModelViewClaim, bool) {
+func (rel *editorialModelViewRelay) peek() (editorialModelViewPending, bool) {
 	rel.mu.Lock()
 	defer rel.mu.Unlock()
-	for len(rel.pending) > 0 {
-		request := rel.pending[0]
-		rel.pending = rel.pending[1:]
-		if _, ok := rel.requests[request.ID]; !ok || request.claimed {
+	for _, request := range rel.pending {
+		if _, ok := rel.requests[request.ID]; !ok || request.claimed || request.settled {
 			continue
 		}
-		request.claimed = true
-		return editorial.ModelViewClaim{ID: request.ID}, true
+		pending := editorialModelViewPending{
+			ID:         request.ID,
+			CampaignID: request.CampaignID,
+			SlotID:     request.SlotID,
+			Actor:      request.Actor,
+		}
+		if request.Change != nil {
+			change := *request.Change
+			pending.Change = &change
+		}
+		return pending, true
 	}
-	return editorial.ModelViewClaim{}, false
+	return editorialModelViewPending{}, false
 }
 
-func (rel *editorialModelViewRelay) settle(requestID string, view *editorial.ModelView) (bool, bool) {
+func (rel *editorialModelViewRelay) commitClaim(requestID string) (editorial.ModelViewClaim, bool) {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	request, ok := rel.requests[requestID]
+	if !ok || request.claimed || request.settled {
+		return editorial.ModelViewClaim{}, false
+	}
+	index := -1
+	for i, pending := range rel.pending {
+		if pending.ID == requestID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return editorial.ModelViewClaim{}, false
+	}
+	rel.pending = append(rel.pending[:index], rel.pending[index+1:]...)
+	request.claimed = true
+	claim := editorial.ModelViewClaim{ID: request.ID}
+	if request.Change != nil {
+		change := *request.Change
+		claim.Change = &change
+		request.Change = nil
+	}
+	return claim, true
+}
+
+func (rel *editorialModelViewRelay) cancel(requestID string, err error) {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	request, ok := rel.requests[requestID]
+	if !ok || request.claimed || request.settled {
+		return
+	}
+	request.settled = true
+	request.Change = nil
+	for i, pending := range rel.pending {
+		if pending.ID == requestID {
+			rel.pending = append(rel.pending[:i], rel.pending[i+1:]...)
+			break
+		}
+	}
+	select {
+	case request.result <- editorialModelViewOutcome{err: err}:
+	default:
+	}
+}
+
+func validEditorialModelViewResult(result editorial.ModelViewResult) bool {
+	if result.View != nil {
+		return result.Status == "" && editorial.ValidModelView(result.View)
+	}
+	return editorial.ValidModelViewStatus(result.Status)
+}
+
+func (rel *editorialModelViewRelay) settle(requestID string, result editorial.ModelViewResult) (bool, bool) {
 	rel.mu.Lock()
 	defer rel.mu.Unlock()
 	request, ok := rel.requests[requestID]
 	if !ok || !request.claimed || request.settled {
 		return false, false
 	}
-	if view != nil && !editorial.ValidModelView(view) {
+	if !validEditorialModelViewResult(result) {
 		return false, true
 	}
 	select {
-	case request.result <- view:
+	case request.result <- editorialModelViewOutcome{result: result}:
 		request.settled = true
+		request.Change = nil
 		return true, false
 	default:
 		return false, false
@@ -107,6 +215,17 @@ func modelViewUnavailable() error {
 	return &apiError{status: http.StatusServiceUnavailable, code: "model_view_unavailable"}
 }
 
+func editorialModelViewOperator(actor sessionInfo) bool {
+	return actor.mode == "normal" && isScheduleAdmin(actor)
+}
+
+func editorialModelViewForActor(view editorial.ModelView, actor sessionInfo) editorial.ModelView {
+	if !editorialModelViewOperator(actor) {
+		view.Editable = nil
+	}
+	return view
+}
+
 func (a *App) mountEditorialModelView(mux *http.ServeMux) {
 	if a == nil || mux == nil || !a.ManagedEditorial {
 		return
@@ -115,6 +234,7 @@ func (a *App) mountEditorialModelView(mux *http.ServeMux) {
 		a.editorialModelViewRelay = newEditorialModelViewRelay()
 	}
 	mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/model-view", a.getEditorialModelView)
+	mux.HandleFunc("PUT /api/campaigns/{id}/slots/{slot}/editorial/model-view", a.putEditorialModelView)
 	mux.HandleFunc("POST /api/worker/v1/editorial/model-view/claim", a.claimEditorialModelView)
 	mux.HandleFunc("POST /api/worker/v1/editorial/model-view/{request}", a.settleEditorialModelView)
 }
@@ -158,15 +278,83 @@ func (a App) checkEditorialModelView(r *http.Request, campaignID, slotID string,
 		campaignID, campaignWorkerID, a.WorkerFolderID, slotID, a.Store.Environment,
 	).Scan(&designated, &slotExists, &workerReady)
 	if errors.Is(err, sql.ErrNoRows) {
-		return editorialUnavailable()
+		return modelViewUnavailable()
 	}
 	if err != nil {
 		return err
 	}
-	if !slotExists {
-		return editorialUnavailable()
+	if !slotExists || !designated || !workerReady {
+		return modelViewUnavailable()
 	}
-	if !designated || !workerReady {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (a App) checkEditorialModelViewPending(r *http.Request, pending editorialModelViewPending) error {
+	if pending.Change == nil {
+		return nil
+	}
+	if pending.Actor.mode != "normal" || pending.Actor.sessionHash == "" || pending.Actor.real == "" ||
+		pending.Actor.effective == "" {
+		return scheduleForbidden()
+	}
+	if a.WorkerFolderID == "" {
+		return modelViewUnavailable()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
+	defer cancel()
+	tx, err := a.Store.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var sessionOK, operatorOK, designated, slotExists, workerReady bool
+	err = tx.QueryRowContext(ctx, `
+		select
+			exists (
+				select 1
+				from login_session s
+				where s.token_hash = $1
+					and s.expires_at > now()
+					and s.account_id = $2
+					and s.mode = 'normal'
+					and s.mode = $3
+					and coalesce(s.acting_account_id, s.account_id) = $4
+			),
+			exists (
+				select 1 from operator_grant g
+				where g.account_id = $2
+			),
+			coalesce(c.worker_id, '') = $5 and coalesce(c.folder_id, '') = $6,
+			exists (
+				select 1 from slot s
+				where s.campaign_id = c.id and s.id = $7
+			),
+			exists (
+				select 1
+				from worker w
+				join worker_folder f on f.worker_id = w.id and f.id = $6
+				where w.id = $5
+					and w.environment = $9
+					and w.last_seen > now() - interval '8 seconds'
+			)
+		from campaign c
+		where c.id = $8`,
+		pending.Actor.sessionHash, pending.Actor.real, pending.Actor.mode, pending.Actor.effective,
+		campaignWorkerID, a.WorkerFolderID, pending.SlotID, pending.CampaignID, a.Store.Environment,
+	).Scan(&sessionOK, &operatorOK, &designated, &slotExists, &workerReady)
+	if errors.Is(err, sql.ErrNoRows) {
+		return modelViewUnavailable()
+	}
+	if err != nil {
+		return err
+	}
+	if !sessionOK || !operatorOK {
+		return scheduleForbidden()
+	}
+	if !slotExists || !designated || !workerReady {
 		return modelViewUnavailable()
 	}
 	if err := tx.Commit(); err != nil {
@@ -202,8 +390,8 @@ func (a App) getEditorialModelView(w http.ResponseWriter, r *http.Request) {
 	timer := time.NewTimer(editorialPreviewWait)
 	defer timer.Stop()
 	select {
-	case view := <-request.result:
-		if !editorial.ValidModelView(view) {
+	case outcome := <-request.result:
+		if outcome.err != nil || outcome.result.View == nil || !editorial.ValidModelView(outcome.result.View) {
 			failSchedule(w, modelViewUnavailable())
 			return
 		}
@@ -216,7 +404,95 @@ func (a App) getEditorialModelView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		send(w, http.StatusOK, *view)
+		send(w, http.StatusOK, editorialModelViewForActor(*outcome.result.View, actor))
+	case <-timer.C:
+		failSchedule(w, modelViewUnavailable())
+	case <-r.Context().Done():
+		return
+	}
+}
+
+func (a App) putEditorialModelView(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	actor, ok := a.liveRole(w, r, true)
+	if !ok {
+		return
+	}
+	if !editorialModelViewOperator(actor) {
+		failSchedule(w, scheduleForbidden())
+		return
+	}
+	campaignID := r.PathValue("id")
+	slotID := r.PathValue("slot")
+	if err := a.checkEditorialModelView(r, campaignID, slotID, actor); err != nil {
+		failSchedule(w, err)
+		return
+	}
+	var change editorial.ModelViewChange
+	if err := readJSONLimit(w, r, &change, editorial.ModelViewJSONBytes); err != nil ||
+		!editorial.ValidModelViewChange(&change) {
+		fail(w, http.StatusUnprocessableEntity, "invalid_request")
+		return
+	}
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil || cookie.Value == "" {
+		fail(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	relay := a.editorialModelViewRelay
+	if relay == nil {
+		failSchedule(w, modelViewUnavailable())
+		return
+	}
+	request, ok := relay.addChange(change, campaignID, slotID, editorialModelViewActor{
+		sessionHash: digest(cookie.Value),
+		real:        actor.real,
+		effective:   actor.effective,
+		mode:        actor.mode,
+	})
+	if !ok {
+		failSchedule(w, modelViewUnavailable())
+		return
+	}
+	defer relay.remove(request.ID)
+
+	timer := time.NewTimer(editorialPreviewWait)
+	defer timer.Stop()
+	select {
+	case outcome := <-request.result:
+		current, ok := a.liveRole(w, r, true)
+		if !ok {
+			return
+		}
+		if !editorialModelViewOperator(current) || current.real != actor.real ||
+			current.effective != actor.effective || current.mode != actor.mode {
+			failSchedule(w, scheduleForbidden())
+			return
+		}
+		if err := a.checkEditorialModelView(r, campaignID, slotID, current); err != nil {
+			failSchedule(w, err)
+			return
+		}
+		if outcome.err != nil {
+			failSchedule(w, outcome.err)
+			return
+		}
+		result := outcome.result
+		if result.View != nil && result.Status == "" {
+			if !editorial.ValidModelView(result.View) {
+				failSchedule(w, modelViewUnavailable())
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			send(w, http.StatusOK, editorialModelViewForActor(*result.View, current))
+			return
+		}
+		switch result.Status {
+		case editorial.ModelViewStatusConflict:
+			fail(w, http.StatusConflict, "conflict")
+		default:
+			failSchedule(w, modelViewUnavailable())
+		}
 	case <-timer.C:
 		failSchedule(w, modelViewUnavailable())
 	case <-r.Context().Done():
@@ -238,7 +514,19 @@ func (a App) claimEditorialModelView(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	claim, ok := relay.claim()
+	pending, ok := relay.peek()
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if pending.Change != nil {
+		if err := a.checkEditorialModelViewPending(r, pending); err != nil {
+			relay.cancel(pending.ID, err)
+			failSchedule(w, err)
+			return
+		}
+	}
+	claim, ok := relay.commitClaim(pending.ID)
 	if !ok {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -264,7 +552,7 @@ func (a App) settleEditorialModelView(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	if in.View != nil && !editorial.ValidModelView(in.View) {
+	if !validEditorialModelViewResult(in) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
@@ -273,7 +561,7 @@ func (a App) settleEditorialModelView(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found")
 		return
 	}
-	ok, mismatch := relay.settle(r.PathValue("request"), in.View)
+	ok, mismatch := relay.settle(r.PathValue("request"), in)
 	if mismatch {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return

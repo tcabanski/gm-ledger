@@ -79,6 +79,23 @@ func TestIntakeSingleRecordingArchivePolicy(t *testing.T) {
 			}
 		})
 	}
+	t.Run("nested captions accepted", func(t *testing.T) {
+		archive := writeIntakeTestArchive(t, []struct{ name, body string }{
+			{"session/nested/info.txt", "metadata"},
+			{"session/nested/captions/recording.vtt", "captions"},
+		})
+		if err := validateIntakeSingleRecording(archive); err != nil {
+			t.Fatalf("nested caption archive rejected: %v", err)
+		}
+	})
+	t.Run("absent caption rejected", func(t *testing.T) {
+		archive := writeIntakeTestArchive(t, []struct{ name, body string }{
+			{"session/info.txt", "metadata"},
+		})
+		if err := validateIntakeSingleRecording(archive); err == nil {
+			t.Fatal("archive without caption was accepted")
+		}
+	})
 }
 
 func TestInspectRecordingSyntheticFixture(t *testing.T) {

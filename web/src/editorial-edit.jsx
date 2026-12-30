@@ -306,6 +306,7 @@ export function EditorialEdit({
   async function pollStatus(statusUrl, seq, controller) {
     const startedAt = Date.now();
     let first = true;
+    let missingStatus = false;
     for (;;) {
       if (seq !== operationSeqRef.current || controller.signal.aborted) {
         return { kind: 'cancelled' };
@@ -322,7 +323,9 @@ export function EditorialEdit({
         return {
           kind: 'ambiguous',
           message: ambiguousMessage(
-            'the status check reached its maximum wait without a final result.',
+            missingStatus
+              ? 'the edit status stayed missing; a missing status does not prove no edit was applied.'
+              : 'the status check reached its maximum wait without a final result.',
           ),
         };
       }
@@ -341,10 +344,8 @@ export function EditorialEdit({
         }
         if (isStaleEditError(err)) return { kind: 'stale' };
         if (err instanceof EditorialEditError && err.status === 404) {
-          return {
-            kind: 'ambiguous',
-            message: ambiguousMessage('the edit status is missing.'),
-          };
+          missingStatus = true;
+          continue;
         }
         if (err instanceof EditorialEditError && err.code === 'edit_status_timeout') {
           return {
@@ -375,6 +376,7 @@ export function EditorialEdit({
           message: ambiguousMessage(`the edit status request failed (${err.status}).`),
         };
       }
+      missingStatus = false;
       if (status === 'running' || status === 'claimed' || status === 'pending') continue;
       if (status === 'accepted') return { kind: 'accepted' };
       if (status === 'held') return { kind: 'held' };
@@ -416,6 +418,7 @@ export function EditorialEdit({
         'Saving the edit for independent model review. The command is sent once and is not retried automatically.',
     });
     try {
+      let postConfirmed = false;
       try {
         await postEdit(
           `${base}/edit`,
@@ -432,6 +435,7 @@ export function EditorialEdit({
             timeoutMs: REQUEST_TIMEOUT_MS,
           },
         );
+        postConfirmed = true;
       } catch (err) {
         if (seq !== operationSeqRef.current || controller.signal.aborted) return;
         if (err instanceof EditorialEditError && err.status === 401) {
@@ -451,18 +455,6 @@ export function EditorialEdit({
         }
         if (
           err instanceof EditorialEditError &&
-          err.code === 'edit_timeout'
-        ) {
-          setBusy(false);
-          setOutcome({
-            tone: 'ambiguous',
-            role: 'alert',
-            message: ambiguousMessage('the edit request timed out.'),
-          });
-          return;
-        }
-        if (
-          err instanceof EditorialEditError &&
           ((err.status >= 400 && err.status < 500) ||
             err.status === 503 ||
             err.code === 'edit_unavailable')
@@ -475,20 +467,15 @@ export function EditorialEdit({
           });
           return;
         }
-        setBusy(false);
-        setOutcome({
-          tone: 'ambiguous',
-          role: 'alert',
-          message: ambiguousMessage('the edit request failed before a confirmed response.'),
-        });
-        return;
+        // Timeout, transport loss, or ambiguous response: read back this ID without resending.
       }
       if (seq !== operationSeqRef.current || controller.signal.aborted) return;
       setOutcome({
         tone: 'running',
         role: 'status',
-        message:
-          'The worker claimed the edit. Waiting for independent review and the edit status; it will not be resent automatically.',
+        message: postConfirmed
+          ? 'The worker claimed the edit. Waiting for independent review and the edit status; it will not be resent automatically.'
+          : 'The edit response was not confirmed. Checking the edit status for this edit ID; it will not be resent automatically.',
       });
       const result = await pollStatus(
         `${base}/edit/${encodeURIComponent(id)}`,
