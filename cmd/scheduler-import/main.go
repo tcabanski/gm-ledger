@@ -2100,7 +2100,7 @@ func decodeNeverReplayedSend(v any, path string) (outNeverReplayedSend, error) {
 	return out, nil
 }
 
-func decodeMetadata(root obj, ledgerEnv, acceptedPin string, mode importMode) (reportSource, error) {
+func decodeMetadata(root obj, ledgerEnv string, mode importMode) (reportSource, error) {
 	if err := allowKeys(root, "$",
 		"schemaVersion", "source", "version", "sourcePin", "sourceVersion",
 		"environment", "campaigns", "castMembers", "rules", "slots",
@@ -2110,6 +2110,8 @@ func decodeMetadata(root obj, ledgerEnv, acceptedPin string, mode importMode) (r
 		return reportSource{}, err
 	}
 	backup := mode == importModeBackup
+	acceptedPin := expectedPin
+	var sourceVersion, sourcePin string
 	schema, err := reqInt(root, "$", "schemaVersion")
 	if err != nil {
 		return reportSource{}, err
@@ -2183,12 +2185,22 @@ func decodeMetadata(root obj, ledgerEnv, acceptedPin string, mode importMode) (r
 		if err != nil {
 			return reportSource{}, err
 		}
-		if version != acceptedPin {
-			return reportSource{}, fmt.Errorf("$.source.version: does not match pinned source revision")
+		if backup {
+			if version != backupPin && version != expectedPin {
+				return reportSource{}, fmt.Errorf("$.source.version: does not match pinned source revision")
+			}
+			if pin != version {
+				return reportSource{}, fmt.Errorf("$.source.pin: does not match pinned source revision")
+			}
+		} else {
+			if version != acceptedPin {
+				return reportSource{}, fmt.Errorf("$.source.version: does not match pinned source revision")
+			}
+			if pin != acceptedPin {
+				return reportSource{}, fmt.Errorf("$.source.pin: does not match pinned source revision")
+			}
 		}
-		if pin != acceptedPin {
-			return reportSource{}, fmt.Errorf("$.source.pin: does not match pinned source revision")
-		}
+		sourceVersion, sourcePin = version, pin
 		if sv, _, present, err := field(source, "$.source", "schemaVersion"); err != nil {
 			return reportSource{}, err
 		} else if present {
@@ -2221,6 +2233,7 @@ func decodeMetadata(root obj, ledgerEnv, acceptedPin string, mode importMode) (r
 		if pin != acceptedPin {
 			return reportSource{}, fmt.Errorf("$.sourcePin: does not match pinned source revision")
 		}
+		sourceVersion, sourcePin = version, pin
 	}
 	environment, err := reqString(root, "$", "environment")
 	if err != nil {
@@ -2237,8 +2250,8 @@ func decodeMetadata(root obj, ledgerEnv, acceptedPin string, mode importMode) (r
 	}
 	return reportSource{
 		SchemaVersion: expectedSchema,
-		Version:       acceptedPin,
-		Pin:           acceptedPin,
+		Version:       sourceVersion,
+		Pin:           sourcePin,
 		Environment:   environment,
 	}, nil
 }
@@ -2352,11 +2365,8 @@ func normalizeExport(data []byte, ledgerEnv string) (*report, error) {
 }
 
 func normalizeExportMode(data []byte, ledgerEnv string, mode importMode) (*report, error) {
-	acceptedPin := expectedPin
 	switch mode {
-	case importModeSynthetic:
-	case importModeBackup:
-		acceptedPin = backupPin
+	case importModeSynthetic, importModeBackup:
 	default:
 		return nil, errors.New("unsupported import mode")
 	}
@@ -2368,7 +2378,7 @@ func normalizeExportMode(data []byte, ledgerEnv string, mode importMode) (*repor
 	if err != nil {
 		return nil, err
 	}
-	source, err := decodeMetadata(root, ledgerEnv, acceptedPin, mode)
+	source, err := decodeMetadata(root, ledgerEnv, mode)
 	if err != nil {
 		return nil, err
 	}

@@ -243,7 +243,7 @@ run_db_check() {
     chmod 0600 "$sandbox/.gm-ledger-synthetic"
     local log="$scratch/logs/${dir}-test.log" rc=0
     (
-        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST
+        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST LEDGER_IMPORT_BACKUP_TEST
         export LEDGER_SANDBOX="$sandbox" LEDGER_ENV="$environment" LEDGER_DB_USER="$db_user"
         export "$opt_in=1"
         go test "$package" -run "^${test_name}$" -count=1 -v
@@ -355,12 +355,13 @@ scratch_owned=1
 chmod 0700 "$scratch"
 mkdir -p "$scratch/logs"
 if [ "$mode" = db-check ]; then
-    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST
+    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST LEDGER_IMPORT_BACKUP_TEST
     run_db_check s synthetic-editorial-scan-test LEDGER_EDITORIAL_SCAN_TEST TestManagedEditorialScanScheduleIntegration
     run_db_check n synthetic-notify-test LEDGER_NOTIFY_TEST TestSchedulerNotifyIntegration
     run_db_check m synthetic-m4-next-test LEDGER_M4_NEXT_TEST TestM4NextContentIntegration
     run_db_check r synthetic-m4-rehearsal-test LEDGER_M4_REHEARSAL_TEST TestM4ReleaseOperatorRehearsalIntegration ./cmd/server
     run_db_check i synthetic-importer LEDGER_IMPORT_REHEARSAL_TEST TestApplyRehearsalIntegration ./cmd/scheduler-import
+    run_db_check f synthetic-m5-calendar-test LEDGER_IMPORT_BACKUP_TEST TestApplyBackupFutureCalendarIntegration ./cmd/scheduler-import
 
     m4_sock="$scratch/m/pgsock"
     dump="$scratch/m4-next.dump"

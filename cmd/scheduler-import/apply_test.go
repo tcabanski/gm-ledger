@@ -53,54 +53,90 @@ func applyTestInput(t *testing.T) (string, []byte, string) {
 }
 
 func TestBackupRehearsalModeAndPinGuards(t *testing.T) {
-	backupFixture := func() map[string]any {
+	backupFixture := func(pin string) map[string]any {
 		m := validFixture()
 		source := m["source"].(map[string]any)
-		source["version"] = backupPin
-		source["pin"] = backupPin
+		source["version"] = pin
+		source["pin"] = pin
 		return m
 	}
-	if _, err := normalizeExport(mustMarshal(t, backupFixture()), "synthetic-importer"); err == nil {
-		t.Fatal("synthetic mode accepted backup pin")
-	}
-	if _, err := normalizeExportMode(mustMarshal(t, validFixture()), "synthetic-importer", importModeBackup); err == nil {
-		t.Fatal("backup mode accepted synthetic pin")
+	if _, err := normalizeExport(mustMarshal(t, backupFixture(backupPin)), "synthetic-importer"); err == nil {
+		t.Fatal("synthetic mode accepted historical backup pin")
 	}
 	if _, err := normalizeExportMode(mustMarshal(t, validFixture()), "synthetic-importer", importMode("unknown")); err == nil {
 		t.Fatal("unknown mode accepted")
 	}
-	badEnvelope := []func(map[string]any){
-		func(m map[string]any) { delete(m, "source"); m["version"] = backupPin; m["sourcePin"] = backupPin },
-		func(m map[string]any) { delete(m["source"].(map[string]any), "name") },
-		func(m map[string]any) { m["source"].(map[string]any)["name"] = "other" },
-		func(m map[string]any) { m["source"].(map[string]any)["pin"] = expectedPin },
-		func(m map[string]any) { m["source"].(map[string]any)["commit"] = backupPin },
+	badEnvelope := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"flat aliases", func(m map[string]any) {
+			delete(m, "source")
+			m["version"] = expectedPin
+			m["sourcePin"] = expectedPin
+		}},
+		{"missing source name", func(m map[string]any) {
+			delete(m["source"].(map[string]any), "name")
+		}},
+		{"wrong source name", func(m map[string]any) {
+			m["source"].(map[string]any)["name"] = "other"
+		}},
+		{"historical version current pin", func(m map[string]any) {
+			source := m["source"].(map[string]any)
+			source["version"] = backupPin
+			source["pin"] = expectedPin
+		}},
+		{"current version historical pin", func(m map[string]any) {
+			source := m["source"].(map[string]any)
+			source["version"] = expectedPin
+			source["pin"] = backupPin
+		}},
+		{"unknown pin pair", func(m map[string]any) {
+			source := m["source"].(map[string]any)
+			source["version"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+			source["pin"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+		}},
+		{"source commit alias", func(m map[string]any) {
+			m["source"].(map[string]any)["commit"] = backupPin
+		}},
 	}
-	for i, tweak := range badEnvelope {
-		m := backupFixture()
-		tweak(m)
-		if _, err := normalizeExportMode(mustMarshal(t, m), "synthetic-importer", importModeBackup); err == nil {
-			t.Fatalf("backup envelope case %d accepted", i)
+	for _, tc := range badEnvelope {
+		for _, pin := range []string{backupPin, expectedPin} {
+			m := backupFixture(pin)
+			tc.mutate(m)
+			if _, err := normalizeExportMode(mustMarshal(t, m), "synthetic-importer", importModeBackup); err == nil {
+				t.Fatalf("backup envelope %q for pin %s accepted", tc.name, pin)
+			}
 		}
 	}
-	backupReport, err := normalizeExportMode(mustMarshal(t, backupFixture()), "synthetic-importer", importModeBackup)
+	historicalReport, err := normalizeExportMode(mustMarshal(t, backupFixture(backupPin)), "synthetic-importer", importModeBackup)
 	if err != nil {
-		t.Fatalf("normalizeExportMode backup: %v", err)
+		t.Fatalf("normalizeExportMode historical backup: %v", err)
 	}
-	if backupReport.Source.Version != backupPin || backupReport.Source.Pin != backupPin {
-		t.Fatalf("backup source pin not retained: %+v", backupReport.Source)
+	currentReport, err := normalizeExportMode(mustMarshal(t, backupFixture(expectedPin)), "synthetic-importer", importModeBackup)
+	if err != nil {
+		t.Fatalf("normalizeExportMode current backup: %v", err)
+	}
+	if historicalReport.Source.Version != backupPin || historicalReport.Source.Pin != backupPin {
+		t.Fatalf("historical backup pin not retained: %+v", historicalReport.Source)
+	}
+	if currentReport.Source.Version != expectedPin || currentReport.Source.Pin != expectedPin {
+		t.Fatalf("current backup pin not retained: %+v", currentReport.Source)
+	}
+	if historicalReport.Manifest.CanonicalDigest == currentReport.Manifest.CanonicalDigest {
+		t.Fatal("backup digest did not bind source pin metadata")
 	}
 	syntheticReport, err := normalizeExport(mustMarshal(t, validFixture()), "synthetic-importer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backupReport.Manifest.CanonicalDigest == syntheticReport.Manifest.CanonicalDigest {
-		t.Fatal("backup digest did not bind source metadata")
+	if historicalReport.Manifest.CanonicalDigest == syntheticReport.Manifest.CanonicalDigest {
+		t.Fatal("historical backup digest matched synthetic digest")
 	}
 
 	environment := "synthetic-importer"
 	sandbox := applyTestSandbox(t, environment)
-	data := mustMarshal(t, backupFixture())
+	data := mustMarshal(t, backupFixture(backupPin))
 	path := filepath.Join(sandbox, "backup.json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -117,6 +153,19 @@ func TestBackupRehearsalModeAndPinGuards(t *testing.T) {
 		t.Fatalf("backup dry-run without marker: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	if err := os.WriteFile(filepath.Join(sandbox, importBackupRehearsalMarkerName), []byte(environment+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseMarker := filepath.Join(sandbox, ".gm-ledger-synthetic")
+	if err := os.Remove(baseMarker); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--dry-run-backup", path}, applyTestGetenv(base), &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "rehearsal marker invalid") {
+		t.Fatalf("backup dry-run without base marker: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if err := os.WriteFile(baseMarker, []byte(environment+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	stdout.Reset()
@@ -142,7 +191,7 @@ func TestBackupRehearsalModeAndPinGuards(t *testing.T) {
 
 	runBackupApply := func(values map[string]string) (int, string, string) {
 		var out, errBuf bytes.Buffer
-		code := run([]string{"--apply-backup-rehearsal", path, backupReport.Manifest.CanonicalDigest}, applyTestGetenv(values), &out, &errBuf)
+		code := run([]string{"--apply-backup-rehearsal", path, historicalReport.Manifest.CanonicalDigest}, applyTestGetenv(values), &out, &errBuf)
 		return code, out.String(), errBuf.String()
 	}
 	code, stdoutText, stderrText := runBackupApply(base)

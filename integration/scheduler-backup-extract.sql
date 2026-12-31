@@ -19,6 +19,8 @@ DO $guard$
 DECLARE
   v_env text := coalesce(current_setting('ledger_extract.sandbox_env', true), '');
   v_snapshot text := coalesce(current_setting('ledger_extract.snapshot_at', true), '');
+  v_pin text;
+  v_migrations text[];
 BEGIN
   IF v_env !~ '^synthetic-[a-z0-9-]{1,40}$' THEN
     RAISE EXCEPTION 'invalid sandbox_env';
@@ -41,28 +43,29 @@ BEGIN
     RAISE EXCEPTION 'in-progress or failed migration row';
   END IF;
 
-  IF (SELECT count(*)
-        FROM "_prisma_migrations"
-       WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) <> 3
-     OR EXISTS (
-       SELECT 1
-         FROM "_prisma_migrations"
-        WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
-          AND migration_name NOT IN (
-            '20261216000000_init',
-            '20261218000000_discord_scheduler',
-            '20261221000000_chronicler_companion'
-          ))
-     OR (SELECT count(DISTINCT migration_name)
-           FROM "_prisma_migrations"
-          WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
-            AND migration_name IN (
-              '20261216000000_init',
-              '20261218000000_discord_scheduler',
-              '20261221000000_chronicler_companion'
-            )) <> 3 THEN
+  v_migrations := coalesce((
+    SELECT array_agg(migration_name::text ORDER BY migration_name)
+      FROM "_prisma_migrations"
+     WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
+  ), ARRAY[]::text[]);
+
+  IF v_migrations = ARRAY[
+    '20261216000000_init',
+    '20261218000000_discord_scheduler',
+    '20261221000000_chronicler_companion'
+  ]::text[] THEN
+    v_pin := '90a4ed8047d89ede3b0a17e0453b516b96aaea41';
+  ELSIF v_migrations = ARRAY[
+    '20261216000000_init',
+    '20261218000000_discord_scheduler',
+    '20261221000000_chronicler_companion',
+    '20261227000000_act_as'
+  ]::text[] THEN
+    v_pin := 'efbba72d07c04d04c9081a1f47b106ef73111da8';
+  ELSE
     RAISE EXCEPTION 'unexpected successful migration set';
   END IF;
+  PERFORM set_config('ledger_extract.source_pin', v_pin, true);
 
   IF EXISTS (SELECT 1 FROM "Absence") THEN
     RAISE EXCEPTION 'Absence must be empty';
@@ -213,8 +216,8 @@ SELECT jsonb_build_object(
   'schemaVersion', 1,
   'source', jsonb_build_object(
     'name', 'gm-scheduler',
-    'version', '90a4ed8047d89ede3b0a17e0453b516b96aaea41',
-    'pin', '90a4ed8047d89ede3b0a17e0453b516b96aaea41'
+    'version', current_setting('ledger_extract.source_pin'),
+    'pin', current_setting('ledger_extract.source_pin')
   ),
   'environment', current_setting('ledger_extract.sandbox_env'),
   'campaigns', (SELECT rows FROM campaigns),

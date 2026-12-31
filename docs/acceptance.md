@@ -31,7 +31,17 @@ Each row is a required proof at its milestone, not a result. Use a fixed clock, 
 | M5.1 | Authorized separate Sync devices, full test-tree diff and missing shared book | Verified independent test identity, receiver readback and no production access. Missing material reported before relying on it |
 | M5.2 | Dry-run conversion twice, wrong source revision, dangling seat, interrupted import and complete isolated restore | Deterministic counts and ID mapping or safe abort. No accidental revived job, grant, send or secret |
 | M5.3 | Authorized representative historical comparisons and simulated home outage | Separate facts, prose, review, costs, elapsed time and delivery. Compare complete outputs with independent readings. No live effects |
-| M6.1 | Rollback drill before and after simulated post-cutover writes, then approved canary | Named single writer, reconciled receipts and deltas, no lost edits, no duplicate reminders or publications |
+| M6.1 | Compare future live dates, rollback drill before and after simulated post-cutover writes, then approved canary | Named single writer, reconciled receipts and deltas, matched future live dates, no lost edits, no duplicate reminders or publications |
+
+## M5 authorized rehearsal closure (operator sign-off given; not production)
+
+The authorized M5 rehearsal is closed with operator sign-off for the bounded M5.1–M5.3 rehearsal scope only; it is not production readiness, cutover, live effects or deployment, and M6 remains separately authorized. Collected evidence:
+
+- **M5.1:** Saved-edition disposable publish (not fresh model output) reproduced the reviewed outputs and digests with unchanged replay and held intervening edit; the separately approved test-vault review folder and separate test Sync identity/receiver matched on readback.
+- **M5.2:** Older backup parity retained counts 10 campaigns / 63 cast / 10 rules / 508 slots (including 8 skipped) / 500 contents / 0 absences; a current one-campaign backup rehearsal produced 1 campaign / 6 cast / 1 rule / 1 slot / 1 content / 0 absences. The real manual snapshot had no future dates (and no attendance or manually locked rows); the rehearsal used an explicit test GM and disposable folder, and a browser one-off session survived restart while the worker was never online. No route or live GM/folder binding was imported. Backup dry-run and apply require all three actual sandbox marker filenames `.gm-ledger-synthetic`, `.gm-ledger-import-rehearsal` and `.gm-ledger-import-backup-rehearsal`.
+- **Synthetic calendar parity:** The fixed-clock `TestApplyBackupFutureCalendarIntegration` wired into `integration/run.sh db-check` verifies four playable future dates, the skipped date and the DST offset shift. This is synthetic calendar parity, not real-snapshot parity; the real manual snapshot is empty for future dates, attendance and manual locks.
+- **M5.3:** The approved editorial run produced six drafts (four clean, two minor warnings), privately bootstrapped from prior numbered notes, with no release or publication.
+- **M6 only:** Future live-date comparison, post-write rollback and the named single-writer cutover remain M6 production-transition requirements, not M5 evidence.
 
 ## Verification discipline
 

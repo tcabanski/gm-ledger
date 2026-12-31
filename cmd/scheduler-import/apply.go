@@ -387,6 +387,9 @@ func backupDryRun(path string, getenv func(string) string) (*backupDryRunReport,
 	if err := validateImportBackupRehearsalMarker(sandbox, environment); err != nil {
 		return nil, err
 	}
+	if err := validateSandboxMarker(sandbox, environment, ".gm-ledger-synthetic", "base rehearsal marker"); err != nil {
+		return nil, err
+	}
 	sourcePath, err := validateSourceCopyPath(sandbox, path)
 	if err != nil {
 		return nil, err
