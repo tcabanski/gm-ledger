@@ -181,10 +181,11 @@ func parseZipArchive(reader io.ReaderAt, size int64, limits archiveLimits) (Sour
 	if err != nil {
 		return source, err
 	}
-	source.Info, err = parseCraigInfo(data, limits.infoBytes)
+	parsedInfo, err := parseCraigInfo(data, limits.infoBytes)
 	if err != nil {
 		return source, err
 	}
+	source.Info = parsedInfo
 	selected, format := vtt, ".vtt"
 	if len(selected) == 0 {
 		selected, format = srt, ".srt"

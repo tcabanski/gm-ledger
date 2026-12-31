@@ -596,6 +596,10 @@ main p a {
   margin: 0;
 }
 
+.editorial-preview > button {
+  justify-self: start;
+}
+
 .editorial-draft {
   max-width: 100%;
   min-width: 0;

@@ -2,11 +2,13 @@
 package chronicler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -194,6 +196,141 @@ func TestLedgerLibraryRejectsBadPaths(t *testing.T) {
 	})
 }
 
+func TestLedgerLibraryIndexesSyntheticPDFAndReaderRevision(t *testing.T) {
+	if _, err := exec.LookPath("pdftotext"); err != nil {
+		t.Skipf("pdftotext unavailable: %v", err)
+	}
+	pdf, err := RenderM4PlayerPDF("Lantern Reference", Document{
+		Kind: "full", State: "accepted",
+		Text: "# Open Section\n\nPDF_OPEN_MARKER_OK\n\n# Secret Section\n\nPDF_SECRET_MARKER\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := ledgerTestSpec(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unexpected provider call", http.StatusInternalServerError)
+	})
+	root := filepath.Dir(spec.StateDir)
+	path := ledgerLibraryFixtureFile(t, root, "book.pdf", string(pdf))
+	spec.Number = 3
+	spec.Library = []LedgerLibrarySource{{
+		Path: path, Role: "reference", Scope: "current", Restricted: "Secret Section",
+	}}
+	if err := validateSpec(spec); err != nil {
+		t.Fatalf("validateSpec: %v", err)
+	}
+	app, err := openApp(adapterConfig(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.close()
+	app.setTestModeOverride(true)
+	ctx := context.Background()
+	if err := indexLedgerLibrary(ctx, app, spec); err != nil {
+		t.Fatalf("indexLedgerLibrary: %v", err)
+	}
+	digest := hash(pdf)
+	var material string
+	var raw []byte
+	if err := app.db.QueryRow(`SELECT material FROM library_assignments WHERE campaign=? AND revision=1`, spec.CampaignID).Scan(&material); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(material, digest) || !strings.Contains(material, currentLibraryReaderRevision()) {
+		t.Fatalf("material=%q lacks digest/reader revision", material)
+	}
+	if err := app.db.QueryRow(`SELECT raw FROM library_content WHERE digest=?`, digest).Scan(&raw); err != nil || !bytes.Equal(raw, pdf) {
+		t.Fatalf("pinned content does not match PDF bytes: %v", err)
+	}
+	rows, err := app.db.Query(`SELECT locator,heading,text,page FROM library_parts WHERE material=? AND text<>'' ORDER BY rowid`, material)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOpen := false
+	for rows.Next() {
+		var locator, heading, text string
+		var page int
+		if err := rows.Scan(&locator, &heading, &text, &page); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if strings.Contains(text, "PDF_OPEN_MARKER_OK") {
+			foundOpen = true
+			if page != 1 || !strings.HasPrefix(locator, "page 1, lines ") || !strings.Contains(heading, "Open Section") {
+				t.Fatalf("unexpected PDF section locator=%q heading=%q page=%d", locator, heading, page)
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !foundOpen {
+		t.Fatal("rendered PDF text was not indexed")
+	}
+	assignmentCount := func() (count, revision int) {
+		if err := app.db.QueryRow(`SELECT COUNT(*),COALESCE(MAX(revision),0) FROM library_assignments WHERE campaign=?`, spec.CampaignID).Scan(&count, &revision); err != nil {
+			t.Fatal(err)
+		}
+		return count, revision
+	}
+	if count, revision := assignmentCount(); count != 1 || revision != 1 {
+		t.Fatalf("first index assignments=%d revision=%d", count, revision)
+	}
+	if err := indexLedgerLibrary(ctx, app, spec); err != nil {
+		t.Fatalf("idempotent reindex: %v", err)
+	}
+	if count, revision := assignmentCount(); count != 1 || revision != 1 {
+		t.Fatalf("unchanged reimport created revision: assignments=%d revision=%d", count, revision)
+	}
+	run := Run{ID: spec.RunID, CampaignID: adapterCampaignID(spec.CampaignID), Campaign: spec.Campaign, Number: spec.Number, Private: true, Status: "ready"}
+	data := adapterRunData(spec)
+	data.CastContext = []ContextNote{{Path: "Cast.md", Text: "Local cast control"}}
+	if err := app.freezeResearch(run, &data); err != nil {
+		t.Fatal(err)
+	}
+	var oldPin libraryPin
+	if err := json.Unmarshal(data.Research, &oldPin); err != nil || len(oldPin.Sources) != 1 {
+		t.Fatalf("old pin: %+v err=%v", oldPin, err)
+	}
+	checkRestricted := func(pin libraryPin) {
+		hits, err := app.libraryParts(pin.Sources[0], "", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _ := json.Marshal(hits)
+		if !strings.Contains(string(text), "PDF_OPEN_MARKER_OK") || strings.Contains(string(text), "PDF_SECRET_MARKER") {
+			t.Fatalf("PDF restricted handling failed: %s", text)
+		}
+	}
+	checkRestricted(oldPin)
+	oldReader := libraryReaderRevision
+	libraryReaderRevision = "r-pdf-test"
+	defer func() { libraryReaderRevision = oldReader }()
+	if err := indexLedgerLibrary(ctx, app, spec); err != nil {
+		t.Fatalf("reader reindex: %v", err)
+	}
+	if count, revision := assignmentCount(); count != 2 || revision != 2 {
+		t.Fatalf("reader change assignments=%d revision=%d", count, revision)
+	}
+	var newMaterial string
+	if err := app.db.QueryRow(`SELECT material FROM library_assignments WHERE campaign=? AND revision=2`, spec.CampaignID).Scan(&newMaterial); err != nil {
+		t.Fatal(err)
+	}
+	if newMaterial == material || !strings.Contains(newMaterial, "r-pdf-test") {
+		t.Fatalf("reader change material=%q old=%q", newMaterial, material)
+	}
+	if err := indexLedgerLibrary(ctx, app, spec); err != nil {
+		t.Fatalf("reader idempotent reindex: %v", err)
+	}
+	if count, revision := assignmentCount(); count != 2 || revision != 2 {
+		t.Fatalf("reader reimport repeated revision: assignments=%d revision=%d", count, revision)
+	}
+	resolved, err := app.resolveResearchPin(run, data, spec.CampaignID)
+	if err != nil || len(resolved.Sources) != 1 || resolved.Sources[0].Material != material {
+		t.Fatalf("historical pin lost: %+v err=%v", resolved, err)
+	}
+	checkRestricted(oldPin)
+}
+
 func TestLedgerGenerateSendsOnlyEligibleLibraryContext(t *testing.T) {
 	var mu sync.Mutex
 	var payload []byte
@@ -359,5 +496,128 @@ func TestLedgerVerifierRejectsReferenceOnlyInventedEvent(t *testing.T) {
 	}
 	if !verified || drafts == 0 {
 		t.Fatalf("expected verifier and draft calls, verified=%t drafts=%d", verified, drafts)
+	}
+}
+
+func TestLedgerLibraryHistoryProjectionCutoffsShareIndex(t *testing.T) {
+	for _, order := range []struct {
+		name          string
+		first, second int
+	}{
+		{name: "earlier then later", first: 2, second: 4},
+		{name: "later then earlier", first: 4, second: 2},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			spec := ledgerTestSpec(t, func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "unexpected provider call", http.StatusInternalServerError)
+			})
+			root := filepath.Dir(spec.StateDir)
+			raw := "# 1: Old\n\nPROJECTION_ONE_OK\n\n# 3: Later\n\nPROJECTION_THREE_OK\n\n# 5: Future\n\nPROJECTION_FIVE_SECRET\n"
+			spec.Number = order.first
+			spec.Library = []LedgerLibrarySource{{
+				Path: ledgerLibraryFixtureFile(t, root, "history.md", raw),
+				Role: "history", Scope: "previous", Number: 1,
+			}}
+			if err := validateSpec(spec); err != nil {
+				t.Fatalf("validateSpec: %v", err)
+			}
+			app, err := openApp(adapterConfig(spec))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.close()
+			app.setTestModeOverride(true)
+			ctx := context.Background()
+			if err := indexLedgerLibrary(ctx, app, spec); err != nil {
+				t.Fatalf("first indexLedgerLibrary: %v", err)
+			}
+			freeze := func(number int) (Run, RunData, libraryPin) {
+				run := Run{ID: spec.RunID, CampaignID: adapterCampaignID(spec.CampaignID), Campaign: spec.Campaign, Number: number, Private: true, Status: "ready"}
+				data := adapterRunData(spec)
+				data.CastContext = []ContextNote{{Path: "Cast.md", Text: "Local cast control"}}
+				if err := app.freezeResearch(run, &data); err != nil {
+					t.Fatalf("freezeResearch(%d): %v", number, err)
+				}
+				var pin libraryPin
+				if err := json.Unmarshal(data.Research, &pin); err != nil {
+					t.Fatal(err)
+				}
+				if len(pin.Sources) != 1 {
+					t.Fatalf("cutoff %d sources=%+v", number, pin.Sources)
+				}
+				return run, data, pin
+			}
+			checkPin := func(pin libraryPin, cutoff int) {
+				hits, err := app.libraryParts(pin.Sources[0], "", 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var text strings.Builder
+				for _, hit := range hits {
+					text.WriteString(hit.Text)
+					text.WriteByte('\n')
+				}
+				got := text.String()
+				if !strings.Contains(got, "PROJECTION_ONE_OK") {
+					t.Fatalf("cutoff %d missing old projection: %q", cutoff, got)
+				}
+				hasLater := strings.Contains(got, "PROJECTION_THREE_OK")
+				if cutoff < 4 && hasLater {
+					t.Fatalf("cutoff %d leaked future projection: %q", cutoff, got)
+				}
+				if cutoff >= 4 && !hasLater {
+					t.Fatalf("cutoff %d missing later projection: %q", cutoff, got)
+				}
+				if strings.Contains(got, "PROJECTION_FIVE_SECRET") {
+					t.Fatalf("cutoff %d leaked later future history: %q", cutoff, got)
+				}
+			}
+			runFirst, dataFirst, pinFirst := freeze(order.first)
+			checkPin(pinFirst, order.first)
+			var firstMaterial, firstDigest string
+			if err := app.db.QueryRow(`SELECT material,digest FROM library_assignments WHERE campaign=? AND revision=1`, spec.CampaignID).Scan(&firstMaterial, &firstDigest); err != nil {
+				t.Fatal(err)
+			}
+			if firstDigest != hash([]byte(raw)) {
+				t.Fatalf("assignment digest=%q want original source digest %q", firstDigest, hash([]byte(raw)))
+			}
+			secondSpec := spec
+			secondSpec.Number = order.second
+			if err := indexLedgerLibrary(ctx, app, secondSpec); err != nil {
+				t.Fatalf("second indexLedgerLibrary: %v", err)
+			}
+			var secondMaterial string
+			if err := app.db.QueryRow(`SELECT material FROM library_assignments WHERE campaign=? AND revision=2`, spec.CampaignID).Scan(&secondMaterial); err != nil {
+				t.Fatal(err)
+			}
+			if secondMaterial == firstMaterial {
+				t.Fatalf("distinct history projections share material %q", firstMaterial)
+			}
+			resolved, err := app.resolveResearchPin(runFirst, dataFirst, spec.CampaignID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.Sources[0].Material != firstMaterial {
+				t.Fatalf("frozen pin material=%q want %q", resolved.Sources[0].Material, firstMaterial)
+			}
+			checkPin(resolved, order.first)
+			_, _, pinSecond := freeze(order.second)
+			if pinSecond.Sources[0].Material != secondMaterial {
+				t.Fatalf("second pin material=%q want %q", pinSecond.Sources[0].Material, secondMaterial)
+			}
+			checkPin(pinSecond, order.second)
+			for _, query := range []string{
+				`SELECT COUNT(*) FROM library_content WHERE CAST(raw AS TEXT) LIKE '%PROJECTION_FIVE_SECRET%'`,
+				`SELECT COUNT(*) FROM library_parts WHERE text LIKE '%PROJECTION_FIVE_SECRET%'`,
+			} {
+				var leaked int
+				if err := app.db.QueryRow(query).Scan(&leaked); err != nil {
+					t.Fatal(err)
+				}
+				if leaked != 0 {
+					t.Fatalf("excluded raw history was indexed: count=%d", leaked)
+				}
+			}
+		})
 	}
 }

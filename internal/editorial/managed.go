@@ -2,12 +2,18 @@
 
 package editorial
 
-import "unicode/utf8"
+import (
+	"encoding/json"
+	"errors"
+	"unicode/utf8"
+)
 
 const (
 	maxScanCandidates    = 8
 	maxRecordingSpeakers = 48
 	maxSpeakerLabelBytes = 200
+	minRecordingParts    = 2
+	maxRecordingParts    = 8
 )
 
 type ScanRequest struct {
@@ -19,12 +25,23 @@ type ScanRequest struct {
 	Input      Input  `json:"input"`
 }
 
+// RecordingPart identifies one exact original archive part of a multipart
+// candidate or selection. Digest is the lowercase SHA-256 of the exact archive
+// bytes; Identity is the lowercase SHA-256 of the normalized Craig recording
+// ID. Parts are always ordered and carry no filename or dialogue.
+type RecordingPart struct {
+	Digest   string `json:"digest"`
+	Identity string `json:"identity"`
+}
+
 // RecordingCandidate is produced by the worker. Digest is the lowercase
 // SHA-256 of the exact archive bytes; Identity is the lowercase SHA-256 of the
-// normalized Craig recording ID.
+// normalized Craig recording ID. Multipart candidates carry an ordered Parts
+// list (2-8) instead of the single Digest/Identity pair.
 type RecordingCandidate struct {
-	Digest   string             `json:"digest"`
-	Identity string             `json:"identity"`
+	Digest   string             `json:"digest,omitempty"`
+	Identity string             `json:"identity,omitempty"`
+	Parts    []RecordingPart    `json:"parts,omitempty"`
 	Speakers []RecordingSpeaker `json:"speakers"`
 }
 
@@ -39,9 +56,29 @@ type ScanResult struct {
 }
 
 type RecordingSelection struct {
-	Digest   string            `json:"digest"`
-	Identity string            `json:"identity"`
+	Digest   string            `json:"digest,omitempty"`
+	Identity string            `json:"identity,omitempty"`
+	Parts    []RecordingPart   `json:"parts,omitempty"`
 	Mapping  map[string]string `json:"mapping"`
+}
+
+func rejectMixedRecordingShape(raw map[string]json.RawMessage, label string) error {
+	parts, hasParts := raw["parts"]
+	if !hasParts {
+		return nil
+	}
+	if _, ok := raw["digest"]; ok {
+		return errors.New("invalid " + label)
+	}
+	if _, ok := raw["identity"]; ok {
+		return errors.New("invalid " + label)
+	}
+	var list []json.RawMessage
+	if err := json.Unmarshal(parts, &list); err != nil ||
+		len(list) < minRecordingParts || len(list) > maxRecordingParts {
+		return errors.New("invalid " + label)
+	}
+	return nil
 }
 
 func (v *ScanRequest) UnmarshalJSON(data []byte) error {
@@ -54,7 +91,24 @@ func (v *ScanRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (v *RecordingPart) UnmarshalJSON(data []byte) error {
+	type plain RecordingPart
+	var value plain
+	if err := strictJSON(string(data), &value); err != nil {
+		return err
+	}
+	*v = RecordingPart(value)
+	return nil
+}
+
 func (v *RecordingCandidate) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := strictJSON(string(data), &raw); err != nil {
+		return err
+	}
+	if err := rejectMixedRecordingShape(raw, "recording candidate"); err != nil {
+		return err
+	}
 	type plain RecordingCandidate
 	var value plain
 	if err := strictJSON(string(data), &value); err != nil {
@@ -85,6 +139,13 @@ func (v *ScanResult) UnmarshalJSON(data []byte) error {
 }
 
 func (v *RecordingSelection) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := strictJSON(string(data), &raw); err != nil {
+		return err
+	}
+	if err := rejectMixedRecordingShape(raw, "recording selection"); err != nil {
+		return err
+	}
 	type plain RecordingSelection
 	var value plain
 	if err := strictJSON(string(data), &value); err != nil {
@@ -131,8 +192,36 @@ func validManagedSpeakerLabel(value string) bool {
 	return true
 }
 
+func validRecordingPart(part RecordingPart) bool {
+	return validManagedSHA256(part.Digest) && validManagedSHA256(part.Identity) &&
+		part.Digest != part.Identity
+}
+
+func validRecordingParts(parts []RecordingPart) bool {
+	if len(parts) < minRecordingParts || len(parts) > maxRecordingParts {
+		return false
+	}
+	digests := make(map[string]bool, len(parts))
+	identities := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		if !validRecordingPart(part) || digests[part.Digest] || identities[part.Identity] {
+			return false
+		}
+		digests[part.Digest] = true
+		identities[part.Identity] = true
+	}
+	return true
+}
+
+func validRecordingIdentityPair(digest, identity string, parts []RecordingPart) bool {
+	if len(parts) > 0 {
+		return digest == "" && identity == "" && validRecordingParts(parts)
+	}
+	return validManagedSHA256(digest) && validManagedSHA256(identity) && digest != identity
+}
+
 func validRecordingCandidate(candidate RecordingCandidate) bool {
-	if !validManagedSHA256(candidate.Digest) || !validManagedSHA256(candidate.Identity) ||
+	if !validRecordingIdentityPair(candidate.Digest, candidate.Identity, candidate.Parts) ||
 		len(candidate.Speakers) == 0 || len(candidate.Speakers) > maxRecordingSpeakers {
 		return false
 	}
@@ -149,6 +238,39 @@ func validRecordingCandidate(candidate RecordingCandidate) bool {
 	return true
 }
 
+func candidateDigests(candidate RecordingCandidate) []string {
+	if len(candidate.Parts) > 0 {
+		digests := make([]string, len(candidate.Parts))
+		for i, part := range candidate.Parts {
+			digests[i] = part.Digest
+		}
+		return digests
+	}
+	return []string{candidate.Digest}
+}
+
+func candidateIdentities(candidate RecordingCandidate) []string {
+	if len(candidate.Parts) > 0 {
+		identities := make([]string, len(candidate.Parts))
+		for i, part := range candidate.Parts {
+			identities[i] = part.Identity
+		}
+		return identities
+	}
+	return []string{candidate.Identity}
+}
+
+func selectionIdentities(selection RecordingSelection) []string {
+	if len(selection.Parts) > 0 {
+		identities := make([]string, len(selection.Parts))
+		for i, part := range selection.Parts {
+			identities[i] = part.Identity
+		}
+		return identities
+	}
+	return []string{selection.Identity}
+}
+
 func ValidScanResult(result ScanResult) bool {
 	if len(result.Candidates) == 0 {
 		switch result.Reason {
@@ -162,16 +284,21 @@ func ValidScanResult(result ScanResult) bool {
 	}
 	digests := make(map[string]bool, len(result.Candidates))
 	for _, candidate := range result.Candidates {
-		if !validRecordingCandidate(candidate) || digests[candidate.Digest] {
+		if !validRecordingCandidate(candidate) {
 			return false
 		}
-		digests[candidate.Digest] = true
+		for _, digest := range candidateDigests(candidate) {
+			if digests[digest] {
+				return false
+			}
+			digests[digest] = true
+		}
 	}
 	return true
 }
 
 func ValidRecordingSelection(selection RecordingSelection) bool {
-	if !validManagedSHA256(selection.Digest) || !validManagedSHA256(selection.Identity) ||
+	if !validRecordingIdentityPair(selection.Digest, selection.Identity, selection.Parts) ||
 		len(selection.Mapping) == 0 || len(selection.Mapping) > maxRecordingSpeakers {
 		return false
 	}
@@ -185,9 +312,29 @@ func ValidRecordingSelection(selection RecordingSelection) bool {
 	return true
 }
 
+func sameRecordingParts(a, b []RecordingPart) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func recordingSelectionMatchesCandidate(selection RecordingSelection, candidate RecordingCandidate) bool {
+	if len(selection.Parts) > 0 || len(candidate.Parts) > 0 {
+		return len(selection.Parts) > 0 && len(candidate.Parts) > 0 &&
+			sameRecordingParts(selection.Parts, candidate.Parts)
+	}
+	return selection.Digest == candidate.Digest && selection.Identity == candidate.Identity
+}
+
 func MatchesCandidate(selection RecordingSelection, candidate RecordingCandidate, cast []CastMember) bool {
 	if !ValidRecordingSelection(selection) || !validRecordingCandidate(candidate) ||
-		selection.Digest != candidate.Digest || selection.Identity != candidate.Identity ||
+		!recordingSelectionMatchesCandidate(selection, candidate) ||
 		len(selection.Mapping) != len(candidate.Speakers) {
 		return false
 	}

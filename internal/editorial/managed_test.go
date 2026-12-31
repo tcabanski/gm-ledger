@@ -5,6 +5,7 @@ package editorial
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -210,5 +211,127 @@ func TestMatchesCandidate(t *testing.T) {
 	majorityCast := append(testManagedCast(), CastMember{Character: "Carol", DiscordID: testManagedP3})
 	if MatchesCandidate(noMajority, noMajorityCandidate, majorityCast) {
 		t.Fatal("non-majority player speech accepted")
+	}
+}
+
+func testManagedParts() []RecordingPart {
+	return []RecordingPart{
+		{Digest: strings.Repeat("c", 64), Identity: strings.Repeat("d", 64)},
+		{Digest: strings.Repeat("e", 64), Identity: strings.Repeat("f", 64)},
+	}
+}
+
+func testManagedMultipartCandidate() RecordingCandidate {
+	return RecordingCandidate{
+		Parts: testManagedParts(),
+		Speakers: []RecordingSpeaker{
+			{Label: "GM", SuggestedID: testManagedGM},
+			{Label: "Alice", SuggestedID: testManagedP1},
+			{Label: "Bob", SuggestedID: testManagedP2},
+		},
+	}
+}
+
+func testManagedMultipartSelection() RecordingSelection {
+	return RecordingSelection{
+		Parts: testManagedParts(),
+		Mapping: map[string]string{
+			"GM": testManagedGM, "Alice": testManagedP1, "Bob": testManagedP2,
+		},
+	}
+}
+
+func TestManagedMultipartWireJSON(t *testing.T) {
+	selection := testManagedMultipartSelection()
+	data, err := json.Marshal(selection)
+	if err != nil {
+		t.Fatalf("multipart selection JSON = %s, %v", data, err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatalf("multipart selection JSON = %s, %v", data, err)
+	}
+	_, hasParts := wire["parts"]
+	_, hasDigest := wire["digest"]
+	_, hasIdentity := wire["identity"]
+	if !hasParts || hasDigest || hasIdentity || len(wire) != 2 {
+		t.Fatalf("multipart selection JSON = %s", data)
+	}
+	var decoded RecordingSelection
+	if err := json.Unmarshal(data, &decoded); err != nil || !reflect.DeepEqual(decoded, selection) ||
+		!ValidRecordingSelection(decoded) ||
+		!MatchesCandidate(decoded, testManagedMultipartCandidate(), testManagedCast()) {
+		t.Fatalf("multipart selection decode = %+v, %v", decoded, err)
+	}
+	if !ValidScanResult(ScanResult{Candidates: []RecordingCandidate{testManagedMultipartCandidate()}}) {
+		t.Fatal("valid multipart scan result rejected")
+	}
+	for _, raw := range []string{
+		`{"parts":[{"digest":"` + strings.Repeat("c", 64) + `","identity":"` + strings.Repeat("d", 64) + `"}],"mapping":{}}`,
+		`{"digest":"` + strings.Repeat("a", 64) + `","identity":"` + strings.Repeat("b", 64) + `","parts":null,"mapping":{}}`,
+		`{"digest":"` + strings.Repeat("a", 64) + `","identity":"` + strings.Repeat("b", 64) + `","parts":[{"digest":"` + strings.Repeat("c", 64) + `","identity":"` + strings.Repeat("d", 64) + `"}],"mapping":{}}`,
+	} {
+		var selection RecordingSelection
+		if err := json.Unmarshal([]byte(raw), &selection); err == nil {
+			t.Fatalf("expected strict multipart selection rejection: %s", raw)
+		}
+	}
+}
+
+func TestValidMultipartSelection(t *testing.T) {
+	selection := testManagedMultipartSelection()
+	if !ValidRecordingSelection(selection) {
+		t.Fatal("valid multipart selection rejected")
+	}
+	parts := testManagedParts()
+	many := make([]RecordingPart, 9)
+	for i := range many {
+		many[i] = RecordingPart{
+			Digest:   fmt.Sprintf("%064x", i+1),
+			Identity: fmt.Sprintf("%064x", i+101),
+		}
+	}
+	bad := []RecordingSelection{
+		func() RecordingSelection { s := selection; s.Parts = parts[:1]; return s }(),
+		func() RecordingSelection { s := selection; s.Parts = many; return s }(),
+		func() RecordingSelection {
+			s := selection
+			s.Parts = []RecordingPart{parts[0], parts[0]}
+			return s
+		}(),
+		func() RecordingSelection {
+			s := selection
+			p := parts[1]
+			p.Identity = parts[0].Identity
+			s.Parts = []RecordingPart{parts[0], p}
+			return s
+		}(),
+		func() RecordingSelection {
+			s := selection
+			s.Digest = strings.Repeat("a", 64)
+			s.Identity = strings.Repeat("b", 64)
+			return s
+		}(),
+	}
+	for i, item := range bad {
+		if ValidRecordingSelection(item) {
+			t.Fatalf("invalid multipart selection %d accepted", i)
+		}
+	}
+	reordered := testManagedMultipartSelection()
+	reordered.Parts = []RecordingPart{parts[1], parts[0]}
+	candidate := testManagedMultipartCandidate()
+	if MatchesCandidate(reordered, candidate, testManagedCast()) {
+		t.Fatal("reordered multipart selection accepted")
+	}
+	single := testManagedSelection()
+	if MatchesCandidate(single, candidate, testManagedCast()) ||
+		MatchesCandidate(selection, testManagedCandidate(), testManagedCast()) {
+		t.Fatal("single/multipart cross match accepted")
+	}
+	duplicate := candidate
+	duplicate.Parts = []RecordingPart{parts[0], parts[0]}
+	if ValidScanResult(ScanResult{Candidates: []RecordingCandidate{duplicate}}) {
+		t.Fatal("duplicate multipart candidate part accepted")
 	}
 }

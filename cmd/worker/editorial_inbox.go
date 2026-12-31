@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -36,10 +37,43 @@ const (
 )
 
 const (
-	managedLibraryMaxSources     = 16
-	managedLibraryMaxSourceBytes = int64(256 << 10)
-	managedLibraryMaxTotalBytes  = int64(1 << 20)
+	managedLibraryMaxSources       = 16
+	managedLibraryMaxSourceBytes   = int64(256 << 10)
+	managedLibraryMaxTotalBytes    = int64(1 << 20)
+	managedLibraryMaxPDFBytes      = int64(512 << 20)
+	managedLibraryMaxPDFTotalBytes = int64(512 << 20)
 )
+
+func managedLibraryMaxBytes(path string) int64 {
+	if strings.EqualFold(filepath.Ext(path), ".pdf") {
+		return managedLibraryMaxPDFBytes
+	}
+	return managedLibraryMaxSourceBytes
+}
+
+func validateManagedPDFSignature(abs string) error {
+	file, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return errors.New("library PDF invalid")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || !editorialOwner(info) ||
+		info.Mode().Perm()&0o077 != 0 || info.Size() < 8 {
+		return errors.New("library PDF invalid")
+	}
+	head := make([]byte, 5)
+	if _, err := io.ReadFull(file, head); err != nil || string(head) != "%PDF-" {
+		return errors.New("library PDF invalid")
+	}
+	tailSize := min(info.Size(), int64(1024))
+	tail := make([]byte, tailSize)
+	if _, err := file.ReadAt(tail, info.Size()-tailSize); err != nil ||
+		!bytes.HasSuffix(bytes.TrimSpace(tail), []byte("%%EOF")) {
+		return errors.New("library PDF invalid")
+	}
+	return nil
+}
 
 type managedEditorialConfig struct {
 	VaultDir   string                     `json:"vaultDir"`
@@ -189,19 +223,24 @@ func validateManagedLibraryMetadata(entry chronicler.LedgerLibrarySource, path s
 }
 
 func validateManagedLibraryFile(rootPath, abs string) error {
-	if err := editorialInputFile(rootPath, abs, managedLibraryMaxSourceBytes); err != nil {
+	maxBytes := managedLibraryMaxBytes(abs)
+	if err := editorialInputFile(rootPath, abs, maxBytes); err != nil {
 		return err
 	}
-	switch strings.ToLower(filepath.Ext(abs)) {
-	case ".md", ".markdown", ".txt":
+	ext := strings.ToLower(filepath.Ext(abs))
+	switch ext {
+	case ".md", ".markdown", ".txt", ".pdf":
 	default:
-		return errors.New("library source must be markdown or text")
+		return errors.New("library source must be markdown, text or PDF")
 	}
 	info, err := os.Lstat(abs)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
 		!editorialOwner(info) || info.Mode().Perm()&0o077 != 0 || !managedSingleLink(info) ||
-		info.Size() < 1 || info.Size() > managedLibraryMaxSourceBytes {
+		info.Size() < 1 || info.Size() > maxBytes {
 		return errors.New("library source invalid")
+	}
+	if ext == ".pdf" {
+		return validateManagedPDFSignature(abs)
 	}
 	return nil
 }
@@ -215,7 +254,7 @@ func checkManagedLibrarySources(rootPath, vault string, entries []chronicler.Led
 	}
 	resolved := make([]chronicler.LedgerLibrarySource, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
-	var total int64
+	var total, pdfTotal int64
 	for _, entry := range entries {
 		path, err := resolveManagedLibraryPath(rootPath, vault, entry.Path, resolve)
 		if err != nil {
@@ -232,14 +271,22 @@ func checkManagedLibrarySources(rootPath, vault string, entries []chronicler.Led
 			return nil, err
 		}
 		info, err := os.Lstat(path)
+		maxBytes := managedLibraryMaxBytes(path)
 		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 ||
 			!editorialOwner(info) || info.Mode().Perm()&0o077 != 0 || !managedSingleLink(info) ||
-			info.Size() < 1 || info.Size() > managedLibraryMaxSourceBytes {
+			info.Size() < 1 || info.Size() > maxBytes {
 			return nil, errors.New("library source invalid")
 		}
-		total += info.Size()
-		if total > managedLibraryMaxTotalBytes {
-			return nil, errors.New("library sources exceed total size limit")
+		if strings.EqualFold(filepath.Ext(path), ".pdf") {
+			pdfTotal += info.Size()
+			if pdfTotal > managedLibraryMaxPDFTotalBytes {
+				return nil, errors.New("library PDF sources exceed total size limit")
+			}
+		} else {
+			total += info.Size()
+			if total > managedLibraryMaxTotalBytes {
+				return nil, errors.New("library sources exceed total size limit")
+			}
 		}
 		entry.Path = path
 		resolved = append(resolved, entry)
@@ -289,6 +336,7 @@ func managedInboxInputsOutsideState(rootPath, vault, models string, bindings map
 		filepath.Join(rootPath, editorialStateDir),
 		filepath.Join(rootPath, modelStateDir),
 		filepath.Join(rootPath, managedSpoolDir),
+		filepath.Join(rootPath, managedDerivedDir),
 	}
 	inputs := []string{vault, models}
 	for _, binding := range bindings {
@@ -841,8 +889,9 @@ func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEdit
 	}
 	seenDigests := make(map[string]bool)
 	identities := make(map[string]string)
-	candidates := make([]editorial.RecordingCandidate, 0)
+	parts := make([]managedScanPart, 0)
 	rejected := false
+	rejectedCandidate := false
 	var pendingTemp string
 	var created []string
 	keepCreated := false
@@ -867,41 +916,34 @@ func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEdit
 		pendingTemp = ""
 		return nil
 	}
-	inspectCandidate := func(digestHex, inspectPath, finalAbs, tempRel string, size int64, stored bool) *editorial.ScanResult {
-		inspection, inspectErr := chronicler.InspectRecording(inspectPath, digestHex, in.GuildID, in.RecordingChannelID, in.Start, in.DurationMinutes)
+	acceptPart := func(digestHex, inspectPath, finalAbs, tempRel string, size int64, stored bool) *editorial.ScanResult {
+		part, status := inspectManagedSRTPart(inspectPath, digestHex, in)
 		if scanCtx.Err() != nil {
 			return &stateUnavailable
 		}
-		if inspectErr != nil {
+		switch status {
+		case managedSRTSkip:
 			if err := discardTemp(); err != nil {
 				return &stateUnavailable
 			}
-			if errors.Is(inspectErr, chronicler.ErrRecordingMismatch) {
-				return nil
-			}
-			rejected = true
 			return nil
-		}
-		speakers := make([]editorial.RecordingSpeaker, len(inspection.Speakers))
-		for i, speaker := range inspection.Speakers {
-			speakers[i] = editorial.RecordingSpeaker{Label: speaker.Label, SuggestedID: speaker.SuggestedID}
-		}
-		candidate := editorial.RecordingCandidate{
-			Digest: digestHex, Identity: digest(inspection.RecordingID), Speakers: speakers,
-		}
-		if previous, ok := identities[candidate.Identity]; ok && previous != candidate.Digest {
-			return &editorial.ScanResult{Reason: "ambiguous"}
-		}
-		if !editorial.ValidScanResult(editorial.ScanResult{Candidates: []editorial.RecordingCandidate{candidate}}) {
+		case managedSRTReject, managedSRTRejectCandidate:
 			if err := discardTemp(); err != nil {
 				return &stateUnavailable
 			}
 			rejected = true
+			if status == managedSRTRejectCandidate {
+				rejectedCandidate = true
+			}
 			return nil
 		}
-		if len(candidates) >= managedScanMaxCandidates {
+		if previous, ok := identities[part.identity]; ok && previous != part.digestHex {
 			return &editorial.ScanResult{Reason: "ambiguous"}
 		}
+		if len(parts) >= 64 {
+			return &editorial.ScanResult{Reason: "ambiguous"}
+		}
+		part.order = len(parts)
 		if !stored {
 			createdNew, err := w.publishManagedSpool(scanCtx, rootPath, tempRel, finalAbs, digestHex, size, &usage)
 			if err != nil {
@@ -912,8 +954,8 @@ func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEdit
 				created = append(created, path.Join(managedSpoolDir, digestHex+".zip"))
 			}
 		}
-		identities[candidate.Identity] = candidate.Digest
-		candidates = append(candidates, candidate)
+		identities[part.identity] = part.digestHex
+		parts = append(parts, part)
 		return nil
 	}
 	for _, entry := range entries {
@@ -978,7 +1020,7 @@ func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEdit
 			seenDigests[digestHex] = true
 			inspectPath = filepath.Join(rootPath, filepath.FromSlash(tempRel))
 		}
-		if terminal := inspectCandidate(digestHex, inspectPath, finalAbs, tempRel, before.Size(), stored); terminal != nil {
+		if terminal := acceptPart(digestHex, inspectPath, finalAbs, tempRel, before.Size(), stored); terminal != nil {
 			return *terminal
 		}
 	}
@@ -1007,19 +1049,35 @@ func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEdit
 			}
 			seenDigests[digestHex] = true
 			inspectPath := filepath.Join(rootPath, filepath.FromSlash(tempRel))
-			if terminal := inspectCandidate(digestHex, inspectPath, finalAbs, tempRel, driveFile.Size, false); terminal != nil {
+			if terminal := acceptPart(digestHex, inspectPath, finalAbs, tempRel, driveFile.Size, false); terminal != nil {
 				return *terminal
 			}
 		}
 	}
-	if len(candidates) > 0 {
-		keepCreated = true
-		return editorial.ScanResult{Candidates: candidates}
+	if len(parts) == 0 {
+		if rejected {
+			return editorial.ScanResult{Reason: "source_rejected"}
+		}
+		return editorial.ScanResult{Reason: "no_recording"}
 	}
-	if rejected {
+	if rejectedCandidate {
 		return editorial.ScanResult{Reason: "source_rejected"}
 	}
-	return editorial.ScanResult{Reason: "no_recording"}
+	if len(parts) > 16 {
+		return editorial.ScanResult{Reason: "ambiguous"}
+	}
+	sort.SliceStable(parts, func(i, j int) bool {
+		if parts[i].start.Equal(parts[j].start) {
+			return parts[i].order < parts[j].order
+		}
+		return parts[i].start.Before(parts[j].start)
+	})
+	candidates, ok := buildManagedScanCandidates(parts, in)
+	if !ok {
+		return editorial.ScanResult{Reason: "ambiguous"}
+	}
+	keepCreated = true
+	return editorial.ScanResult{Candidates: candidates}
 }
 
 func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedEditorialSetup, claim *editorial.Claim) (*editorialModelSetup, error) {
@@ -1069,7 +1127,6 @@ func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedE
 		}
 	}
 	selection := *in.Recording
-	spoolPath := filepath.Join(spoolAbs, selection.Digest+".zip")
 	gmMatches := 0
 	for _, member := range in.Cast {
 		if member.IsGM {
@@ -1086,32 +1143,42 @@ func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedE
 	for label, id := range selection.Mapping {
 		mapping[label] = id
 	}
-	if !claim.Resume {
-		verified, err := w.verifyManagedSpool(ctx, rootPath, selection.Digest)
-		if err != nil || verified != spoolPath {
+	archivePath, archiveDigest := "", ""
+	if len(selection.Parts) > 0 {
+		var err error
+		archivePath, archiveDigest, err = w.prepareManagedMultipartClaim(ctx, rootPath, claim, selection, mapping, in)
+		if err != nil {
 			return nil, stateUnavailable
 		}
-		inspection, err := chronicler.InspectRecording(spoolPath, selection.Digest, in.GuildID, in.RecordingChannelID, in.Start, in.DurationMinutes)
-		if err != nil || digest(inspection.RecordingID) != selection.Identity {
-			return nil, stateUnavailable
-		}
-		speakers := make([]editorial.RecordingSpeaker, len(inspection.Speakers))
-		for i, speaker := range inspection.Speakers {
-			speakers[i] = editorial.RecordingSpeaker{Label: speaker.Label, SuggestedID: speaker.SuggestedID}
-		}
-		candidate := editorial.RecordingCandidate{
-			Digest: selection.Digest, Identity: selection.Identity, Speakers: speakers,
-		}
-		if !editorial.MatchesCandidate(selection, candidate, in.Cast) {
-			return nil, stateUnavailable
-		}
-		recordedTracks := make(map[string]bool, len(inspection.TrackIDs))
-		for _, id := range inspection.TrackIDs {
-			recordedTracks[id] = true
-		}
-		for _, id := range selection.Mapping {
-			if !recordedTracks[id] {
+	} else {
+		archivePath, archiveDigest = filepath.Join(spoolAbs, selection.Digest+".zip"), selection.Digest
+		if !claim.Resume {
+			verified, err := w.verifyManagedSpool(ctx, rootPath, selection.Digest)
+			if err != nil || verified != archivePath {
 				return nil, stateUnavailable
+			}
+			inspection, err := chronicler.InspectRecording(archivePath, selection.Digest, in.GuildID, in.RecordingChannelID, in.Start, in.DurationMinutes)
+			if err != nil || digest(inspection.RecordingID) != selection.Identity {
+				return nil, stateUnavailable
+			}
+			speakers := make([]editorial.RecordingSpeaker, len(inspection.Speakers))
+			for i, speaker := range inspection.Speakers {
+				speakers[i] = editorial.RecordingSpeaker{Label: speaker.Label, SuggestedID: speaker.SuggestedID}
+			}
+			candidate := editorial.RecordingCandidate{
+				Digest: selection.Digest, Identity: selection.Identity, Speakers: speakers,
+			}
+			if !editorial.MatchesCandidate(selection, candidate, in.Cast) {
+				return nil, stateUnavailable
+			}
+			recordedTracks := make(map[string]bool, len(inspection.TrackIDs))
+			for _, id := range inspection.TrackIDs {
+				recordedTracks[id] = true
+			}
+			for _, id := range selection.Mapping {
+				if !recordedTracks[id] {
+					return nil, stateUnavailable
+				}
 			}
 		}
 	}
@@ -1119,8 +1186,8 @@ func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedE
 		CampaignID:    in.CampaignID,
 		SlotID:        in.SlotID,
 		Folder:        binding.Folder,
-		ArchivePath:   spoolPath,
-		ArchiveSHA256: selection.Digest,
+		ArchivePath:   archivePath,
+		ArchiveSHA256: archiveDigest,
 		VaultDir:      cfg.VaultDir,
 		ModelsPath:    cfg.ModelsPath,
 		Mapping:       mapping,

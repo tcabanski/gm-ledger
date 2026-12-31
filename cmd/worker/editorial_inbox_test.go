@@ -415,6 +415,31 @@ func managedTestZipCaptions(t *testing.T, recordingID, guildID, channelID string
 	return archive.Bytes()
 }
 
+func managedTestZipInfoOnly(t *testing.T, recordingID, guildID, channelID string, start time.Time) []byte {
+	t.Helper()
+	info := "Recording ID: " + recordingID + "\n" +
+		"Guild: Test Guild (" + guildID + ")\n" +
+		"Channel: Table Channel (" + channelID + ")\n" +
+		"Requester: GM (" + managedTestGMID + ")\n" +
+		"Start Time: " + start.Format(time.RFC3339) + "\n" +
+		"Tracks:\nGM (" + managedTestGMID + ")\nPlayer (" + managedTestPlayerID + ")\n"
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	h := &zip.FileHeader{Name: "session/info.txt", Method: zip.Deflate}
+	h.SetMode(0o600)
+	w, err := zw.CreateHeader(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, info); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return archive.Bytes()
+}
+
 func managedTestInput() editorial.Input {
 	return editorial.Input{
 		GuildID:            managedTestGuildID,
@@ -588,6 +613,54 @@ func TestManagedInboxDiscoveryReasons(t *testing.T) {
 		result := w.discoverManagedRecordings(context.Background(), cfg, managedTestInput())
 		if !editorial.ValidScanResult(result) || result.Reason != "source_rejected" || len(result.Candidates) != 0 {
 			t.Fatalf("scan result = %+v", result)
+		}
+	})
+}
+
+func TestManagedInboxDiscoveryHoldsRejectedMultipartCandidate(t *testing.T) {
+	t.Run("same venue in-window missing caption holds early part", func(t *testing.T) {
+		w, dir := newManagedTestWorker(t)
+		cfg, inbox, _ := managedDiscoverySetup(t, w, dir)
+		valid := managedTestZip(t, managedTestRecordingID, managedTestGuildID, managedTestChannelID, managedTestStart, "Early valid part.")
+		if err := os.WriteFile(filepath.Join(inbox, "a-valid.zip"), valid, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rejected := managedTestZipInfoOnly(t, "managed-rejected", managedTestGuildID, managedTestChannelID, managedTestStart.Add(15*time.Minute))
+		if err := os.WriteFile(filepath.Join(inbox, "z-rejected.zip"), rejected, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := w.discoverManagedRecordings(context.Background(), cfg, managedTestInput())
+		if !editorial.ValidScanResult(result) || result.Reason != "source_rejected" || len(result.Candidates) != 0 {
+			t.Fatalf("scan result = %+v", result)
+		}
+		assertManagedSpoolEmpty(t, dir)
+	})
+
+	t.Run("unrelated rejected files do not poison valid part", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			rejected []byte
+		}{
+			{"corrupt unknown", []byte("not a zip")},
+			{"wrong venue", managedTestZipInfoOnly(t, "managed-wrong-venue", "100000000000000099", managedTestChannelID, managedTestStart.Add(15*time.Minute))},
+			{"out of window", managedTestZipInfoOnly(t, "managed-old", managedTestGuildID, managedTestChannelID, managedTestStart.Add(5*time.Hour))},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				w, dir := newManagedTestWorker(t)
+				cfg, inbox, _ := managedDiscoverySetup(t, w, dir)
+				valid := managedTestZip(t, managedTestRecordingID, managedTestGuildID, managedTestChannelID, managedTestStart, "Early valid part.")
+				if err := os.WriteFile(filepath.Join(inbox, "a-valid.zip"), valid, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(inbox, "z-rejected.zip"), tc.rejected, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				result := w.discoverManagedRecordings(context.Background(), cfg, managedTestInput())
+				if !editorial.ValidScanResult(result) || result.Reason != "" || len(result.Candidates) != 1 {
+					t.Fatalf("scan result = %+v", result)
+				}
+			})
 		}
 	})
 }

@@ -35,6 +35,11 @@ FULL_REWRITE = {
         }
     ]
 }
+MULTIPART_FACTS = (
+    "The brass bell rings at dusk.",
+    "A hidden staircase opens.",
+)
+MULTIPART_FULL = "\n\n".join(MULTIPART_FACTS)
 LIMERICKS = (
     "A lantern burned blue in the hall\n"
     "An iron door stood sturdy and tall\n"
@@ -95,6 +100,43 @@ class State:
         self.release_done = False
         self.release_ok = False
         self.log_lock = threading.Lock()
+        self.request_log_path = os.environ.get("MODEL_TEST_REQUEST_LOG", "").strip()
+        if "\x00" in self.request_log_path:
+            self.request_log_path = ""
+
+    def _append_log(self, path, line):
+        with self.log_lock:
+            if path == "-":
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                return
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                pass
+
+    def log_request(self, version, user):
+        if not self.request_log_path or not version.startswith("whole-analysis"):
+            return
+        data = load_object(user) or {}
+        turns = []
+        dialogue = data.get("dialogue")
+        if isinstance(dialogue, list):
+            for turn in dialogue:
+                if not isinstance(turn, dict):
+                    continue
+                cue, speaker, text = turn.get("cue"), turn.get("speaker"), turn.get("text")
+                if (
+                    isinstance(cue, int)
+                    and not isinstance(cue, bool)
+                    and isinstance(speaker, str)
+                    and isinstance(text, str)
+                ):
+                    turns.append({"cue": cue, "speaker": speaker[:256], "text": text[:4096]})
+        record = {"version": str(version)[:512], "dialogue": turns}
+        self._append_log(self.request_log_path, compact(record) + "\n")
 
     def log_call(self, version, model, effort, temperature):
         safe_temperature = None
@@ -106,18 +148,7 @@ class State:
             "effort": str(effort)[:128],
             "temperature": safe_temperature,
         }
-        line = compact(record) + "\n"
-        with self.log_lock:
-            if self.log_path == "-":
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                return
-            try:
-                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as handle:
-                    handle.write(line)
-            except OSError:
-                pass
+        self._append_log(self.log_path, compact(record) + "\n")
 
     def maybe_delay(self, version):
         if self.delay <= 0 or not version.startswith("whole-analysis"):
@@ -158,10 +189,11 @@ def load_object(text):
     return value if isinstance(value, dict) else None
 
 
-def analysis_content(user):
+def analysis_content(user, multipart=False):
     data = load_object(user) or {}
     dialogue = data.get("dialogue")
     cues = []
+    needed = 3 if multipart else 2
     if isinstance(dialogue, list):
         for turn in dialogue:
             if not isinstance(turn, dict):
@@ -169,12 +201,17 @@ def analysis_content(user):
             cue = turn.get("cue")
             if isinstance(cue, int) and not isinstance(cue, bool) and cue > 0:
                 cues.append(cue)
-            if len(cues) == 2:
+            if len(cues) == needed:
                 break
-    while len(cues) < 2:
+    while len(cues) < needed:
         cues.append(len(cues) + 1)
-    result = {
-        "facts": [
+    if multipart:
+        facts = [
+            {"fact": MULTIPART_FACTS[0], "citations": [{"cue": cues[0]}]},
+            {"fact": MULTIPART_FACTS[1], "citations": [{"cue": cues[2]}]},
+        ]
+    else:
+        facts = [
             {
                 "fact": "The lantern burns blue.",
                 "citations": [{"cue": cues[0]}],
@@ -183,7 +220,9 @@ def analysis_content(user):
                 "fact": "The player opens the iron door.",
                 "citations": [{"cue": cues[1]}],
             },
-        ],
+        ]
+    result = {
+        "facts": facts,
         "recap": [],
         "queries": [],
         "memory": [],
@@ -240,7 +279,7 @@ def review_cue(data):
     return 1
 
 
-def writer_content(user):
+def writer_content(user, multipart=False):
     data = load_object(user)
     if data is None:
         return None
@@ -254,7 +293,7 @@ def writer_content(user):
             return compact(FULL_REWRITE)
         return compact({"edits": []})
     if kind == "full":
-        return FULL_DRAFT
+        return MULTIPART_FULL if multipart else FULL_DRAFT
     if (kind == "variant" and style == "snarky") or kind == "snarky":
         return "The lantern burned blue, and then the iron door opened."
     if (kind == "variant" and style == "dramatic") or kind == "dramatic":
@@ -300,9 +339,9 @@ def limerick_content(system, user):
     return LIMERICKS[2]
 
 
-def response_content(version, system, user):
+def response_content(version, system, user, multipart=False):
     if version.startswith("whole-analysis"):
-        return analysis_content(user)
+        return analysis_content(user, multipart)
     if version.startswith("whole-verifier"):
         return compact(CLEAN_VERIFICATION)
     if version.startswith("outline-review"):
@@ -316,7 +355,7 @@ def response_content(version, system, user):
     if version.startswith("compressor"):
         return compact({"edits": []})
     if version.startswith("writer"):
-        return writer_content(user)
+        return writer_content(user, multipart)
     if version.startswith("review"):
         return review_content(user)
     return None
@@ -433,11 +472,12 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(effort, str):
             effort = req.get("effort") if isinstance(req.get("effort"), str) else ""
         self.server.state.log_call(version, model, effort, req.get("temperature"))
+        self.server.state.log_request(version, user)
         self.server.state.maybe_delay(version)
         if not self.server.state.maybe_gate(version):
             self._error(503, "gate_timeout")
             return
-        content = response_content(version, system, user)
+        content = response_content(version, system, user, bool(self.server.state.request_log_path))
         if content is None:
             self._error(500, "unexpected_request")
             return

@@ -203,30 +203,20 @@ func (a App) checkEditorialPreview(r *http.Request, campaignID, slotID string, a
 	return runID, mode, nil
 }
 
-func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	actor, ok := a.liveRole(w, r, false)
-	if !ok {
-		return
-	}
-	if !requireEditorialOperator(w, actor) {
-		return
-	}
-	campaignID := r.PathValue("id")
-	slotID := r.PathValue("slot")
+func (a App) fetchEditorialPreview(w http.ResponseWriter, r *http.Request, campaignID, slotID string, actor sessionInfo) (*editorial.Edition, bool) {
 	runID, mode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
 	if err != nil {
 		failSchedule(w, err)
-		return
+		return nil, false
 	}
 	if a.editorialRelay == nil {
 		failSchedule(w, previewUnavailable())
-		return
+		return nil, false
 	}
 	request, ok := a.editorialRelay.add(runID, mode)
 	if !ok {
 		failSchedule(w, previewUnavailable())
-		return
+		return nil, false
 	}
 	defer a.editorialRelay.remove(request.ID)
 
@@ -237,32 +227,49 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 		if edition == nil || !editorial.ValidPreviewEdition(edition) ||
 			!editorialPreviewMatchesMode(edition, request.Mode) {
 			failSchedule(w, previewUnavailable())
-			return
+			return nil, false
 		}
 		actor, ok = a.liveRole(w, r, false)
 		if !ok {
-			return
+			return nil, false
 		}
 		if !requireEditorialOperator(w, actor) {
-			return
+			return nil, false
 		}
 		currentRunID, currentMode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, runID)
 		if err != nil {
 			failSchedule(w, err)
-			return
+			return nil, false
 		}
 		if currentRunID != runID || currentMode != request.Mode ||
 			!editorialPreviewMatchesMode(edition, currentMode) {
 			failSchedule(w, previewUnavailable())
-			return
+			return nil, false
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		send(w, http.StatusOK, *edition)
+		return edition, true
 	case <-timer.C:
 		failSchedule(w, previewUnavailable())
+		return nil, false
 	case <-r.Context().Done():
+		return nil, false
+	}
+}
+
+func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	actor, ok := a.liveRole(w, r, false)
+	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
+	edition, ok := a.fetchEditorialPreview(w, r, r.PathValue("id"), r.PathValue("slot"), actor)
+	if !ok {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	send(w, http.StatusOK, *edition)
 }
 
 func (a App) authenticateEditorialWorker(w http.ResponseWriter, r *http.Request) bool {

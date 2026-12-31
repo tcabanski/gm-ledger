@@ -223,6 +223,20 @@ function normalizePreview(data) {
   };
 }
 
+function editorialDownloadFilename(disposition, fallback) {
+  const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition || '');
+  if (match) {
+    const raw = match[1].trim().replace(/"$/, '');
+    try {
+      const decoded = decodeURIComponent(raw);
+      if (decoded && !/[\\/\r\n]/.test(decoded)) return decoded;
+    } catch {
+      if (raw && !/[\\/\r\n]/.test(raw)) return raw;
+    }
+  }
+  return `${fallback || 'recap'}.pdf`;
+}
+
 function editorialErrorMessage(err, preview) {
   if (!(err instanceof EditorialError)) {
     return 'Network error. Check your connection and try again.';
@@ -322,6 +336,8 @@ export function EditorialPanel({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState('');
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
   const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState(null);
   const [modelRoutingOpen, setModelRoutingOpen] = useState(false);
@@ -353,6 +369,7 @@ export function EditorialPanel({
     setPreview(null);
     setSelectedIndex(0);
     setPreviewError('');
+    setDownloadError('');
   }, []);
 
   useEffect(() => {
@@ -387,6 +404,8 @@ export function EditorialPanel({
     setSelectedIndex(0);
     setPreviewing(false);
     setPreviewError('');
+    setDownloading(false);
+    setDownloadError('');
     setSelection(null);
     setModelRoutingOpen(false);
     setActionReload(false);
@@ -531,11 +550,16 @@ export function EditorialPanel({
     try {
       const body =
         managed && selection
-          ? {
-              digest: selection.digest,
-              identity: selection.identity,
-              mapping: selection.mapping,
-            }
+          ? selection.parts
+            ? {
+                parts: selection.parts.map(({ digest, identity }) => ({ digest, identity })),
+                mapping: selection.mapping,
+              }
+            : {
+                digest: selection.digest,
+                identity: selection.identity,
+                mapping: selection.mapping,
+              }
           : undefined;
       const data = await editorialRequest(base, {
         method: 'POST',
@@ -778,6 +802,63 @@ export function EditorialPanel({
     }
   }
 
+  async function downloadRecap(document) {
+    if (!base || downloading || !document?.kind) return;
+    const controller = beginAction();
+    setDownloading(true);
+    setDownloadError('');
+    try {
+      const response = await fetch(
+        `${base}/pdf?kind=${encodeURIComponent(document.kind)}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/pdf' },
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok) {
+        let code = '';
+        try {
+          const data = await response.json();
+          if (typeof data?.error === 'string') code = data.error;
+        } catch {
+          code = '';
+        }
+        throw new EditorialError(response.status, code);
+      }
+      const blob = await response.blob();
+      const filename = editorialDownloadFilename(
+        response.headers.get('Content-Disposition'),
+        document.kind,
+      );
+      const url = URL.createObjectURL(blob);
+      const link = window.document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.rel = 'noopener';
+      window.document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      if (err instanceof EditorialError && err.status === 401) {
+        clearDraft();
+        onUnauthorized();
+        return;
+      }
+      if (err instanceof EditorialError && (err.status === 403 || err.status === 404)) {
+        clearDraft();
+      }
+      setDownloadError(editorialErrorMessage(err, false));
+    } finally {
+      actionControllers.current.delete(controller);
+      if (!controller.signal.aborted) setDownloading(false);
+    }
+  }
+
   function hideRecap() {
     clearDraft();
   }
@@ -796,6 +877,12 @@ export function EditorialPanel({
   if (managedOnly && loaded && !loadError && !managed) return null;
   const selectedDocument = preview?.documents?.[selectedIndex] || preview?.documents?.[0] || null;
   const findings = selectedDocument?.review?.findings || [];
+  const downloadReady =
+    !preview?.legacy &&
+    selectedDocument?.kind &&
+    selectedDocument.kind !== 'teaser' &&
+    (selectedDocument.state === 'accepted' ||
+      selectedDocument.state === 'accepted with warnings');
 
   return (
     <section aria-labelledby="editorial-heading" className="editorial">
@@ -924,6 +1011,11 @@ export function EditorialPanel({
                   {previewError}
                 </p>
               )}
+              {downloadError && (
+                <p role="alert" className="error">
+                  {downloadError}
+                </p>
+              )}
               {preview && selectedDocument && (
                 <div className="editorial-preview">
                   <h3 ref={previewHeadingRef} tabIndex={-1}>
@@ -935,7 +1027,10 @@ export function EditorialPanel({
                       <select
                         id="editorial-draft-variant"
                         value={selectedIndex}
-                        onChange={(event) => setSelectedIndex(Number(event.target.value))}
+                        onChange={(event) => {
+                          setSelectedIndex(Number(event.target.value));
+                          setDownloadError('');
+                        }}
                       >
                         {preview.documents.map((document, index) => (
                           <option key={`${document.kind}-${index}`} value={index}>
@@ -988,6 +1083,15 @@ export function EditorialPanel({
                     </ul>
                   )}
                   <div className="editorial-draft">{selectedDocument.draft}</div>
+                  {downloadReady && (
+                    <button
+                      type="button"
+                      onClick={() => downloadRecap(selectedDocument)}
+                      disabled={downloading}
+                    >
+                      {downloading ? 'Downloading PDF…' : 'Download PDF'}
+                    </button>
+                  )}
                   {managed && !preview.legacy && preview.evidence && (
                     <details className="editorial-evidence">
                       <summary>Verified evidence</summary>

@@ -399,8 +399,7 @@ func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 	var selection editorial.RecordingSelection
 	if managed {
 		if err := readManagedScanJSON(w, r, &selection); err != nil ||
-			!editorial.ValidRecordingSelection(selection) ||
-			selection.Digest == selection.Identity {
+			!editorial.ValidRecordingSelection(selection) {
 			fail(w, http.StatusUnprocessableEntity, "invalid_request")
 			return
 		}

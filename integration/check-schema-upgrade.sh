@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Optional guarded migration 006 upgrade probe on a fresh disposable socket DB.
+# Optional guarded migration 006/007 upgrade probe on a fresh disposable socket DB.
 # Usage: LEDGER_CHECK_SCHEMA_UPGRADE=1 LEDGER_SCHEMA_BASELINE_BIN=/abs/path/server \
 #        bash integration/check-schema-upgrade.sh
 set -Eeuo pipefail
@@ -144,7 +144,9 @@ row_after=$(psql_value "select row_to_json(a)::text from (select id, name from a
 [ "$row_after" = "$row_before" ] || fatal "synthetic row changed across migrations: '$row_before' -> '$row_after'"
 checksum006=$(psql_value "select migration_006_checksum from gm_ledger_meta where singleton")
 [[ "$checksum006" =~ ^[0-9a-f]{64}$ ]] || fatal "migration 006 checksum missing after migrate"
-echo "ok: current migrate applied 006 twice; synthetic row unchanged and 006 checksum recorded"
+checksum007=$(psql_value "select migration_007_checksum from gm_ledger_meta where singleton")
+[[ "$checksum007" =~ ^[0-9a-f]{64}$ ]] || fatal "migration 007 checksum missing after migrate"
+echo "ok: current migrate applied 006 and 007 twice; synthetic row unchanged and 006/007 checksums recorded"
 
 if "$baseline" register-worker >"$scratch/logs/baseline-refuse.log" 2>&1; then
     fatal "earlier baseline binary accepted migration 006 schema"

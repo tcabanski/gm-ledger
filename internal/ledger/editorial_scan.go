@@ -129,6 +129,7 @@ func sameManagedScanResult(a, b editorial.ScanResult) bool {
 	for i := range a.Candidates {
 		ca, cb := a.Candidates[i], b.Candidates[i]
 		if ca.Digest != cb.Digest || ca.Identity != cb.Identity ||
+			!sameRecordingParts(ca.Parts, cb.Parts) ||
 			len(ca.Speakers) != len(cb.Speakers) {
 			return false
 		}

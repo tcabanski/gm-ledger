@@ -127,6 +127,7 @@ func (a *App) Handler() (http.Handler, error) {
 			app.mountManagedScanSchedule(mux)
 		}
 		mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/preview", app.previewEditorial)
+		mux.HandleFunc("GET /api/campaigns/{id}/slots/{slot}/editorial/pdf", app.downloadEditorialPDF)
 		mux.HandleFunc("POST /api/worker/v1/editorial/preview/claim", app.claimEditorialPreview)
 		mux.HandleFunc("POST /api/worker/v1/editorial/preview/{request}", app.settleEditorialPreview)
 	}

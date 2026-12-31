@@ -6,6 +6,11 @@ const POLL_ACTIVE_MS = 1500;
 const POLL_RETRY_MS = 3000;
 const MAX_CANDIDATES = 8;
 const MAX_SPEAKERS = 48;
+const MIN_PARTS = 2;
+const MAX_PARTS = 8;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const DISCORD_ID_RE = /^[1-9][0-9]{16,19}$/;
+const encoder = new TextEncoder();
 
 class IntakeError extends Error {
   constructor(status, code) {
@@ -45,6 +50,37 @@ async function intakeRequest(path, { method = 'GET', csrf, revision, signal } = 
   return data;
 }
 
+function validRecordingPair(digest, identity) {
+  return (
+    SHA256_RE.test(digest) &&
+    SHA256_RE.test(identity) &&
+    digest !== identity
+  );
+}
+
+function validSpeakerLabel(label) {
+  if (!label || encoder.encode(label).length > 200) return false;
+  for (const char of label) {
+    const code = char.codePointAt(0);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function candidateKey(candidate) {
+  return candidate.parts
+    ? candidate.parts.map((part) => part.digest).join(':')
+    : candidate.digest;
+}
+
+function candidateLabel(candidate, index) {
+  if (candidate.parts) {
+    const endings = candidate.parts.map((part) => part.digest.slice(-8)).join(', ');
+    return `Recording ${index + 1} — ${candidate.parts.length} recording parts for one recap: digest endings ${endings}`;
+  }
+  return `Recording ${index + 1} — digest ending ${candidate.digest.slice(-8)}`;
+}
+
 function normalizeRecordingsView(data) {
   const invalid = () => {
     throw new IntakeError(502, 'invalid_recordings');
@@ -55,12 +91,46 @@ function normalizeRecordingsView(data) {
   const rawCandidates = data.candidates === undefined ? [] : data.candidates;
   if (!Array.isArray(rawCandidates) || rawCandidates.length > MAX_CANDIDATES) invalid();
   const seenDigests = new Set();
+  const seenIdentities = new Set();
   const candidates = rawCandidates.map((candidate) => {
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) invalid();
-    const digest = typeof candidate.digest === 'string' ? candidate.digest : '';
-    const identity = typeof candidate.identity === 'string' ? candidate.identity : '';
-    if (!digest || !identity || seenDigests.has(digest)) invalid();
-    seenDigests.add(digest);
+    const hasParts = Object.prototype.hasOwnProperty.call(candidate, 'parts');
+    if (
+      hasParts &&
+      (Object.prototype.hasOwnProperty.call(candidate, 'digest') ||
+        Object.prototype.hasOwnProperty.call(candidate, 'identity'))
+    ) {
+      invalid();
+    }
+    let recording;
+    if (hasParts) {
+      if (!Array.isArray(candidate.parts) || candidate.parts.length < MIN_PARTS || candidate.parts.length > MAX_PARTS) {
+        invalid();
+      }
+      const parts = candidate.parts.map((part) => {
+        if (!part || typeof part !== 'object' || Array.isArray(part)) invalid();
+        const digest = typeof part.digest === 'string' ? part.digest : '';
+        const identity = typeof part.identity === 'string' ? part.identity : '';
+        if (
+          !validRecordingPair(digest, identity) ||
+          seenDigests.has(digest) ||
+          seenIdentities.has(identity)
+        ) {
+          invalid();
+        }
+        seenDigests.add(digest);
+        seenIdentities.add(identity);
+        return { digest, identity };
+      });
+      recording = { parts };
+    } else {
+      const digest = typeof candidate.digest === 'string' ? candidate.digest : '';
+      const identity = typeof candidate.identity === 'string' ? candidate.identity : '';
+      if (!validRecordingPair(digest, identity) || seenDigests.has(digest) || seenIdentities.has(identity)) invalid();
+      seenDigests.add(digest);
+      seenIdentities.add(identity);
+      recording = { digest, identity };
+    }
     if (
       !Array.isArray(candidate.speakers) ||
       candidate.speakers.length === 0 ||
@@ -72,12 +142,17 @@ function normalizeRecordingsView(data) {
     const speakers = candidate.speakers.map((speaker) => {
       if (!speaker || typeof speaker !== 'object' || Array.isArray(speaker)) invalid();
       const label = typeof speaker.label === 'string' ? speaker.label : '';
-      if (!label || seenLabels.has(label)) invalid();
+      if (!validSpeakerLabel(label) || seenLabels.has(label)) invalid();
       seenLabels.add(label);
-      const suggestedId = typeof speaker.suggestedId === 'string' ? speaker.suggestedId : '';
+      let suggestedId = '';
+      if (Object.prototype.hasOwnProperty.call(speaker, 'suggestedId')) {
+        if (typeof speaker.suggestedId !== 'string') invalid();
+        suggestedId = speaker.suggestedId;
+        if (suggestedId && !DISCORD_ID_RE.test(suggestedId)) invalid();
+      }
       return { label, suggestedId };
     });
-    return { digest, identity, speakers };
+    return { ...recording, speakers };
   });
   return { status: data.status, reason, candidates };
 }
@@ -348,8 +423,9 @@ export function EditorialIntake({
         status: view.status,
         reason: view.reason,
         candidates: view.candidates.map((candidate) => [
-          candidate.digest,
-          candidate.identity,
+          candidate.parts
+            ? candidate.parts.map((part) => [part.digest, part.identity])
+            : [candidate.digest, candidate.identity],
           candidate.speakers.map((speaker) => [speaker.label, speaker.suggestedId]),
         ]),
       })
@@ -434,11 +510,18 @@ export function EditorialIntake({
     for (const speaker of selectedCandidate.speakers) {
       selectedMapping[speaker.label] = mapping[speaker.label];
     }
-    callback({
-      digest: selectedCandidate.digest,
-      identity: selectedCandidate.identity,
-      mapping: selectedMapping,
-    });
+    callback(
+      selectedCandidate.parts
+        ? {
+            parts: selectedCandidate.parts.map(({ digest, identity }) => ({ digest, identity })),
+            mapping: selectedMapping,
+          }
+        : {
+            digest: selectedCandidate.digest,
+            identity: selectedCandidate.identity,
+            mapping: selectedMapping,
+          },
+    );
   }, [confirmedValid, selectedCandidate, mapping, view?.status]);
 
   useEffect(() => {
@@ -594,7 +677,7 @@ export function EditorialIntake({
               >
                 <legend>Choose recording</legend>
                 {view.candidates.map((candidate, index) => (
-                  <label key={candidate.digest} className="schedule-choice">
+                  <label key={candidateKey(candidate)} className="schedule-choice">
                     <input
                       type="radio"
                       name={`${idPrefix}-recording`}
@@ -602,9 +685,7 @@ export function EditorialIntake({
                       checked={chosenIndex === index}
                       onChange={() => chooseCandidate(index)}
                     />
-                    <span>
-                      Recording {index + 1} — digest ending {candidate.digest.slice(-8)}
-                    </span>
+                    <span>{candidateLabel(candidate, index)}</span>
                   </label>
                 ))}
                 {needsChoice && (
@@ -626,6 +707,13 @@ export function EditorialIntake({
 
           {selectedCandidate && (
             <>
+              {selectedCandidate.parts && (
+                <p role="note" className="hint">
+                  Captions between recording parts may be missing. Missing speech will not be
+                  invented or filled in; the recap uses only the captions present in those parts.
+                </p>
+              )}
+
               {!castLoaded && !castError && (
                 <p role="status" className="hint">
                   Loading current cast…

@@ -4,25 +4,64 @@
 package chronicler
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	adapterMaxLibrarySources     = 16
-	adapterMaxLibrarySourceBytes = int64(256 << 10)
-	adapterMaxLibraryTotalBytes  = int64(1 << 20)
-	adapterMaxLibraryParts       = 512
-	adapterMaxLibraryTotalParts  = 1024
+	adapterMaxLibrarySources       = 16
+	adapterMaxLibrarySourceBytes   = int64(256 << 10)
+	adapterMaxLibraryTotalBytes    = int64(1 << 20)
+	adapterMaxLibraryPDFBytes      = int64(maxPDFBytes)
+	adapterMaxLibraryPDFTotalBytes = int64(maxPDFBytes)
+	adapterMaxLibraryParts         = 512
+	adapterMaxLibraryTotalParts    = 1024
+	adapterPDFExtractTimeout       = 30 * time.Second
 )
+
+func adapterLibraryMaxBytes(path string) int64 {
+	if strings.EqualFold(filepath.Ext(path), ".pdf") {
+		return adapterMaxLibraryPDFBytes
+	}
+	return adapterMaxLibrarySourceBytes
+}
+
+func adapterPDFSignature(path string) error {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return errors.New("library PDF invalid")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || !adapterOwner(info) ||
+		info.Mode().Perm()&0o077 != 0 || info.Size() < 8 {
+		return errors.New("library PDF invalid")
+	}
+	head := make([]byte, 5)
+	if _, err := io.ReadFull(file, head); err != nil || string(head) != "%PDF-" {
+		return errors.New("library PDF invalid")
+	}
+	tailSize := min(info.Size(), int64(1024))
+	tail := make([]byte, tailSize)
+	if _, err := file.ReadAt(tail, info.Size()-tailSize); err != nil ||
+		!bytes.HasSuffix(bytes.TrimSpace(tail), []byte("%%EOF")) {
+		return errors.New("library PDF invalid")
+	}
+	return nil
+}
 
 // LedgerLibrarySource is one explicit, launcher-approved local reference.
 type LedgerLibrarySource struct {
@@ -89,39 +128,46 @@ func adapterLibraryFileInfo(path string, maxBytes int64) (os.FileInfo, error) {
 	return info, nil
 }
 
-func readAdapterLibraryFile(path string, maxBytes int64) ([]byte, error) {
+func readAdapterLibraryFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
 	info, err := adapterLibraryFileInfo(path, maxBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, errors.New("library source unavailable")
+		return nil, nil, errors.New("library source unavailable")
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
 		!adapterOwner(opened) || opened.Mode().Perm()&0o077 != 0 ||
 		opened.Size() < 1 || opened.Size() > maxBytes {
-		return nil, errors.New("library source changed")
+		return nil, nil, errors.New("library source changed")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil || int64(len(data)) != opened.Size() || int64(len(data)) > maxBytes {
-		return nil, errors.New("library source unreadable or oversized")
+		return nil, nil, errors.New("library source unreadable or oversized")
 	}
-	return data, nil
+	after, err := file.Stat()
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(opened, after) ||
+		!os.SameFile(info, after) || after.Size() != opened.Size() ||
+		!after.ModTime().Equal(opened.ModTime()) {
+		return nil, nil, errors.New("library source changed")
+	}
+	return data, after, nil
 }
 
 func adapterLibrarySource(path string, src LedgerLibrarySource) (librarySource, error) {
 	base := librarySource{
-		ID:         hash([]byte("ledger-library:" + path)),
-		Name:       filepath.Base(path),
-		Revision:   1,
-		Role:       src.Role,
-		Scope:      src.Scope,
-		Number:     src.Number,
-		Path:       path,
-		Restricted: src.Restricted,
+		ID:             hash([]byte("ledger-library:" + path)),
+		Name:           filepath.Base(path),
+		Revision:       1,
+		Role:           src.Role,
+		Scope:          src.Scope,
+		Number:         src.Number,
+		Path:           path,
+		Restricted:     src.Restricted,
+		ReaderRevision: currentLibraryReaderRevision(),
 	}
 	if err := validateLibrarySource(base); err != nil {
 		return librarySource{}, errors.New("invalid library source assignment")
@@ -141,16 +187,17 @@ func validateLedgerLibrarySpec(spec Spec) error {
 		return errors.New("too many library sources")
 	}
 	seen := map[string]bool{}
-	var total int64
+	var total, pdfTotal int64
 	for _, entry := range spec.Library {
 		path, err := adapterLibraryPath(entry.Path)
 		if err != nil {
 			return errors.New("library source path invalid")
 		}
-		switch strings.ToLower(filepath.Ext(path)) {
-		case ".md", ".markdown", ".txt":
+		ext := strings.ToLower(filepath.Ext(path))
+		switch ext {
+		case ".md", ".markdown", ".txt", ".pdf":
 		default:
-			return errors.New("library source must be markdown or text")
+			return errors.New("library source must be markdown, text or PDF")
 		}
 		if seen[path] {
 			return errors.New("duplicate library source path")
@@ -162,9 +209,19 @@ func validateLedgerLibrarySpec(spec Spec) error {
 		if _, err := adapterLibrarySource(path, entry); err != nil {
 			return err
 		}
-		info, err := adapterLibraryFileInfo(path, adapterMaxLibrarySourceBytes)
+		info, err := adapterLibraryFileInfo(path, adapterLibraryMaxBytes(path))
 		if err != nil {
 			return err
+		}
+		if ext == ".pdf" {
+			if err := adapterPDFSignature(path); err != nil {
+				return err
+			}
+			pdfTotal += info.Size()
+			if pdfTotal > adapterMaxLibraryPDFTotalBytes {
+				return errors.New("library PDF sources exceed total size limit")
+			}
+			continue
 		}
 		total += info.Size()
 		if total > adapterMaxLibraryTotalBytes {
@@ -278,6 +335,139 @@ func adapterLibraryContent(parts []SourcePart) []byte {
 	return []byte(content.String())
 }
 
+func adapterLibraryProjection(parts []SourcePart) string {
+	var projection strings.Builder
+	write := func(value string) {
+		projection.WriteString(strconv.Itoa(len(value)))
+		projection.WriteByte(':')
+		projection.WriteString(value)
+	}
+	for _, part := range parts {
+		write(part.Locator)
+		write(part.Heading)
+		write(part.Text)
+		write(strconv.Itoa(part.Page))
+		write(strconv.Itoa(part.Start))
+		write(strconv.Itoa(part.End))
+	}
+	return hash([]byte(projection.String()))
+}
+
+type adapterPDFBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *adapterPDFBuffer) Write(p []byte) (int, error) {
+	if b.overflow {
+		return len(p), nil
+	}
+	if b.buf.Len()+len(p) > b.limit {
+		b.overflow = true
+		b.buf.Reset()
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+// extractAdapterPDFText runs the local poppler reader with explicit bounds on
+// input pages, runtime and output. Original bytes are staged privately so the
+// extractor reads the exact bytes that were pinned.
+func extractAdapterPDFText(ctx context.Context, stateDir string, raw []byte) (string, error) {
+	if !bytes.HasPrefix(raw, []byte("%PDF-")) {
+		return "", errors.New("library PDF invalid")
+	}
+	bin, err := exec.LookPath("pdftotext")
+	if err != nil {
+		return "", errors.New("library PDF reader unavailable")
+	}
+	file, err := os.CreateTemp(stateDir, ".library-pdf-*")
+	if err != nil && stateDir != "" {
+		file, err = os.CreateTemp("", ".library-pdf-*")
+	}
+	if err != nil {
+		return "", errors.New("library PDF staging unavailable")
+	}
+	path := file.Name()
+	defer os.Remove(path)
+	_, writeErr := file.Write(raw)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		return "", errors.New("library PDF staging failed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, adapterPDFExtractTimeout)
+	defer cancel()
+	var out, stderr adapterPDFBuffer
+	out.limit = maxPDFText
+	stderr.limit = 4096
+	cmd := exec.CommandContext(runCtx, bin, "-q", "-layout", "-enc", "UTF-8",
+		"-f", "1", "-l", strconv.Itoa(maxSourcePages+1), path, "-")
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", errors.New("library PDF extraction failed")
+	}
+	if out.overflow {
+		return "", errors.New("library PDF text exceeds size limit")
+	}
+	text, err := sourceText(out.buf.Bytes())
+	if err != nil || len(text) > maxPDFText {
+		return "", errors.New("library PDF text invalid")
+	}
+	return text, nil
+}
+
+func adapterPDFParts(text string) ([]SourcePart, error) {
+	pages := strings.Split(text, "\f")
+	if len(pages) > 0 && pages[len(pages)-1] == "" {
+		pages = pages[:len(pages)-1]
+	}
+	if len(pages) > maxSourcePages {
+		return nil, errors.New("library PDF exceeds page limit")
+	}
+	var blocks materialBlocks
+	linesTotal := 0
+	for pageIndex, page := range pages {
+		if strings.TrimSpace(page) == "" {
+			continue
+		}
+		if err := blocks.flush(); err != nil {
+			return nil, errors.New("library PDF exceeds section limit")
+		}
+		blocks.page = pageIndex + 1
+		for lineIndex, rawLine := range strings.Split(page, "\n") {
+			linesTotal++
+			if linesTotal > maxPDFLines {
+				return nil, errors.New("library PDF exceeds line limit")
+			}
+			line := strings.TrimRight(rawLine, " \t")
+			if heading := historyHeading.FindStringSubmatch(strings.TrimLeft(line, " \t")); heading != nil {
+				title := strings.TrimSpace(materialClosingHashes.ReplaceAllString(heading[2], ""))
+				if title != "" {
+					if err := blocks.line("", lineIndex+1, len(heading[1]), title); err != nil {
+						return nil, errors.New("library PDF heading invalid")
+					}
+					continue
+				}
+			}
+			if err := blocks.line(line, lineIndex+1, 0, ""); err != nil {
+				return nil, errors.New("library PDF section invalid")
+			}
+		}
+	}
+	if err := blocks.flush(); err != nil {
+		return nil, errors.New("library PDF exceeds section limit")
+	}
+	if len(blocks.parts) == 0 {
+		return nil, errors.New("library PDF has no usable text")
+	}
+	return blocks.parts, nil
+}
+
 func indexLedgerLibrary(ctx context.Context, a *App, spec Spec) error {
 	if len(spec.Library) == 0 {
 		return nil
@@ -286,9 +476,12 @@ func indexLedgerLibrary(ctx context.Context, a *App, spec Spec) error {
 		return err
 	}
 	type preparedSource struct {
-		source librarySource
-		raw    []byte
-		parts  []SourcePart
+		source        librarySource
+		content       []byte
+		digest        string
+		contentDigest string
+		material      string
+		parts         []SourcePart
 	}
 	var prepared []preparedSource
 	totalParts := 0
@@ -305,13 +498,37 @@ func indexLedgerLibrary(ctx context.Context, a *App, spec Spec) error {
 		if !libraryEligible(base, spec.Number) {
 			continue
 		}
-		raw, err := readAdapterLibraryFile(path, adapterMaxLibrarySourceBytes)
+		raw, info, err := readAdapterLibraryFile(path, adapterLibraryMaxBytes(path))
 		if err != nil {
 			return err
 		}
-		parts, err := adapterLibraryParts(base, raw, spec.Number)
-		if err != nil {
-			return err
+		base.Size = info.Size()
+		if device, inode, ok := m4StatIdentity(info); ok {
+			base.Device, base.Inode = device, inode
+		}
+		var parts []SourcePart
+		var content []byte
+		if strings.EqualFold(filepath.Ext(path), ".pdf") {
+			text, err := extractAdapterPDFText(ctx, spec.StateDir, raw)
+			if err != nil {
+				return err
+			}
+			if playedRole(base.Role) {
+				parts, err = adapterHistoryParts(base, []byte(text), spec.Number)
+				content = adapterLibraryContent(parts)
+			} else {
+				parts, err = adapterPDFParts(text)
+				content = raw
+			}
+			if err != nil {
+				return err
+			}
+		} else {
+			parts, err = adapterLibraryParts(base, raw, spec.Number)
+			if err != nil {
+				return err
+			}
+			content = adapterLibraryContent(parts)
 		}
 		if len(parts) == 0 {
 			continue
@@ -320,7 +537,20 @@ func indexLedgerLibrary(ctx context.Context, a *App, spec Spec) error {
 			return errors.New("library source exceeds section limit")
 		}
 		totalParts += len(parts)
-		prepared = append(prepared, preparedSource{source: base, raw: adapterLibraryContent(parts), parts: parts})
+		digest := hash(raw)
+		contentDigest := hash(content)
+		material := digest + ":ledger:" + currentLibraryReaderRevision()
+		if playedRole(base.Role) {
+			material = digest + ":ledger:" + adapterLibraryProjection(parts) + ":" + currentLibraryReaderRevision()
+		}
+		prepared = append(prepared, preparedSource{
+			source:        base,
+			content:       content,
+			digest:        digest,
+			contentDigest: contentDigest,
+			material:      material,
+			parts:         parts,
+		})
 	}
 	if len(prepared) == 0 {
 		return nil
@@ -331,19 +561,25 @@ func indexLedgerLibrary(ctx context.Context, a *App, spec Spec) error {
 	}
 	defer tx.Rollback()
 	for _, item := range prepared {
-		var revision int
-		if err := tx.QueryRow(`SELECT COALESCE(MAX(revision),0) FROM library_assignments WHERE campaign=? AND id=?`,
-			spec.CampaignID, item.source.ID).Scan(&revision); err != nil {
+		item.source.Revision = 1
+		actual, err := libraryRevision(tx, spec.CampaignID, item.source.ID, 0)
+		if err == nil {
+			candidate := item.source
+			candidate.Revision = actual.Revision
+			candidate.Parts = len(item.parts)
+			if actual.Digest == item.digest && actual.Material == item.material &&
+				actual.librarySource == candidate {
+				continue
+			}
+			item.source.Revision = actual.Revision + 1
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return errors.New("library assignment revision unavailable")
 		}
-		item.source.Revision = revision + 1
 		item.source.Parts = len(item.parts)
-		digest := hash(item.raw)
-		material := digest + ":ledger"
-		if err := libraryIndex(tx, digest, material, item.raw, item.parts); err != nil {
+		if err := libraryIndex(tx, item.contentDigest, item.material, item.content, item.parts); err != nil {
 			return errors.New("library source indexing failed")
 		}
-		if err := libraryInsert(tx, spec.CampaignID, libraryEntry{librarySource: item.source, Digest: digest, Material: material}); err != nil {
+		if err := libraryInsert(tx, spec.CampaignID, libraryEntry{librarySource: item.source, Digest: item.digest, Material: item.material}); err != nil {
 			return errors.New("library source assignment failed")
 		}
 	}

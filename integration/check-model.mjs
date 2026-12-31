@@ -232,9 +232,18 @@ async function modelMain() {
     await page.setViewportSize({ width, height: 900 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `viewport ${width} horizontal overflow`);
     assert(await label.isVisible() && await select.isVisible(), `viewport ${width} label/select hidden`);
-    await ed.getByRole('button', { name: 'Hide private recap' }).focus(); await page.keyboard.press('Shift+Tab');
+    const hide = ed.getByRole('button', { name: 'Hide private recap' });
+    const download = ed.getByRole('button', { name: 'Download PDF' });
+    await hide.focus();
+    await page.keyboard.press('Shift+Tab');
+    assert(await download.evaluate((el) => el === document.activeElement && el.matches(':focus-visible')), `viewport ${width} Download PDF lacked keyboard focus`);
+    await page.keyboard.press('Shift+Tab');
     assert(await select.evaluate((el) => el === document.activeElement && el.matches(':focus-visible')), `viewport ${width} select lacked keyboard focus`);
   }
+  await pick('full');
+  assert(await ed.getByRole('button', { name: 'Download PDF' }).isVisible(), 'Download PDF control missing for accepted selected recap');
+  await pick('teaser');
+  assert((await ed.getByRole('button', { name: 'Download PDF' }).count()) === 0, 'Download PDF control shown for teaser');
   await pick('full');
   const anon = await browser.newContext();
   try {
@@ -242,9 +251,36 @@ async function modelMain() {
     assert(r.status() === 401, `anonymous preview status=${r.status()}`);
     assert((r.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'anonymous preview missing no-store');
     assert(!edition.documents.some((d) => body.includes(d.draft)), 'anonymous preview leaked draft text');
+    const pdf = await anon.request.get(`${cfg.origin}${eq}/pdf?kind=full`, { failOnStatusCode: false }), pdfText = await pdf.text();
+    assert(pdf.status() === 401, `anonymous PDF status=${pdf.status()}`);
+    assert((pdf.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'anonymous PDF missing no-store');
+    assert(!pdfText.includes('%PDF-') && !edition.documents.some((d) => pdfText.includes(d.draft)), 'anonymous PDF leaked bytes');
   } finally { await anon.close(); }
+  const pdfResp = await ctx.request.get(`${cfg.origin}${eq}/pdf?kind=${encodeURIComponent('full')}`, { failOnStatusCode: false });
+  const pdfBytes = await pdfResp.body(), pdfDisposition = pdfResp.headers()['content-disposition'] || '';
+  assert(pdfResp.status() === 200, `PDF status=${pdfResp.status()}`);
+  assert((pdfResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'PDF missing no-store');
+  assert((pdfResp.headers()['content-type'] || '') === 'application/pdf', `PDF content-type=${pdfResp.headers()['content-type']}`);
+  assert(/^attachment;/.test(pdfDisposition) && /\.pdf/.test(pdfDisposition) && !/[\r\n]/.test(pdfDisposition), `PDF disposition=${pdfDisposition}`);
+  assert(pdfBytes.subarray(0, 5).toString() === '%PDF-', 'PDF body missing header');
+  if (reviewDir) {
+    fs.mkdirSync(reviewDir, { recursive: true });
+    fs.writeFileSync(path.join(reviewDir, 'model-accepted-recap.pdf'), pdfBytes);
+  }
+  const teaserPdf = await ctx.request.get(`${cfg.origin}${eq}/pdf?kind=teaser`, { failOnStatusCode: false });
+  const teaserPdfText = await teaserPdf.text();
+  assert(teaserPdf.status() === 422 && teaserPdfText.includes('invalid_request'), `teaser PDF status=${teaserPdf.status()} body=${teaserPdfText}`);
+  assert((teaserPdf.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'teaser PDF missing no-store');
+  assert(!teaserPdfText.includes('%PDF-') && !edition.documents.some((d) => teaserPdfText.includes(d.draft)), 'teaser PDF leaked bytes');
+  const [pdfDownload, pdfDownloadResp] = await Promise.all([
+    page.waitForEvent('download'),
+    page.waitForResponse((r) => r.url() === `${cfg.origin}${eq}/pdf?kind=full` && r.request().method() === 'GET'),
+    ed.getByRole('button', { name: 'Download PDF' }).click(),
+  ]);
+  assert(pdfDownloadResp.status() === 200, `UI PDF status=${pdfDownloadResp.status()}`);
+  assert(/\.pdf$/.test(pdfDownload.suggestedFilename()), `UI PDF filename=${pdfDownload.suggestedFilename()}`);
   // Revoked-session preview auth is covered by the existing M3 check.
-  pass('browser rendered selected drafts by option value; 320/390/1440 fit with keyboard focus; anonymous preview 401 no-store no text');
+  pass('browser rendered selected drafts by option value; 320/390/1440 fit with keyboard focus; anonymous preview/PDF 401 no-store no text; accepted PDF no-store safe filename, teaser denied');
   const saved = JSON.parse(fs.readFileSync(path.join(cfg.sandbox, 'model-state', runId, 'result.json'), 'utf8'));
   assert(Array.isArray(saved.evidence) && saved.evidence.some((entry) => entry.facts?.length === 2), 'engine result evidence fixture missing');
   assert(saved.documents.length === 6 && saved.documents.every((d) => edition.documents.some((p) => p.kind === d.kind && p.draft === d.text)), 'result.json readback mismatch');
@@ -304,13 +340,14 @@ async function managedMain() {
   assert(made.status === 0, `model-fixture.py failed: ${made.stderr}`);
   const fixtureDigest = sha256(fs.readFileSync(zipAbs));
   const fixtureIdentity = sha256('rec-model-lantern-check');
-  const rewriteFixture = (name, id = 'rec-model-lantern-check', start = '2026-01-02T19:00:00Z') => {
-    const script = 'import copy, sys, zipfile\nsrc, dst, rec_id, start = sys.argv[1:5]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: " + rec_id)\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: " + start)\n            if f"Recording ID: {rec_id}" not in text or f"Start Time: {start}" not in text: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
+  const rewriteFixture = (name, id = 'rec-model-lantern-check', start = '2026-01-02T19:00:00Z', captions = '') => {
+    const script = 'import copy, sys, zipfile\nsrc, dst, rec_id, start = sys.argv[1:5]\ncaptions = sys.argv[5] if len(sys.argv) > 5 else ""\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: " + rec_id)\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: " + start)\n            if f"Recording ID: {rec_id}" not in text or f"Start Time: {start}" not in text: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        elif orig.filename == "session/captions.srt" and captions:\n            data = captions.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
     const dst = path.join(fixtureDir, name);
-    const result = spawnSync('python3', ['-c', script, zipAbs, dst, id, start], { encoding: 'utf8' });
+    const result = spawnSync('python3', ['-c', script, zipAbs, dst, id, start, captions], { encoding: 'utf8' });
     assert(result.status === 0, `${name} fixture rewrite failed: ${result.stderr}`);
     return dst;
   };
+  const snap = () => ({ vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) });
   const repackAbs = rewriteFixture('repacked.zip');
   const repackedDigest = sha256(fs.readFileSync(repackAbs));
   assert(repackedDigest !== fixtureDigest, 'repacked fixture did not change digest');
@@ -346,6 +383,29 @@ async function managedMain() {
     (${q(campaignId)}, ${q(slotStop)}, 4, '2026-01-05', '2026-01-05T19:00:00Z', 30, false, 'UTC');`);
   server = await startServer();
   const { ctx, page } = await loginOperator();
+  const csrf = (await api(ctx, '/api/me')).body?.csrf;
+  assert(csrf, 'missing operator CSRF');
+  const basePost = { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'If-Match': '"1"' };
+  const workerEnv = {
+    ...process.env,
+    LEDGER_MODEL_EDITORIAL: '1', LEDGER_MANAGED_EDITORIAL: '1',
+    LEDGER_EDITORIAL_MODEL_ENDPOINT: endpoint,
+    LEDGER_EDITORIAL_CREDENTIAL_ENV: 'LEDGER_TEST_MODEL_KEY',
+    LEDGER_TEST_MODEL_KEY: 'synthetic-loopback-secret',
+    LEDGER_EDITORIAL_MODEL_SETTINGS: '',
+  };
+  const startWorker = (extraEnv = {}) => launch(cfg.workerBin, [], { ...workerEnv, ...extraEnv });
+  const openSlot = async (target, number) => {
+    const row = target.locator('.schedule-row').filter({ has: target.locator('.schedule-row-title', { hasText: new RegExp(`^Session ${number}\\b`) }) });
+    await row.getByRole('button', { name: 'Private recap' }).click();
+    const panel = row.locator('.editorial');
+    await panel.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 10000 });
+    return panel;
+  };
+  if (process.env.LEDGER_CHECK_MULTIPART === '1') {
+    // Opt-in fast lane: skip unrelated managed tests and run the shared multipart block below.
+    worker = startWorker();
+  } else {
   await openCampaign(page, campaignId, 'Managed Lanterns');
   const ed = page.locator('.editorial');
   await ed.locator('.editorial-status').getByText('Not queued', { exact: true }).waitFor({ timeout: 10000 });
@@ -361,9 +421,6 @@ async function managedMain() {
     assert(await findButton.evaluate((el) => el === document.activeElement && el.matches(':focus-visible') && getComputedStyle(el).outlineStyle !== 'none' && parseFloat(getComputedStyle(el).outlineWidth) > 0), `managed viewport ${width} controls lacked visible keyboard focus`);
   }
   pass('managed browser controls fit 320/390/1440 with visible keyboard focus and attach help');
-  const csrf = (await api(ctx, '/api/me')).body?.csrf;
-  assert(csrf, 'missing operator CSRF');
-  const basePost = { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'If-Match': '"1"' };
   const [scanResp] = await Promise.all([
     page.waitForResponse((r) => r.url() === `${cfg.origin}${rec}` && r.request().method() === 'POST'),
     ed.getByRole('button', { name: 'Find recordings' }).click(),
@@ -376,15 +433,6 @@ async function managedMain() {
   await stop(server); server = await startServer();
   const keptScan = await api(ctx, rec);
   assert(keptScan.status === 200 && keptScan.body?.status === 'queued', `queued scan lost on restart: ${JSON.stringify(keptScan.body)}`);
-  const workerEnv = {
-    ...process.env,
-    LEDGER_MODEL_EDITORIAL: '1', LEDGER_MANAGED_EDITORIAL: '1',
-    LEDGER_EDITORIAL_MODEL_ENDPOINT: endpoint,
-    LEDGER_EDITORIAL_CREDENTIAL_ENV: 'LEDGER_TEST_MODEL_KEY',
-    LEDGER_TEST_MODEL_KEY: 'synthetic-loopback-secret',
-    LEDGER_EDITORIAL_MODEL_SETTINGS: '',
-  };
-  const startWorker = (extraEnv = {}) => launch(cfg.workerBin, [], { ...workerEnv, ...extraEnv });
   worker = startWorker();
   const settledEmpty = await waitUntil(async () => {
     if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
@@ -448,7 +496,6 @@ async function managedMain() {
   const otherInboxBytes = fs.readFileSync(inboxOther);
   assert(zipDigest === fixtureDigest && sha256(otherInboxBytes) === otherDigest && !zipBytes.equals(otherInboxBytes),
     'installed recordings changed or collided');
-  const snap = () => ({ vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) });
   const immutableBefore = snap();
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
@@ -853,10 +900,11 @@ async function managedMain() {
       api(playerCtx, rec),
       api(playerCtx, rec, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': playerMe.body.csrf, 'If-Match': '"1"' } }),
       api(playerCtx, `${eq}/preview`),
+      api(playerCtx, `${eq}/pdf?kind=full`),
     ]);
     for (const response of denied) assert(response.status === 403 && response.body?.error === 'forbidden', `managed claimed player denial=${response.status} ${JSON.stringify(response.body)}`);
   } finally { await playerCtx.close(); }
-  pass('managed claimed player session denied candidate GET/POST and preview with 403');
+  pass('managed claimed player session denied candidate GET/POST and preview/PDF with 403');
 
   await stop(worker);
   const callCount = calls.length;
@@ -904,7 +952,9 @@ async function managedMain() {
   psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
   const offlinePreview = await ctx.request.fetch(previewUrl, { failOnStatusCode: false });
   assertPreviewDenial(offlinePreview, await offlinePreview.text(), 503, 'preview_unavailable', 'managed offline preview');
-  pass('managed offline preview 503 preview_unavailable exact no-store no private bytes');
+  const offlinePdf = await ctx.request.fetch(`${cfg.origin}${eq}/pdf?kind=full`, { failOnStatusCode: false });
+  assertPreviewDenial(offlinePdf, await offlinePdf.text(), 503, 'preview_unavailable', 'managed offline PDF');
+  pass('managed offline preview/PDF 503 preview_unavailable exact no-store no private bytes');
 
   try {
     const roleDenied = await mockPreview(ctx.request, 'managed role-revoked preview', () => {
@@ -1412,13 +1462,6 @@ async function managedMain() {
     const r = spawnSync('python3', ['-c', script, path.join(cfg.sandbox, 'model-state', runId, 'chronicler.sqlite'), runId], { encoding: 'utf8' });
     assert(r.status === 0, 'worker SQLite read-only query failed');
     return JSON.parse(r.stdout);
-  };
-  const openSlot = async (target, number) => {
-    const row = target.locator('.schedule-row').filter({ has: target.locator('.schedule-row-title', { hasText: new RegExp(`^Session ${number}\\b`) }) });
-    await row.getByRole('button', { name: 'Private recap' }).click();
-    const panel = row.locator('.editorial');
-    await panel.getByRole('heading', { name: 'Private editorial' }).waitFor({ timeout: 10000 });
-    return panel;
   };
   const alive = () => { if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`); };
   const safeScanQueue = await api(ctx, safeRecPath, { method: 'POST', headers: { ...basePost, 'If-Match': `"${safeRevision}"` } });
@@ -2109,9 +2152,465 @@ async function managedMain() {
   assert(providerCallCount() === callsBeforeModel, 'acting GM model settings called model provider');
   pass('acting assigned GM GET/PUT/private recap GET/edit POST 403 no-store; stop restores operator without config or provider changes');
   }
+  }
+
+  {
+    const refreshedMe = await api(ctx, '/api/me');
+    assert(
+      refreshedMe.status === 200 && refreshedMe.body?.mode === 'normal' && refreshedMe.body?.operator === true && refreshedMe.body?.csrf,
+      `refreshed operator CSRF after acting stop status=${refreshedMe.status} ${JSON.stringify(refreshedMe.body)}`,
+    );
+    basePost['X-CSRF-Token'] = refreshedMe.body.csrf;
+    const multiRequestLog = path.join(cfg.sandbox, 'managed-multipart-request.log');
+    fs.rmSync(multiRequestLog, { force: true });
+    await stop(provider);
+    provider = await startModelProvider(providerLog, '0', { MODEL_TEST_REQUEST_LOG: multiRequestLog });
+    const slotMulti = 'managed-slot-multipart';
+    psql(`insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual, timezone) values (${q(campaignId)}, ${q(slotMulti)}, 6, '2026-01-07', '2026-01-07T19:00:00Z', 30, false, 'UTC');`);
+    const captionsA = '1\n00:01:00,000 --> 00:01:05,000\nGM: The brass bell rings at dusk.\n\n2\n00:08:00,000 --> 00:08:05,000\nPlayer: I lock the gate behind us.\n';
+    const captionsB = '1\n00:01:00,000 --> 00:01:05,000\nGM: A hidden staircase opens.\n\n2\n00:09:00,000 --> 00:09:05,000\nPlayer: We climb toward the blue star.\n';
+    const partA = { id: 'rec-model-lantern-multi-a', abs: rewriteFixture('multi-a.zip', 'rec-model-lantern-multi-a', '2026-01-07T19:00:00Z', captionsA) };
+    const partB = { id: 'rec-model-lantern-multi-b', abs: rewriteFixture('multi-b.zip', 'rec-model-lantern-multi-b', '2026-01-07T19:15:00Z', captionsB) };
+    for (const item of [partA, partB]) {
+      item.bytes = fs.readFileSync(item.abs);
+      item.digest = sha256(item.bytes);
+      item.identity = sha256(item.id);
+    }
+    assert(new Set([partA.digest, partB.digest]).size === 2, 'multipart fixture digests collided');
+    for (const name of fs.readdirSync(inboxDir)) {
+      if (name.toLowerCase().endsWith('.zip')) fs.rmSync(path.join(inboxDir, name), { force: true });
+    }
+    for (const [item, name] of [[partA, 'multi-a.zip'], [partB, 'multi-b.zip']]) {
+      const target = path.join(inboxDir, name);
+      fs.writeFileSync(target, item.bytes); fs.chmodSync(target, 0o600);
+    }
+    const multiBaseline = snap();
+    const multiRevision = Number(psql(`select revision from campaign where id = ${q(campaignId)}`));
+    const multiEq = `/api/campaigns/${campaignId}/slots/${slotMulti}/editorial`;
+    const multiRec = `${multiEq}/recordings`;
+    const multiScanQueue = await api(ctx, multiRec, { method: 'POST', headers: { ...basePost, 'If-Match': `"${multiRevision}"` } });
+    assert(multiScanQueue.status === 201 && multiScanQueue.body?.status === 'queued', `multipart scan queue=${multiScanQueue.status} ${JSON.stringify(multiScanQueue.body)}`);
+    const multiScan = await waitUntil(async () => {
+      if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+      const r = await api(ctx, multiRec);
+      if (r.body?.status === 'held') throw fatal(`multipart scan held: ${r.body.reason}`);
+      return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 1 ? r.body : null;
+    }, 30000, 250, 'multipart scan did not offer one ordered 2-part candidate');
+    const multiCandidate = multiScan.candidates[0];
+    deepEqual(multiCandidate.parts, [
+      { digest: partA.digest, identity: partA.identity },
+      { digest: partB.digest, identity: partB.identity },
+    ], `multipart candidate parts=${JSON.stringify(multiCandidate.parts)}`);
+    assert(!('digest' in multiCandidate) && !('identity' in multiCandidate), 'multipart candidate mixed top-level pair');
+    assert(multiCandidate.speakers?.length === 2 && multiCandidate.speakers[0].label === 'GM' &&
+      multiCandidate.speakers[1].label === 'Player', `multipart speakers=${JSON.stringify(multiCandidate.speakers)}`);
+    for (const item of [partA, partB]) {
+      const spool = path.join(cfg.sandbox, 'managed-spool', `${item.digest}.zip`);
+      assert(sha256(fs.readFileSync(spool)) === item.digest, `multipart spool mismatch for ${item.id}`);
+    }
+    deepEqual(snap(), multiBaseline, 'multipart scan changed managed vault or inbox');
+    pass('staggered same-channel SRT ZIPs scanned into one ordered 2-part candidate with distinct spools');
+
+    const derivedDir = path.join(cfg.sandbox, 'managed-derived');
+    const derivedBefore = fs.existsSync(derivedDir) ? fs.readdirSync(derivedDir).filter((name) => name.endsWith('.zip')) : [];
+    const multiPage = await ctx.newPage();
+    multiPage.setDefaultTimeout(10000);
+    await multiPage.goto(`${cfg.origin}/schedule/${campaignId}`, { waitUntil: 'domcontentloaded' });
+    await multiPage.getByRole('heading', { name: 'Managed Lanterns sessions' }).waitFor({ timeout: 10000 });
+    const multiPanel = await openSlot(multiPage, 6);
+    await multiPanel.getByRole('heading', { name: 'Recording search' }).waitFor({ timeout: 10000 });
+    const multiGroup = multiPanel.locator('.editorial-intake fieldset.schedule-choice-group');
+    await waitUntil(async () => (await multiGroup.getByRole('radio').count()) === 1, 10000, 100,
+      'multipart candidate was not offered in the browser');
+    const multiChoices = await multiGroup.textContent();
+    assert(
+      multiChoices.includes('2 recording parts for one recap') &&
+        multiChoices.includes(partA.digest.slice(-8)) &&
+        multiChoices.includes(partB.digest.slice(-8)),
+      `multipart recording choices=${JSON.stringify(multiChoices)}`,
+    );
+    const multiRadio = multiGroup.getByRole('radio', {
+      name: new RegExp(`2 recording parts for one recap.*${partA.digest.slice(-8)}.*${partB.digest.slice(-8)}`),
+    });
+    assert((await multiRadio.count()) === 1 && await multiRadio.isChecked(), 'multipart recording radio missing or not implicitly selected');
+    const multiWarning = multiPanel.locator('.editorial-intake .hint', {
+      hasText: 'Captions between recording parts may be missing.',
+    });
+    assert(
+      (await multiWarning.count()) === 1 &&
+        (await multiWarning.textContent()).includes('will not be invented'),
+      'multipart selected warning missing missing-caption notice',
+    );
+    await screenshot(multiPage, 'managed-multipart-chooser.png');
+    const multiSelects = multiPanel.locator('.editorial-speakers select');
+    const multiConfirm = multiPanel.locator('.editorial-intake input[type="checkbox"]');
+    const multiQueueButton = multiPanel.getByRole('button', { name: 'Queue private recap' });
+    await waitUntil(async () => (await multiSelects.count()) === 2, 5000, 50, 'multipart speaker controls missing');
+    await multiSelects.nth(0).selectOption('910000000000000001');
+    await multiSelects.nth(1).selectOption('910000000000000002');
+    await waitUntil(() => multiConfirm.isEnabled(), 5000, 50, 'multipart confirmation disabled after mapping');
+    assert(await multiQueueButton.isDisabled(), 'multipart queue enabled before confirmation');
+    await multiConfirm.check();
+    await waitUntil(() => multiQueueButton.isEnabled(), 5000, 50, 'multipart queue did not enable after confirmation');
+    const [multiQueueReq, multiQueueResp] = await Promise.all([
+      multiPage.waitForRequest((r) => r.method() === 'POST' && r.url() === `${cfg.origin}${multiEq}`),
+      multiPage.waitForResponse((r) => r.request().method() === 'POST' && r.url() === `${cfg.origin}${multiEq}`),
+      multiQueueButton.click(),
+    ]);
+    assert(multiQueueResp.status() === 201, `multipart queue status=${multiQueueResp.status()}`);
+    const multiQueueBody = multiQueueReq.postDataJSON();
+    deepEqual(Object.keys(multiQueueBody).sort(), ['mapping', 'parts'], `multipart queue keys=${JSON.stringify(Object.keys(multiQueueBody))}`);
+    deepEqual(multiQueueBody.parts, [
+      { digest: partA.digest, identity: partA.identity },
+      { digest: partB.digest, identity: partB.identity },
+    ], `multipart queue parts=${JSON.stringify(multiQueueBody.parts)}`);
+    assert(!('digest' in multiQueueBody) && !('identity' in multiQueueBody), 'multipart queue sent top-level recording pair');
+    deepEqual(multiQueueBody.mapping, { GM: '910000000000000001', Player: '910000000000000002' }, 'multipart queue mapping mismatch');
+    const multiQueued = await multiQueueResp.json();
+    assert(multiQueued.status === 'queued' && multiQueued.mode === 'model' && multiQueued.managed === true && /^[0-9a-f]{64}$/.test(multiQueued.id || ''),
+      `multipart queued=${JSON.stringify(multiQueued)}`);
+    const multiRunId = multiQueued.id;
+    const multiRows = psql(`select string_agg(digest || '|' || identity || '|' || part_index, ',' order by part_index) from editorial_recording where run_id = ${q(multiRunId)}`);
+    assert(multiRows === `${partA.digest}|${partA.identity}|0,${partB.digest}|${partB.identity}|1`, `multipart recording rows=${multiRows}`);
+    const multiStored = psql(`select (input->'recording' ? 'digest')::text || '|' || (input->'recording' ? 'identity')::text || '|' || jsonb_array_length(input->'recording'->'parts')::text from editorial_run where id = ${q(multiRunId)}`);
+    assert(multiStored === 'false|false|2', `multipart stored selection=${multiStored}`);
+    deepEqual(snap(), multiBaseline, 'multipart browser queue changed managed vault or inbox');
+    await multiPage.close();
+    pass('browser offered one labeled 2-part candidate and queued parts-only multipart selection after explicit confirmation');
+
+    let multiReady;
+    try {
+      multiReady = await waitUntil(async () => {
+        if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
+        const r = await api(ctx, multiEq);
+        if (r.body?.status === 'held') throw fatal(`multipart recap held: ${r.body.reason}${localModelFailure(multiRunId)}`);
+        return r.status === 200 && r.body?.id === multiRunId && r.body?.status === 'ready' ? r.body : null;
+      }, 75000, 250, 'multipart recap did not become ready');
+    } catch (err) {
+      if (!err?.fatal) err.message += localModelFailure(multiRunId);
+      throw err;
+    }
+    assert(multiReady.managed === true && multiReady.mode === 'model', `multipart ready status=${JSON.stringify(multiReady)}`);
+    const multiRequests = fs.readFileSync(multiRequestLog, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    assert(multiRequests.length === 1 && multiRequests[0].version.startsWith('whole-analysis'),
+      `multipart model requests=${JSON.stringify(multiRequests)}`);
+    deepEqual(multiRequests[0].dialogue, [
+      { cue: 1, speaker: 'GM (Niko Vane)', text: 'The brass bell rings at dusk.' },
+      { cue: 2, speaker: 'Mara Quill', text: 'I lock the gate behind us.' },
+      { cue: 3, speaker: 'GM (Niko Vane)', text: 'A hidden staircase opens.' },
+      { cue: 4, speaker: 'Mara Quill', text: 'We climb toward the blue star.' },
+    ], `multipart model dialogue=${JSON.stringify(multiRequests[0].dialogue)}`);
+    const multiCalls = providerCalls();
+    assert(
+      multiCalls.filter((call) => call.version.startsWith('whole-analysis')).length === 1 &&
+        multiCalls.filter((call) => call.version.startsWith('whole-verifier')).length === 1,
+      `multipart model analyze/verify calls=${JSON.stringify(multiCalls.map((call) => call.version))}`,
+    );
+
+    const derivedAfter = fs.readdirSync(derivedDir).filter((name) => name.endsWith('.zip'));
+    const newDerived = derivedAfter.filter((name) => !derivedBefore.includes(name));
+    assert(newDerived.length === 1 && /^[0-9a-f]{64}\.zip$/.test(newDerived[0]),
+      `multipart derived archives=${JSON.stringify(newDerived)}`);
+    const derivedPath = path.join(derivedDir, newDerived[0]);
+    assert(sha256(fs.readFileSync(derivedPath)) === newDerived[0].slice(0, -4), 'multipart derived archive digest mismatch');
+    const zipScript = 'import json, sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as z:\n    print(json.dumps({name: z.read(name).decode("utf-8") for name in z.namelist()}))\n';
+    const extracted = spawnSync('python3', ['-c', zipScript, derivedPath], { encoding: 'utf8' });
+    assert(extracted.status === 0, `multipart derived archive read failed: ${extracted.stderr}`);
+    const derivedEntries = JSON.parse(extracted.stdout);
+    deepEqual(Object.keys(derivedEntries).sort(), [
+      'private-captions/captions.srt',
+      'private-captions/info.txt',
+      'private-captions/provenance.json',
+    ], `multipart derived archive entries=${JSON.stringify(Object.keys(derivedEntries))}`);
+    const expectedSRT = '1\n00:01:00,000 --> 00:01:05,000\nGM: The brass bell rings at dusk.\n\n' +
+      '2\n00:08:00,000 --> 00:08:05,000\nPlayer: I lock the gate behind us.\n\n' +
+      '3\n00:16:00,000 --> 00:16:05,000\nGM: A hidden staircase opens.\n\n' +
+      '4\n00:24:00,000 --> 00:24:05,000\nPlayer: We climb toward the blue star.\n\n';
+    deepEqual(derivedEntries['private-captions/captions.srt'], expectedSRT, 'multipart derived SRT did not stitch shifted cues');
+    const provenance = JSON.parse(derivedEntries['private-captions/provenance.json']);
+    assert(provenance.start === '2026-01-07T19:00:00Z' && provenance.end === '2026-01-07T19:24:05Z',
+      `multipart provenance bounds=${provenance.start}..${provenance.end}`);
+    deepEqual(provenance.mapping, { GM: '910000000000000001', Player: '910000000000000002' }, 'multipart provenance mapping mismatch');
+    deepEqual(provenance.parts.map(({ recordingID, digest, start, end, offset, cueCount }) => ({ recordingID, digest, start, end, offset, cueCount })), [
+      { recordingID: partA.id, digest: partA.digest, start: '2026-01-07T19:00:00Z', end: '2026-01-07T19:08:05Z', offset: 0, cueCount: 2 },
+      { recordingID: partB.id, digest: partB.digest, start: '2026-01-07T19:15:00Z', end: '2026-01-07T19:24:05Z', offset: 900000000000, cueCount: 2 },
+    ], `multipart provenance parts=${JSON.stringify(provenance.parts)}`);
+    assert(provenance.gaps.length === 1 && provenance.gaps[0].start === 485000000000 &&
+      provenance.gaps[0].end === 900000000000 && provenance.gaps[0].startUTC === '2026-01-07T19:08:05Z' &&
+      provenance.gaps[0].endUTC === '2026-01-07T19:15:00Z', `multipart provenance gaps=${JSON.stringify(provenance.gaps)}`);
+    deepEqual(provenance.cues.map((cue) => ({
+      start: cue.start, end: cue.end, startUTC: cue.startUTC, endUTC: cue.endUTC,
+      speaker: cue.speaker, text: cue.text,
+      originDigest: cue.origin?.digest, originRecordingID: cue.origin?.recordingID,
+    })), [
+      { start: 60000000000, end: 65000000000, startUTC: '2026-01-07T19:01:00Z', endUTC: '2026-01-07T19:01:05Z', speaker: 'GM', text: 'The brass bell rings at dusk.', originDigest: partA.digest, originRecordingID: partA.id },
+      { start: 480000000000, end: 485000000000, startUTC: '2026-01-07T19:08:00Z', endUTC: '2026-01-07T19:08:05Z', speaker: 'Player', text: 'I lock the gate behind us.', originDigest: partA.digest, originRecordingID: partA.id },
+      { start: 960000000000, end: 965000000000, startUTC: '2026-01-07T19:16:00Z', endUTC: '2026-01-07T19:16:05Z', speaker: 'GM', text: 'A hidden staircase opens.', originDigest: partB.digest, originRecordingID: partB.id },
+      { start: 1440000000000, end: 1445000000000, startUTC: '2026-01-07T19:24:00Z', endUTC: '2026-01-07T19:24:05Z', speaker: 'Player', text: 'We climb toward the blue star.', originDigest: partB.digest, originRecordingID: partB.id },
+    ], `multipart provenance cues=${JSON.stringify(provenance.cues)}`);
+    const savedResult = JSON.parse(fs.readFileSync(path.join(cfg.sandbox, 'model-state', multiRunId, 'result.json'), 'utf8'));
+    const multiKinds = ['full', 'dramatic', 'snarky', 'limerick', 'campaign so far', 'teaser'];
+    const multiDocuments = Array.isArray(savedResult.documents) ? savedResult.documents : [];
+    assert(savedResult.status === 'review' && multiDocuments.length === multiKinds.length &&
+      multiKinds.every((kind) => {
+        const matches = multiDocuments.filter((doc) => doc?.kind === kind);
+        return matches.length === 1 && matches[0].state === 'accepted' &&
+          typeof matches[0].text === 'string' && matches[0].text.trim().length > 0;
+      }), `multipart result status=${savedResult.status} documents=${JSON.stringify(multiDocuments.map(({ kind, state, text }) => ({ kind, state, text })))}`);
+    const multiFull = multiDocuments.find((doc) => doc?.kind === 'full');
+    assert(multiFull?.text === 'The brass bell rings at dusk.\n\nA hidden staircase opens.',
+      `multipart saved full=${JSON.stringify(multiFull?.text)}`);
+    const multiEvidence = Array.isArray(savedResult.evidence) ? savedResult.evidence : [];
+    assert(multiEvidence.length === 1, `multipart evidence windows=${JSON.stringify(multiEvidence)}`);
+    const multiWindow = multiEvidence[0];
+    deepEqual(multiWindow.coverage, [
+      { cue: 1, status: 'evidence' },
+      { cue: 2, status: 'no_event' },
+      { cue: 3, status: 'evidence' },
+      { cue: 4, status: 'no_event' },
+    ], `multipart evidence coverage=${JSON.stringify(multiWindow.coverage)}`);
+    deepEqual((multiWindow.facts || []).map(({ fact, citations }) => ({
+      fact,
+      citations: (citations || []).map(({ cue, quote }) => ({ cue, quote })),
+    })), [
+      { fact: 'The brass bell rings at dusk.', citations: [{ cue: 1, quote: 'The brass bell rings at dusk.' }] },
+      { fact: 'A hidden staircase opens.', citations: [{ cue: 3, quote: 'A hidden staircase opens.' }] },
+    ], `multipart evidence facts=${JSON.stringify(multiWindow.facts)}`);
+    deepEqual(snap(), multiBaseline, 'multipart run changed managed vault or inbox');
+    pass('multipart run engine result review with six accepted documents and exact evidence, projected ready, with ordered fresh A/B dialogue, stitched SRT/gap/provenance digest, captions-only derived archive, and unchanged originals');
+
+    const releaseEnv = process.env.LEDGER_ENV;
+    assert(typeof releaseEnv === 'string' && /^synthetic-[a-z0-9-]{1,40}$/.test(releaseEnv),
+      `release environment=${JSON.stringify(releaseEnv)}`);
+    assert(process.env.LEDGER_SANDBOX === cfg.sandbox,
+      `release sandbox env=${JSON.stringify(process.env.LEDGER_SANDBOX)} config=${JSON.stringify(cfg.sandbox)}`);
+    const releaseFixture = path.join(cfg.sandbox, 'm4-release-fixture');
+    const releaseState = path.join(cfg.sandbox, 'm4-release-state');
+    const releaseCampaignRel = 'Campaigns/Rehearsal';
+    const releaseCampaign = path.join(releaseFixture, 'Campaigns', 'Rehearsal');
+    const releaseManifestPath = path.join(cfg.sandbox, 'm4-release.json');
+    const releaseNumber = 42, releaseTitle = 'The Brass Bell', releaseDateLine = 'Wednesday, 7 January 2026';
+    const releaseStem = `${String(releaseNumber).padStart(4, '0')} - ${releaseTitle}`;
+    const releaseEdition = 'managed-multipart-rehearsal-1';
+    const releaseSpeakers = { GM: 'Game Master', Player: 'Mara Quill' };
+    const releaseExistingAggregate = '# #40: Earlier\n\nEarlier play.\n\n# #41: Scenes\n<!-- played-history -->\n\n## First Scene\n\nFirst scene text.\n\n## Second Scene\n\nSecond scene text.\n<!-- /played-history -->\n';
+    const releaseExistingChronicle = '# Campaign Summary So Far\n\nPrior events.\n';
+    fs.mkdirSync(releaseFixture, { recursive: true }); fs.chmodSync(releaseFixture, 0o700);
+    fs.mkdirSync(releaseCampaign, { recursive: true });
+    fs.chmodSync(path.join(releaseFixture, 'Campaigns'), 0o755); fs.chmodSync(releaseCampaign, 0o755);
+    const releaseMarkerPath = path.join(releaseFixture, '.gm-ledger-m4-rehearsal');
+    fs.writeFileSync(releaseMarkerPath, `${releaseEnv}\n`, { mode: 0o600 }); fs.chmodSync(releaseMarkerPath, 0o600);
+    const releaseAggregatePath = path.join(releaseCampaign, 'Session Notes.md');
+    const releaseChroniclePath = path.join(releaseCampaign, 'Campaign Summary So Far.md');
+    fs.writeFileSync(releaseAggregatePath, releaseExistingAggregate, { mode: 0o644 }); fs.chmodSync(releaseAggregatePath, 0o644);
+    fs.writeFileSync(releaseChroniclePath, releaseExistingChronicle, { mode: 0o644 }); fs.chmodSync(releaseChroniclePath, 0o644);
+
+    const releaseDoc = (kind) => {
+      const doc = multiDocuments.find((item) => item?.kind === kind);
+      assert(doc?.state === 'accepted' && typeof doc.text === 'string', `release ${kind} document unavailable`);
+      return doc;
+    };
+    const releaseBody = (text) => String(text).replaceAll('\r\n', '\n').replaceAll('\r', '\n').replace(/\n+$/, '');
+    const releaseFullDoc = `# #${releaseNumber}: ${releaseTitle}\n<!-- played-history -->\n\n${releaseDateLine}\n\nThe brass bell rings at dusk.\n\nA hidden staircase opens.\n<!-- /played-history -->\n`;
+    const releaseCampaignText = releaseBody(releaseDoc('campaign so far').text);
+    assert(releaseCampaignText === 'The lantern burned blue and the iron door opened.',
+      `release campaign-so-far text=${JSON.stringify(releaseCampaignText)}`);
+    const releaseTranscriptMD = `# #${releaseNumber}: ${releaseTitle}\n\n${releaseDateLine}\n` +
+      `\n${releaseSpeakers.GM}: The brass bell rings at dusk.\n` +
+      `\n${releaseSpeakers.Player}: I lock the gate behind us.\n` +
+      `\n${releaseSpeakers.GM}: A hidden staircase opens.\n` +
+      `\n${releaseSpeakers.Player}: We climb toward the blue star.\n`;
+    const releaseTranscriptSRT =
+      `1\n00:01:00,000 --> 00:01:05,000\n${releaseSpeakers.GM}: The brass bell rings at dusk.\n\n` +
+      `2\n00:08:00,000 --> 00:08:05,000\n${releaseSpeakers.Player}: I lock the gate behind us.\n\n` +
+      `3\n00:16:00,000 --> 00:16:05,000\n${releaseSpeakers.GM}: A hidden staircase opens.\n\n` +
+      `4\n00:24:00,000 --> 00:24:05,000\n${releaseSpeakers.Player}: We climb toward the blue star.\n\n`;
+    const releaseVariantDocs = Object.fromEntries(['dramatic', 'snarky', 'limerick'].map((kind) => {
+      const doc = releaseDoc(kind);
+      const body = releaseBody(doc.text);
+      return [kind, {
+        doc,
+        content: `# #${releaseNumber}: ${releaseTitle}\n<!-- played-history -->\n\n${releaseDateLine}\n\n${body}\n<!-- /played-history -->\n`,
+      }];
+    }));
+    const releaseAggregateAfter = `${releaseExistingAggregate}\n${releaseFullDoc}`;
+    const releaseChronicleAfter = `${releaseExistingChronicle}\n${releaseCampaignText}\n`;
+    const releasePlan = [
+      { path: `${releaseCampaignRel}/Transcripts/${releaseStem}.notes-transcript.md`, kind: 'transcript', operation: 'create', baseHash: '', intendedHash: sha256(releaseTranscriptMD), mode: 0o644 },
+      { path: `${releaseCampaignRel}/Transcripts/${releaseStem}.srt`, kind: 'transcript-srt', operation: 'create', baseHash: '', intendedHash: sha256(releaseTranscriptSRT), mode: 0o644 },
+      { path: `${releaseCampaignRel}/Session Notes/${releaseStem}.md`, kind: 'full', operation: 'create', baseHash: '', intendedHash: sha256(releaseFullDoc), mode: 0o644 },
+      ...['dramatic', 'snarky', 'limerick'].map((kind) => ({
+        path: `${releaseCampaignRel}/Session Notes (${kind})/${releaseStem} - ${kind}.md`,
+        kind,
+        operation: 'create',
+        baseHash: '',
+        intendedHash: sha256(releaseVariantDocs[kind].content),
+        mode: 0o644,
+      })),
+      { path: `${releaseCampaignRel}/Session Notes.md`, kind: 'aggregate', operation: 'append', baseHash: sha256(releaseExistingAggregate), intendedHash: sha256(releaseAggregateAfter), mode: 0o644 },
+      { path: `${releaseCampaignRel}/Campaign Summary So Far.md`, kind: 'campaign so far', operation: 'append', baseHash: sha256(releaseExistingChronicle), intendedHash: sha256(releaseChronicleAfter), mode: 0o644 },
+    ];
+
+    const releaseResultPath = path.join(cfg.sandbox, 'model-state', multiRunId, 'result.json');
+    const releaseZipPath = path.join(cfg.sandbox, 'model-state', multiRunId, `${multiRunId}.zip`);
+    assert(fs.existsSync(releaseZipPath), `release staged zip missing: ${releaseZipPath}`);
+    const releaseZipBytes = fs.readFileSync(releaseZipPath);
+    const releaseZipDigest = sha256(releaseZipBytes);
+    assert(releaseZipDigest === newDerived[0].slice(0, -4),
+      `release staged zip digest=${releaseZipDigest} derived=${newDerived[0].slice(0, -4)}`);
+    assert((fs.statSync(releaseResultPath).mode & 0o777) === 0o600 &&
+      (fs.statSync(releaseZipPath).mode & 0o777) === 0o600,
+      'release model-state result or staged zip is not private 0600');
+    const releaseManifest = {
+      environmentId: releaseEnv,
+      fixtureRoot: path.basename(releaseFixture),
+      campaignDir: releaseCampaignRel,
+      stateDir: path.basename(releaseState),
+      runId: multiRunId,
+      edition: releaseEdition,
+      campaignRevision: 'managed-multipart-rehearsal-revision-1',
+      number: releaseNumber,
+      title: releaseTitle,
+      playedAt: '2026-01-07T19:00:00Z',
+      timezone: 'UTC',
+      resultPath: `model-state/${multiRunId}/result.json`,
+      archivePath: `model-state/${multiRunId}/${multiRunId}.zip`,
+      archiveSha256: releaseZipDigest,
+      speakers: releaseSpeakers,
+    };
+    fs.writeFileSync(releaseManifestPath, JSON.stringify(releaseManifest), { mode: 0o600 });
+    fs.chmodSync(releaseManifestPath, 0o600);
+
+    const releaseProtectedTree = () => ({
+      managed: snapshotTree(managedDir),
+      derived: snapshotTree(derivedDir),
+      spool: snapshotTree(path.join(cfg.sandbox, 'managed-spool')),
+    });
+    const releaseProtectedBefore = releaseProtectedTree();
+    const releaseProtectedFiles = [
+      partA.abs, partB.abs, derivedPath, releaseResultPath, releaseZipPath, releaseManifestPath,
+    ];
+    const releaseProtectedFileState = () => releaseProtectedFiles.map((file) => ({
+      file, mode: fs.statSync(file).mode & 0o777, sha256: sha256(fs.readFileSync(file)),
+    }));
+    const releaseProtectedFileBefore = releaseProtectedFileState();
+    const releaseFixtureBefore = snapshotTree(releaseFixture);
+    const assertReleaseOriginalsUnchanged = (label) => {
+      deepEqual(snap(), multiBaseline, `${label} changed managed vault or inbox`);
+      deepEqual(releaseProtectedTree(), releaseProtectedBefore, `${label} changed managed originals`);
+      deepEqual(releaseProtectedFileState(), releaseProtectedFileBefore, `${label} changed original files`);
+    };
+    const runRelease = (args) => spawnSync(cfg.workerBin, args, { encoding: 'utf8', env: process.env });
+
+    const previewRun = runRelease(['release-preview', releaseManifestPath]);
+    assert(previewRun.status === 0,
+      `release preview failed status=${previewRun.status} signal=${previewRun.signal} stderr=${JSON.stringify(previewRun.stderr)}`);
+    let releasePreview;
+    try { releasePreview = JSON.parse(previewRun.stdout); } catch { throw new Error(`release preview output was not JSON: ${JSON.stringify(previewRun.stdout)}`); }
+    deepEqual(Object.keys(releasePreview).sort(),
+      ['edition', 'environmentId', 'files', 'previewHash', 'requestHash', 'runId'],
+      `release preview keys=${JSON.stringify(Object.keys(releasePreview))}`);
+    assert(releasePreview.environmentId === releaseEnv && releasePreview.runId === multiRunId &&
+      releasePreview.edition === releaseEdition &&
+      /^[0-9a-f]{64}$/.test(releasePreview.requestHash || '') &&
+      /^[0-9a-f]{64}$/.test(releasePreview.previewHash || ''),
+      `release preview header=${JSON.stringify({ ...releasePreview, files: undefined })}`);
+    assert(Array.isArray(releasePreview.files), 'release preview files missing');
+    deepEqual(releasePreview.files.map((file) => file.path), releasePlan.map((file) => file.path),
+      `release preview paths=${JSON.stringify(releasePreview.files.map((file) => file.path))}`);
+    releasePreview.files.forEach((file, index) => {
+      const expected = releasePlan[index];
+      assert(file.kind === expected.kind && file.operation === expected.operation &&
+        file.baseHash === expected.baseHash && file.intendedHash === expected.intendedHash &&
+        file.mode === expected.mode,
+        `release preview file mismatch for ${expected.path}: ${JSON.stringify(file)}`);
+    });
+    for (const secret of ['The brass bell rings at dusk.', 'A hidden staircase opens.', 'Mara Quill:', releaseCampaignText]) {
+      assert(!previewRun.stdout.includes(secret), `release preview leaked private content: ${secret}`);
+    }
+    assert(fs.existsSync(releaseState) && (fs.statSync(releaseState).mode & 0o777) === 0o700,
+      'release preview state directory missing or not private 0700');
+    deepEqual(snapshotTree(releaseFixture), releaseFixtureBefore, 'release preview changed disposable fixture');
+    assertReleaseOriginalsUnchanged('release preview');
+    const releaseStateAfterPreview = snapshotTree(releaseState);
+
+    const assertReleaseTreeUnchanged = (label, stateExpected, fixtureExpected) => {
+      deepEqual(snapshotTree(releaseFixture), fixtureExpected, `${label} changed disposable fixture`);
+      deepEqual(snapshotTree(releaseState), stateExpected, `${label} changed release state`);
+      assertReleaseOriginalsUnchanged(label);
+    };
+    const wrongHashRun = runRelease(['release-apply', releaseManifestPath, '0'.repeat(64), releaseEdition]);
+    assert(wrongHashRun.status === 1 && wrongHashRun.stdout === '' && wrongHashRun.stderr.startsWith('worker:'),
+      `wrong release hash status=${wrongHashRun.status} stdout=${JSON.stringify(wrongHashRun.stdout)} stderr=${JSON.stringify(wrongHashRun.stderr)}`);
+    assertReleaseTreeUnchanged('wrong preview hash', releaseStateAfterPreview, releaseFixtureBefore);
+    const wrongEditionRun = runRelease(['release-apply', releaseManifestPath, releasePreview.previewHash, `${releaseEdition}-wrong`]);
+    assert(wrongEditionRun.status === 1 && wrongEditionRun.stdout === '' && wrongEditionRun.stderr.startsWith('worker:'),
+      `wrong release edition status=${wrongEditionRun.status} stdout=${JSON.stringify(wrongEditionRun.stdout)} stderr=${JSON.stringify(wrongEditionRun.stderr)}`);
+    assertReleaseTreeUnchanged('wrong release edition', releaseStateAfterPreview, releaseFixtureBefore);
+    pass('multipart release preview wrote only private state journal/staging; wrong preview hash and edition changed no fixture or original');
+
+    const applyRun = runRelease(['release-apply', releaseManifestPath, releasePreview.previewHash, releasePreview.edition]);
+    assert(applyRun.status === 0,
+      `release apply failed status=${applyRun.status} signal=${applyRun.signal} stderr=${JSON.stringify(applyRun.stderr)}`);
+    let releaseReceipt;
+    try { releaseReceipt = JSON.parse(applyRun.stdout); } catch { throw new Error(`release apply output was not JSON: ${JSON.stringify(applyRun.stdout)}`); }
+    deepEqual(Object.keys(releaseReceipt).sort(),
+      ['delivery', 'edition', 'environmentId', 'files', 'previewHash', 'runId', 'verified'],
+      `release receipt keys=${JSON.stringify(Object.keys(releaseReceipt))}`);
+    assert(releaseReceipt.verified === true && releaseReceipt.delivery === 'none' &&
+      releaseReceipt.environmentId === releaseEnv && releaseReceipt.runId === multiRunId &&
+      releaseReceipt.edition === releaseEdition && releaseReceipt.previewHash === releasePreview.previewHash,
+      `release receipt=${JSON.stringify(releaseReceipt)}`);
+    assert(Array.isArray(releaseReceipt.files), 'release receipt files missing');
+    deepEqual(releaseReceipt.files.map((file) => file.path), releasePlan.map((file) => file.path),
+      `release receipt paths=${JSON.stringify(releaseReceipt.files.map((file) => file.path))}`);
+    releaseReceipt.files.forEach((file, index) => {
+      const expected = releasePlan[index];
+      assert(file.operation === expected.operation && file.baseHash === expected.baseHash &&
+        file.intendedHash === expected.intendedHash && file.state === 'verified' && file.verified === true,
+        `release receipt file mismatch for ${expected.path}: ${JSON.stringify(file)}`);
+    });
+    for (const secret of ['The brass bell rings at dusk.', 'A hidden staircase opens.', 'Mara Quill:', releaseCampaignText]) {
+      assert(!applyRun.stdout.includes(secret), `release receipt leaked private content: ${secret}`);
+    }
+    const releaseAbs = (rel) => path.join(releaseFixture, ...rel.split('/'));
+    for (const expected of releasePlan) {
+      const abs = releaseAbs(expected.path);
+      assert(fs.existsSync(abs), `release output missing: ${expected.path}`);
+      const data = fs.readFileSync(abs);
+      assert(sha256(data) === expected.intendedHash, `release output digest mismatch for ${expected.path}`);
+      assert((fs.statSync(abs).mode & 0o777) === expected.mode,
+        `release output mode mismatch for ${expected.path}: ${(fs.statSync(abs).mode & 0o777).toString(8)}`);
+    }
+    const releaseRead = (rel) => fs.readFileSync(path.join(releaseCampaign, rel), 'utf8');
+    assert(releaseRead(path.join('Transcripts', `${releaseStem}.notes-transcript.md`)) === releaseTranscriptMD,
+      'release transcript markdown mismatch');
+    assert(releaseRead(path.join('Transcripts', `${releaseStem}.srt`)) === releaseTranscriptSRT,
+      'release transcript SRT mismatch');
+    assert(releaseRead(path.join('Session Notes', `${releaseStem}.md`)) === releaseFullDoc,
+      'release full recap mismatch');
+    for (const [kind, expected] of Object.entries(releaseVariantDocs)) {
+      assert(releaseRead(path.join(`Session Notes (${kind})`, `${releaseStem} - ${kind}.md`)) === expected.content,
+        `release ${kind} variant mismatch`);
+    }
+    assert(releaseRead('Session Notes.md') === releaseAggregateAfter, 'release aggregate append mismatch');
+    assert(releaseRead('Campaign Summary So Far.md') === releaseChronicleAfter, 'release chronicle append mismatch');
+    assertReleaseOriginalsUnchanged('release apply');
+    const releaseFixtureAfterApply = snapshotTree(releaseFixture);
+    const releaseStateAfterApply = snapshotTree(releaseState);
+
+    const replayRun = runRelease(['release-apply', releaseManifestPath, releasePreview.previewHash]);
+    assert(replayRun.status === 0,
+      `release replay failed status=${replayRun.status} signal=${replayRun.signal} stderr=${JSON.stringify(replayRun.stderr)}`);
+    let releaseReplay;
+    try { releaseReplay = JSON.parse(replayRun.stdout); } catch { throw new Error(`release replay output was not JSON: ${JSON.stringify(replayRun.stdout)}`); }
+    deepEqual(releaseReplay, releaseReceipt, 'release replay receipt changed');
+    assertReleaseTreeUnchanged('release replay', releaseStateAfterApply, releaseFixtureAfterApply);
+    pass('multipart release apply wrote exact recap, mapped shifted SRT, variants, aggregate and chronicle into marked disposable fixture; originals unchanged; replay idempotent');
+  }
 }
 
-try { await (process.env.LEDGER_CHECK_MANAGED === '1' ? managedMain() : modelMain()); } finally {
+try { await (process.env.LEDGER_CHECK_MANAGED === '1' || process.env.LEDGER_CHECK_MULTIPART === '1' ? managedMain() : modelMain()); } finally {
   try { await browser?.close(); } catch {}
   for (const child of kids) await stop(child);
 }

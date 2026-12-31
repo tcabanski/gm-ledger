@@ -760,8 +760,16 @@ func main() {
 		err = run(ctx)
 	case len(args) == 2 && args[0] == "editorial":
 		err = runEditorial(ctx, args[1])
+	case len(args) == 2 && args[0] == "release-preview":
+		err = runReleasePreview(args[1])
+	case (len(args) == 3 || len(args) == 4) && args[0] == "release-apply":
+		edition := ""
+		if len(args) == 4 {
+			edition = args[3]
+		}
+		err = runReleaseApply(args[1], args[2], edition)
 	default:
-		fmt.Fprintln(os.Stderr, "worker: usage: worker [editorial <absolute-manifest.json>]")
+		fmt.Fprintln(os.Stderr, "worker: usage: worker [editorial <absolute-manifest.json>] [release-preview <absolute-manifest.json>] [release-apply <absolute-manifest.json> <preview-hash> [edition]]")
 		os.Exit(2)
 	}
 	if err != nil {

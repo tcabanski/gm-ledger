@@ -1318,6 +1318,7 @@ async function main() {
     const m3Revision = current.revision + 1;
     const editorialBase = `/api/campaigns/${campaignId}/slots/${slotId}/editorial`;
     const previewPath = `${editorialBase}/preview`;
+    const pdfPath = `${editorialBase}/pdf?kind=full`;
     const previewUrl = `${cfg.origin}${previewPath}`;
     const editorialStateDir = path.join(cfg.sandbox, 'editorial-state');
     const expectedDraft =
@@ -1423,6 +1424,7 @@ async function main() {
       ['GET', editorialBase],
       ['POST', editorialBase],
       ['GET', previewPath],
+      ['GET', pdfPath],
     ]) {
       const anon = await request(`${cfg.origin}${pathname}`, { method });
       assert(
@@ -1433,7 +1435,7 @@ async function main() {
         assert(!anon.text.includes(needle), `M3 anonymous ${method} ${pathname} leaked ${needle}`);
       }
     }
-    pass('M3 anonymous editorial status/enqueue/preview 401 with no leakage');
+    pass('M3 anonymous editorial status/enqueue/preview/PDF 401 with no leakage');
 
     const playerCtx = await browser.newContext();
     try {
@@ -1469,7 +1471,12 @@ async function main() {
         playerPreview.status === 403 && playerPreview.body?.error === 'forbidden',
         `M3 player preview status=${playerPreview.status}`,
       );
-      for (const res of [playerStatus, playerQueue, playerPreview]) {
+      const playerPdf = await ctxReq(playerCtx, pdfPath);
+      assert(
+        playerPdf.status === 403 && playerPdf.body?.error === 'forbidden',
+        `M3 player PDF status=${playerPdf.status}`,
+      );
+      for (const res of [playerStatus, playerQueue, playerPreview, playerPdf]) {
         for (const needle of secretNeedles) {
           assert(!res.text.includes(needle), `M3 player response leaked ${needle}`);
         }
@@ -1477,7 +1484,7 @@ async function main() {
     } finally {
       await playerCtx.close();
     }
-    pass('M3 explicit player (operator OAuth account) denied 403 for status/enqueue/preview');
+    pass('M3 explicit player (operator OAuth account) denied 403 for status/enqueue/preview/PDF');
 
     const statusNone = await ctxReq(opCtx, editorialBase);
     assertStatusView(statusNone, 'none', undefined, 'M3 owner status before queue');

@@ -346,7 +346,11 @@ func buildModelEditorialSpec(rootPath string, setup *editorialModelSetup, claim 
 			return chronicler.Spec{}, err
 		}
 	}
-	if editorialPathsOverlap(stateDir, setup.VaultDir) || editorialPathsOverlap(stateDir, setup.ArchivePath) ||
+	archiveOverlaps := editorialPathsOverlap(stateDir, setup.ArchivePath)
+	if claim.Resume && filepath.Clean(setup.ArchivePath) == filepath.Join(stateDir, claim.ID+".zip") {
+		archiveOverlaps = false
+	}
+	if editorialPathsOverlap(stateDir, setup.VaultDir) || archiveOverlaps ||
 		editorialPathsOverlap(stateDir, setup.ModelsPath) ||
 		editorialPathsOverlap(stateDir, filepath.Join(rootPath, editorialStateDir)) {
 		return chronicler.Spec{}, errors.New("state overlaps inputs")

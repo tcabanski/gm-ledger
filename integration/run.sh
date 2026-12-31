@@ -3,7 +3,9 @@
 # Disposable review demo and acceptance runner for GM Ledger.
 # Usage: bash integration/run.sh demo [loopback-port]
 #        bash integration/run.sh check
+#        LEDGER_CHECK_MULTIPART=1 bash integration/run.sh check
 #        bash integration/run.sh db-check
+#        LEDGER_SCHEMA_BASELINE_BIN=/abs/path/server bash integration/run.sh db-check
 set -Eeuo pipefail
 umask 077
 
@@ -62,6 +64,9 @@ fi
 if [ "${LEDGER_CHECK_MANAGED:-}" = 1 ] && { [ "${LEDGER_CHECK_M2:-}" = 1 ] || [ "${LEDGER_CHECK_M3:-}" = 1 ] || [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; }; then
     fatal "LEDGER_CHECK_MANAGED cannot be combined with LEDGER_CHECK_M2, LEDGER_CHECK_M3, or LEDGER_CHECK_MODEL"
 fi
+if [ "${LEDGER_CHECK_MULTIPART:-}" = 1 ] && { [ "${LEDGER_CHECK_M2:-}" = 1 ] || [ "${LEDGER_CHECK_M3:-}" = 1 ] || [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; }; then
+    fatal "LEDGER_CHECK_MULTIPART cannot be combined with LEDGER_CHECK_M2, LEDGER_CHECK_M3, or LEDGER_CHECK_MODEL"
+fi
 if [ "$mode" = demo ] && [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
     fatal "LEDGER_CHECK_M3 is only supported in check mode"
 fi
@@ -71,7 +76,10 @@ fi
 if [ "$mode" = demo ] && [ "${LEDGER_CHECK_MANAGED:-}" = 1 ]; then
     fatal "LEDGER_CHECK_MANAGED is only supported in check mode"
 fi
-if [ "$mode" = db-check ] && { [ "${LEDGER_CHECK_M2:-}" = 1 ] || [ "${LEDGER_CHECK_M3:-}" = 1 ] || [ "${LEDGER_CHECK_MODEL:-}" = 1 ] || [ "${LEDGER_CHECK_MANAGED:-}" = 1 ]; }; then
+if [ "$mode" = demo ] && [ "${LEDGER_CHECK_MULTIPART:-}" = 1 ]; then
+    fatal "LEDGER_CHECK_MULTIPART is only supported in check mode"
+fi
+if [ "$mode" = db-check ] && { [ "${LEDGER_CHECK_M2:-}" = 1 ] || [ "${LEDGER_CHECK_M3:-}" = 1 ] || [ "${LEDGER_CHECK_MODEL:-}" = 1 ] || [ "${LEDGER_CHECK_MANAGED:-}" = 1 ] || [ "${LEDGER_CHECK_MULTIPART:-}" = 1 ]; }; then
     fatal "LEDGER_CHECK_* options are only supported in check mode"
 fi
 
@@ -235,7 +243,7 @@ run_db_check() {
     chmod 0600 "$sandbox/.gm-ledger-synthetic"
     local log="$scratch/logs/${dir}-test.log" rc=0
     (
-        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST
+        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST
         export LEDGER_SANDBOX="$sandbox" LEDGER_ENV="$environment" LEDGER_DB_USER="$db_user"
         export "$opt_in=1"
         go test ./internal/ledger -run "^${test_name}$" -count=1 -v
@@ -279,6 +287,11 @@ fi
 for cmd in initdb pg_ctl postgres createdb psql; do
     command -v "$cmd" >/dev/null 2>&1 || fatal "$cmd not found; set PGBIN"
 done
+if [ "$mode" = db-check ]; then
+    for cmd in pg_dump pg_restore; do
+        command -v "$cmd" >/dev/null 2>&1 || fatal "$cmd not found; set PGBIN"
+    done
+fi
 
 if [ -n "${PG_SHARE:-}" ]; then
     [ -d "$PG_SHARE" ] || fatal "PG_SHARE is not a directory: $PG_SHARE"
@@ -294,7 +307,7 @@ if [ "$mode" = check ]; then
     check_script=integration/check.mjs
     if [ "${LEDGER_CHECK_M2:-}" = 1 ]; then
         check_script=integration/check-m2.mjs
-    elif [ "${LEDGER_CHECK_MODEL:-}" = 1 ] || [ "${LEDGER_CHECK_MANAGED:-}" = 1 ]; then
+    elif [ "${LEDGER_CHECK_MODEL:-}" = 1 ] || [ "${LEDGER_CHECK_MANAGED:-}" = 1 ] || [ "${LEDGER_CHECK_MULTIPART:-}" = 1 ]; then
         check_script=integration/check-model.mjs
     fi
     [ -f "$repo/$check_script" ] || fatal "$check_script is missing"
@@ -311,7 +324,7 @@ unset LEDGER_MODEL_EDITORIAL
 unset LEDGER_MANAGED_EDITORIAL
 unset LEDGER_EDITORIAL_MODEL_ENDPOINT LEDGER_EDITORIAL_CREDENTIAL_ENV
 if [ "$mode" = demo ] || [ "$mode" = db-check ]; then
-    unset LEDGER_CHECK_M2 LEDGER_CHECK_M3 LEDGER_CHECK_MODEL LEDGER_CHECK_MANAGED
+    unset LEDGER_CHECK_M2 LEDGER_CHECK_M3 LEDGER_CHECK_MODEL LEDGER_CHECK_MANAGED LEDGER_CHECK_MULTIPART
 fi
 if [ "${LEDGER_CHECK_M3:-}" = 1 ]; then
     export LEDGER_CHECK_M3=1
@@ -321,10 +334,13 @@ if [ "${LEDGER_CHECK_MODEL:-}" = 1 ]; then
     export LEDGER_CHECK_MODEL=1
     export LEDGER_MODEL_EDITORIAL=1
 fi
-if [ "${LEDGER_CHECK_MANAGED:-}" = 1 ]; then
+if [ "${LEDGER_CHECK_MANAGED:-}" = 1 ] || [ "${LEDGER_CHECK_MULTIPART:-}" = 1 ]; then
     export LEDGER_CHECK_MANAGED=1
     export LEDGER_MODEL_EDITORIAL=1
     export LEDGER_MANAGED_EDITORIAL=1
+fi
+if [ "${LEDGER_CHECK_MULTIPART:-}" = 1 ]; then
+    export LEDGER_CHECK_MULTIPART=1
 fi
 
 tmp_base=${TMPDIR:-/tmp}
@@ -339,9 +355,132 @@ scratch_owned=1
 chmod 0700 "$scratch"
 mkdir -p "$scratch/logs"
 if [ "$mode" = db-check ]; then
-    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST
+    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST
     run_db_check s synthetic-editorial-scan-test LEDGER_EDITORIAL_SCAN_TEST TestManagedEditorialScanScheduleIntegration
     run_db_check n synthetic-notify-test LEDGER_NOTIFY_TEST TestSchedulerNotifyIntegration
+    run_db_check m synthetic-m4-next-test LEDGER_M4_NEXT_TEST TestM4NextContentIntegration
+
+    m4_sock="$scratch/m/pgsock"
+    dump="$scratch/m4-next.dump"
+    if ! pg_dump --no-password -h "$m4_sock" -p 5432 -U "$db_user" -d "$db_name" -Fc -f "$dump" \
+        >"$scratch/logs/m4-pg-dump.log" 2>&1; then
+        cat "$scratch/logs/m4-pg-dump.log" >&2 || true
+        fatal "pg_dump failed"
+    fi
+    echo "ok: pg_dump produced disposable M4 database dump"
+
+    restore_root="$scratch/restore"
+    init_socket_pg "$restore_root" "restore-"
+    restore_sock="$restore_root/pgsock"
+    if ! pg_restore --no-password --exit-on-error -h "$restore_sock" -p 5432 -U "$db_user" -d "$db_name" "$dump" \
+        >"$scratch/logs/m4-pg-restore.log" 2>&1; then
+        cat "$scratch/logs/m4-pg-restore.log" >&2 || true
+        fatal "pg_restore into fresh target failed"
+    fi
+    echo "ok: pg_restore loaded dump into fresh socket-only target"
+
+    exact_query="select c.campaign_id, c.number, coalesce(c.title, ''), coalesce(c.teaser, ''), c.title_manual, c.teaser_manual, camp.revision
+from content c
+join campaign camp on camp.id = c.campaign_id
+where c.campaign_id like 'synthetic-m4-next-%'
+order by c.campaign_id, c.number"
+    original_before=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$m4_sock" -p 5432 -U "$db_user" -d "$db_name" -c "$exact_query") ||
+        fatal "exact query failed on original database"
+    [ -n "$original_before" ] || fatal "exact query returned no rows from original database"
+    restored=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$restore_sock" -p 5432 -U "$db_user" -d "$db_name" -c "$exact_query") ||
+        fatal "exact query failed on restored target database"
+    [ "$restored" = "$original_before" ] ||
+        fatal "restored target exact query mismatch"
+    original_after=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$m4_sock" -p 5432 -U "$db_user" -d "$db_name" -c "$exact_query") ||
+        fatal "exact query failed on original database after restore proof"
+    [ "$original_after" = "$original_before" ] ||
+        fatal "restore proof modified original database query result"
+    echo "ok: restored target matches original exact query; original unchanged"
+
+    rollback_baseline=${LEDGER_SCHEMA_BASELINE_BIN:-}
+    if [ -z "$rollback_baseline" ]; then
+        echo "gap: throwaway operator rollback not exercised; set LEDGER_SCHEMA_BASELINE_BIN=/abs/path/to/matching-earlier/server (dump/restore alone is not rollback proof)"
+    else
+        case "$rollback_baseline" in /*) ;; *) fatal "LEDGER_SCHEMA_BASELINE_BIN must be absolute" ;; esac
+        [ -f "$rollback_baseline" ] && [ -x "$rollback_baseline" ] ||
+            fatal "LEDGER_SCHEMA_BASELINE_BIN is not executable: $rollback_baseline"
+        command -v python3 >/dev/null 2>&1 || fatal "python3 is required for the operator rollback drill"
+
+        rollback_env=synthetic-m4-rollback-test
+        rollback_pre="$scratch/rollback-pre"
+        init_socket_pg "$rollback_pre" "rollback-pre-"
+        rollback_pre_sock="$rollback_pre/pgsock"
+        printf '%s\n' "$rollback_env" >"$rollback_pre/.gm-ledger-synthetic"
+        chmod 0600 "$rollback_pre/.gm-ledger-synthetic"
+        if ! LEDGER_SANDBOX="$rollback_pre" LEDGER_ENV="$rollback_env" LEDGER_DB_USER="$db_user" \
+            "$rollback_baseline" migrate >"$scratch/logs/rollback-baseline-migrate.log" 2>&1; then
+            cat "$scratch/logs/rollback-baseline-migrate.log" >&2 || true
+            fatal "earlier baseline server migrate failed on pre-upgrade throwaway database"
+        fi
+        echo "ok: matching previous server migrated fresh pre-upgrade throwaway database"
+
+        rollback_row_id=synthetic-m4-rollback-row
+        psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$rollback_pre_sock" -p 5432 -U "$db_user" -d "$db_name" \
+            -c "insert into account (id, name) values ('$rollback_row_id', 'Synthetic Rollback Row')" >/dev/null ||
+            fatal "could not insert synthetic rollback row"
+        rollback_row=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$rollback_pre_sock" -p 5432 -U "$db_user" -d "$db_name" \
+            -c "select row_to_json(a)::text from (select id, name from account where id = '$rollback_row_id') a") ||
+            fatal "could not read synthetic rollback row"
+        [ -n "$rollback_row" ] || fatal "synthetic rollback row missing"
+        rollback_dump="$scratch/m4-pre-upgrade.dump"
+        if ! pg_dump --no-password -h "$rollback_pre_sock" -p 5432 -U "$db_user" -d "$db_name" -Fc -f "$rollback_dump" \
+            >"$scratch/logs/m4-pre-upgrade-dump.log" 2>&1; then
+            cat "$scratch/logs/m4-pre-upgrade-dump.log" >&2 || true
+            fatal "pg_dump failed on pre-upgrade database"
+        fi
+        echo "ok: pg_dump captured pre-upgrade throwaway database"
+
+        rollback_target="$scratch/rollback-target"
+        init_socket_pg "$rollback_target" "rollback-target-"
+        rollback_target_sock="$rollback_target/pgsock"
+        printf '%s\n' "$rollback_env" >"$rollback_target/.gm-ledger-synthetic"
+        chmod 0600 "$rollback_target/.gm-ledger-synthetic"
+        if ! pg_restore --no-password --exit-on-error -h "$rollback_target_sock" -p 5432 -U "$db_user" \
+            -d "$db_name" "$rollback_dump" >"$scratch/logs/m4-pre-upgrade-restore.log" 2>&1; then
+            cat "$scratch/logs/m4-pre-upgrade-restore.log" >&2 || true
+            fatal "pg_restore failed on pre-upgrade throwaway target"
+        fi
+        echo "ok: pg_restore loaded pre-upgrade dump into fresh socket-only target"
+
+        rollback_ports=$(python3 - <<'PY'
+import socket
+sockets = []
+ports = []
+for _ in range(2):
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sockets.append(sock)
+    ports.append(sock.getsockname()[1])
+print(ports[0], ports[1])
+PY
+)
+        read -r rollback_origin_port rollback_provider_port <<<"$rollback_ports"
+        [[ "$rollback_origin_port" =~ ^[1-9][0-9]{0,4}$ && "$rollback_provider_port" =~ ^[1-9][0-9]{0,4}$ &&
+            "$rollback_origin_port" != "$rollback_provider_port" ]] || fatal "could not allocate loopback rollback ports"
+        LEDGER_SANDBOX="$rollback_target" LEDGER_ENV="$rollback_env" LEDGER_DB_USER="$db_user" \
+            LEDGER_WORKER_TOKEN_HASH=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            LEDGER_ORIGIN="http://127.0.0.1:$rollback_origin_port" \
+            LEDGER_PROVIDER_ORIGIN="http://127.0.0.1:$rollback_provider_port" \
+            "$rollback_baseline" serve >"$scratch/logs/rollback-baseline-serve.log" 2>&1 &
+        server_pid=$!
+        wait_http "http://127.0.0.1:$rollback_origin_port/health" rollback-server "$server_pid" "$scratch/logs/rollback-baseline-serve.log"
+        rollback_after=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$rollback_target_sock" -p 5432 -U "$db_user" -d "$db_name" \
+            -c "select row_to_json(a)::text from (select id, name from account where id = '$rollback_row_id') a") ||
+            fatal "could not read synthetic rollback row after baseline serve"
+        [ "$rollback_after" = "$rollback_row" ] || fatal "baseline server changed restored rollback row"
+        stop_pid "$server_pid"
+        server_pid=""
+        rollback_pre_after=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$rollback_pre_sock" -p 5432 -U "$db_user" -d "$db_name" \
+            -c "select row_to_json(a)::text from (select id, name from account where id = '$rollback_row_id') a") ||
+            fatal "could not read synthetic rollback row on original pre-upgrade database"
+        [ "$rollback_pre_after" = "$rollback_row" ] || fatal "rollback drill modified original pre-upgrade database"
+        echo "ok: matching previous server served restored pre-upgrade throwaway database; synthetic row preserved on both databases"
+    fi
     exit 0
 fi
 mkdir -p "$scratch/bin"

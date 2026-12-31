@@ -27,19 +27,23 @@ const libraryMaxIndexed = 256 << 20 // Includes existing generated cue indexes.
 
 // Assignment metadata is versioned along with the immutable original and index.
 type librarySource struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Revision    int    `json:"revision"`
-	Role        string `json:"role"`
-	Scope       string `json:"scope"`
-	Description string `json:"description"`
-	Number      int    `json:"number"`
-	Relation    string `json:"relation"`
-	Target      string `json:"target"`
-	Parts       int    `json:"parts"`
-	Path        string `json:"path"`
-	Restricted  string `json:"restricted,omitempty"`
-	Retired     bool   `json:"retired,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Revision       int    `json:"revision"`
+	Role           string `json:"role"`
+	Scope          string `json:"scope"`
+	Description    string `json:"description"`
+	Number         int    `json:"number"`
+	Relation       string `json:"relation"`
+	Target         string `json:"target"`
+	Parts          int    `json:"parts"`
+	Path           string `json:"path"`
+	Restricted     string `json:"restricted,omitempty"`
+	Retired        bool   `json:"retired,omitempty"`
+	ReaderRevision string `json:"readerRevision,omitempty"`
+	Size           int64  `json:"size,omitempty"`
+	Device         uint64 `json:"device,omitempty"`
+	Inode          uint64 `json:"inode,omitempty"`
 }
 
 type libraryEntry struct {
@@ -203,7 +207,21 @@ func libraryIndex(tx *sql.Tx, digest, material string, raw []byte, parts []Sourc
 var errNoPlayedHistory = errors.New("No played sessions found; use a numbered played heading or recap file, with a Summary section for mixed notes")
 
 // Bump when import readers change. Raw digests and frozen cue indexes are independent.
-const libraryReaderRevision = "r2"
+const initialLibraryReaderRevision = "r2"
+
+var libraryReaderRevision = initialLibraryReaderRevision
+
+// currentLibraryReaderRevision allows tests to simulate a reader upgrade through
+// either exported resolver or library revision variable.
+func currentLibraryReaderRevision() string {
+	if M4SourceReaderRevision != initialLibraryReaderRevision && M4SourceReaderRevision != libraryReaderRevision {
+		return M4SourceReaderRevision
+	}
+	if libraryReaderRevision != initialLibraryReaderRevision {
+		return libraryReaderRevision
+	}
+	return libraryReaderRevision
+}
 
 func librarySuperseded(entries []libraryEntry, before int) map[string]bool {
 	out := map[string]bool{}
