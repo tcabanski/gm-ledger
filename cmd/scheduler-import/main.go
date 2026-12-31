@@ -30,7 +30,8 @@
 //
 // Legacy Prisma-style camelCase fields are normalized to the M2 target shapes.
 // Unknown schemas, fields, settings, duplicate JSON keys and trailing JSON are
-// rejected. The flat source.version/sourcePin form is also accepted.
+// rejected. The flat source.version/sourcePin form is accepted for synthetic
+// exports only; backup exports require an explicit gm-scheduler source object.
 package main
 
 import (
@@ -54,12 +55,20 @@ import (
 
 const (
 	expectedPin       = "efbba72d07c04d04c9081a1f47b106ef73111da8"
+	backupPin         = "90a4ed8047d89ede3b0a17e0453b516b96aaea41"
 	expectedSchema    = 1
 	converterVersion  = "scheduler-import/1"
 	maxInputBytes     = 4 << 20
 	maxJSONDepth      = 32
 	dateLayout        = "2006-01-02"
 	maxDiscordRouteLn = 20
+)
+
+type importMode string
+
+const (
+	importModeSynthetic importMode = "synthetic"
+	importModeBackup    importMode = "backup"
 )
 
 var (
@@ -90,9 +99,15 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		path = args[1]
 	case len(args) == 3 && args[0] == "--apply-rehearsal":
 		return runApplyRehearsal(args[1], args[2], getenv, stdout, stderr)
+	case len(args) == 2 && args[0] == "--dry-run-backup" && !strings.HasPrefix(args[1], "-"):
+		return runBackupDryRun(args[1], getenv, stdout, stderr)
+	case len(args) == 3 && args[0] == "--apply-backup-rehearsal":
+		return runApplyBackupRehearsal(args[1], args[2], getenv, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, "usage: scheduler-import [--dry-run] <synthetic-export.json>")
 		fmt.Fprintln(stderr, "       scheduler-import --apply-rehearsal <absolute-copy.json> <canonical-digest>")
+		fmt.Fprintln(stderr, "       scheduler-import --dry-run-backup <absolute-copy.json>")
+		fmt.Fprintln(stderr, "       scheduler-import --apply-backup-rehearsal <absolute-copy.json> <canonical-digest>")
 		return 2
 	}
 	data, err := readInput(path)
@@ -1001,7 +1016,7 @@ func decodeCast(v any, path string) (outCast, error) {
 		return outCast{}, err
 	}
 	if err := allowKeys(o, path,
-		"id", "campaignId", "character", "discordId", "discordName", "realName",
+		"id", "campaignId", "character", "characterName", "discordId", "discordName", "realName",
 		"is_gm", "isGm", "isGM", "companions", "retired", "retiredAt",
 	); err != nil {
 		return outCast{}, err
@@ -1021,7 +1036,7 @@ func decodeCast(v any, path string) (outCast, error) {
 	if out.CampaignID, err = requireID(rawCampaign, path+".campaignId"); err != nil {
 		return outCast{}, err
 	}
-	character, err := reqString(o, path, "character")
+	character, err := reqString(o, path, "character", "characterName")
 	if err != nil {
 		return outCast{}, err
 	}
@@ -2085,7 +2100,7 @@ func decodeNeverReplayedSend(v any, path string) (outNeverReplayedSend, error) {
 	return out, nil
 }
 
-func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
+func decodeMetadata(root obj, ledgerEnv, acceptedPin string, mode importMode) (reportSource, error) {
 	if err := allowKeys(root, "$",
 		"schemaVersion", "source", "version", "sourcePin", "sourceVersion",
 		"environment", "campaigns", "castMembers", "rules", "slots",
@@ -2094,12 +2109,20 @@ func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
 	); err != nil {
 		return reportSource{}, err
 	}
+	backup := mode == importModeBackup
 	schema, err := reqInt(root, "$", "schemaVersion")
 	if err != nil {
 		return reportSource{}, err
 	}
 	if schema != expectedSchema {
 		return reportSource{}, fmt.Errorf("$.schemaVersion: unsupported schema version %d", schema)
+	}
+	if backup {
+		for _, name := range []string{"version", "sourcePin", "sourceVersion"} {
+			if _, present := root[name]; present {
+				return reportSource{}, fmt.Errorf("$.%s: flat source aliases are not accepted for backup", name)
+			}
+		}
 	}
 	checkFlat := func(names ...string) error {
 		for _, name := range names {
@@ -2111,7 +2134,7 @@ func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
 				continue
 			}
 			text, ok := value.(string)
-			if !ok || text != expectedPin {
+			if !ok || text != acceptedPin {
 				return fmt.Errorf("$.%s: does not match pinned source version", name)
 			}
 		}
@@ -2119,31 +2142,51 @@ func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
 	}
 	if sourceValue, _, present, err := field(root, "$", "source"); err != nil {
 		return reportSource{}, err
+	} else if !present && backup {
+		return reportSource{}, fmt.Errorf("$.source: required for backup")
 	} else if present {
 		source, err := asObject(sourceValue, "$.source")
 		if err != nil {
 			return reportSource{}, err
 		}
-		if err := allowKeys(source, "$.source", "name", "version", "pin", "commit", "schemaVersion"); err != nil {
+		if backup {
+			if err := allowKeys(source, "$.source", "name", "version", "pin", "schemaVersion"); err != nil {
+				return reportSource{}, err
+			}
+			name, err := reqString(source, "$.source", "name")
+			if err != nil {
+				return reportSource{}, err
+			}
+			if name != "gm-scheduler" {
+				return reportSource{}, fmt.Errorf("$.source.name: unexpected source")
+			}
+		} else if err := allowKeys(source, "$.source", "name", "version", "pin", "commit", "schemaVersion"); err != nil {
 			return reportSource{}, err
 		}
-		if name, _, err := nullableString(source, "$.source", "name"); err != nil {
-			return reportSource{}, err
-		} else if name != nil && *name != "gm-scheduler" {
-			return reportSource{}, fmt.Errorf("$.source.name: unexpected source")
+		if !backup {
+			if name, _, err := nullableString(source, "$.source", "name"); err != nil {
+				return reportSource{}, err
+			} else if name != nil && *name != "gm-scheduler" {
+				return reportSource{}, fmt.Errorf("$.source.name: unexpected source")
+			}
 		}
 		version, err := reqString(source, "$.source", "version")
 		if err != nil {
 			return reportSource{}, err
 		}
-		pin, err := reqString(source, "$.source", "pin", "commit")
+		var pin string
+		if backup {
+			pin, err = reqString(source, "$.source", "pin")
+		} else {
+			pin, err = reqString(source, "$.source", "pin", "commit")
+		}
 		if err != nil {
 			return reportSource{}, err
 		}
-		if version != expectedPin {
+		if version != acceptedPin {
 			return reportSource{}, fmt.Errorf("$.source.version: does not match pinned source revision")
 		}
-		if pin != expectedPin {
+		if pin != acceptedPin {
 			return reportSource{}, fmt.Errorf("$.source.pin: does not match pinned source revision")
 		}
 		if sv, _, present, err := field(source, "$.source", "schemaVersion"); err != nil {
@@ -2158,8 +2201,10 @@ func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
 				return reportSource{}, fmt.Errorf("$.source.schemaVersion: unsupported schema version")
 			}
 		}
-		if err := checkFlat("version", "sourcePin", "sourceVersion"); err != nil {
-			return reportSource{}, err
+		if !backup {
+			if err := checkFlat("version", "sourcePin", "sourceVersion"); err != nil {
+				return reportSource{}, err
+			}
 		}
 	} else {
 		version, err := reqString(root, "$", "version")
@@ -2170,10 +2215,10 @@ func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
 		if err != nil {
 			return reportSource{}, err
 		}
-		if version != expectedPin {
+		if version != acceptedPin {
 			return reportSource{}, fmt.Errorf("$.version: does not match pinned source revision")
 		}
-		if pin != expectedPin {
+		if pin != acceptedPin {
 			return reportSource{}, fmt.Errorf("$.sourcePin: does not match pinned source revision")
 		}
 	}
@@ -2192,8 +2237,8 @@ func decodeMetadata(root obj, ledgerEnv string) (reportSource, error) {
 	}
 	return reportSource{
 		SchemaVersion: expectedSchema,
-		Version:       expectedPin,
-		Pin:           expectedPin,
+		Version:       acceptedPin,
+		Pin:           acceptedPin,
 		Environment:   environment,
 	}, nil
 }
@@ -2303,6 +2348,18 @@ func validateCastBindings(campaigns []outCampaign, casts []outCast) error {
 }
 
 func normalizeExport(data []byte, ledgerEnv string) (*report, error) {
+	return normalizeExportMode(data, ledgerEnv, importModeSynthetic)
+}
+
+func normalizeExportMode(data []byte, ledgerEnv string, mode importMode) (*report, error) {
+	acceptedPin := expectedPin
+	switch mode {
+	case importModeSynthetic:
+	case importModeBackup:
+		acceptedPin = backupPin
+	default:
+		return nil, errors.New("unsupported import mode")
+	}
 	value, err := parseStrictJSON(data)
 	if err != nil {
 		return nil, err
@@ -2311,7 +2368,7 @@ func normalizeExport(data []byte, ledgerEnv string) (*report, error) {
 	if err != nil {
 		return nil, err
 	}
-	source, err := decodeMetadata(root, ledgerEnv)
+	source, err := decodeMetadata(root, ledgerEnv, acceptedPin, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -2412,15 +2469,23 @@ func normalizeExport(data []byte, ledgerEnv string) (*report, error) {
 		Target     outTarget     `json:"target"`
 		Historical outHistorical `json:"historical"`
 		Holds      []outHold     `json:"holds"`
+		Source     *reportSource `json:"source,omitempty"`
 	}{Target: target, Historical: historical, Holds: holds}
+	if mode == importModeBackup {
+		digestInput.Source = &source
+	}
 	canonical, err := json.Marshal(digestInput)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: %v", err)
 	}
 	sum := sha256.Sum256(canonical)
+	reportMode := "dry-run"
+	if mode == importModeBackup {
+		reportMode = "backup-dry-run"
+	}
 	return &report{
 		DryRun:            true,
-		Mode:              "dry-run",
+		Mode:              reportMode,
 		ConverterVersion:  converterVersion,
 		DatabaseConnected: false,
 		Imported:          false,

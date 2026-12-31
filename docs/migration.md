@@ -109,8 +109,8 @@ The joined `server rehearse-release <manifest>` manifest is strict JSON with `en
 | Gate | Measured result at `9a6bf44` |
 | --- | --- |
 | M5.1 | Actual M4 preview/apply on a disposable copy using a saved edition (not fresh model output) produced two transcripts, four notes and one aggregate append; prior bytes were exact, all seven intended digests matched, replay was unchanged, and an intervening edit was held with no output changes. Four notes and four Ledger-rendered PDFs from the saved edition, staged only in the separately approved test-vault review folder, all eight matched by digest on the independent Sync receiver. Continuous Headless Sync mode, bidirectional temporary-note checks and synced cleanup were verified. Six approved linked source PDFs matched across endpoints; resolver found all six on copied inputs and reported the single withheld book during a disposable negative test. Saved-edition component comparison checked all 1,930 original/exported SRT numbers, times, mapped speakers and words against the paired Markdown; verified unchanged recap bodies after removing the known wrapper; deterministic PDFs with full extracted text and limerick line breaks; and six pages with text within page bounds. Direct M4 publisher remains synthetic-only; no direct publisher-to-synced-root claim. |
-| M5.2 | Prior synthetic importer/DB evidence is unchanged at `9a6bf44`, including guarded apply/replay/rollback and isolated restore. A real legacy source export was not supplied and was not imported; real conversion remains unmeasured. Legacy conversion requires a scoped approved source and an adapter, not merely a file supplied to the existing synthetic importer. |
-| M5.3 | One approved historical single-part archive passed no-network worker preflight: 1930 cues, six mapped speakers, staged exact digest and no state writes. A fresh editorial/model run was not performed: no separately approved provider/cost scope and no verified pre-session cumulative snapshot. No live effects or deployment occurred. |
+| M5.2 | Prior synthetic importer/DB evidence is unchanged at `9a6bf44`, including guarded apply/replay/rollback and isolated restore. Real conversion still requires a scoped approved source adapter, not merely a file supplied to the existing synthetic importer. The later bounded backup-adapter rehearsal below records approved historical offline extraction and disposable import; no production cutover is claimed. |
+| M5.3 | One approved historical single-part archive passed no-network worker preflight: 1930 cues, six mapped speakers, staged exact digest and no state writes. At `9a6bf44` no fresh editorial/model run had been performed. The later separately approved fresh editorial run below produced six documents (four clean, two warnings) with private bootstrap from prior numbered notes and no release. No live effects or deployment occurred. |
 
 Synthetic placeholder commands only (never use production paths or data):
 
@@ -127,9 +127,39 @@ LEDGER_IMPORT_REHEARSAL=1 LEDGER_ENV=synthetic-example \
 
 **Targeted checks passed at `9a6bf44`:** prior all eight integration gates passed; independent M1 browser rerun passed restart, offline queue, replay, stale-lease, reconnect and read-only-manifest checks; DB check independently reran and passed fixture apply/replay/rollback and isolated restore; all local synthetic claims unchanged. No full M5 sign-off is claimed.
 
+### Scheduler backup adapter rehearsal (bounded, no cutover)
+
+An approved historical rehearsal used a trusted restored offline SOURCE copy and the guarded extraction SQL in `integration/scheduler-backup-extract.sql`. Source revision proof is external to Git: the approved source image pin plus its manifest; no database dump, credentials, private configuration or row data are stored in Git. The SQL runs read-only in UTC, validates the exact successful migration set (`20261216000000_init`, `20261218000000_discord_scheduler`, `20261221000000_chronicler_companion`), asserts Absence empty, requires all Slot processStatus pending with zero attempts and no retry/progress/lastError, and emits only sorted allowlisted fields. Backup exports require explicit `source.name` = `gm-scheduler` with the exact version and pin; flat aliases are rejected for backups. Both backup dry-run and apply require the distinct `.gm-ledger-import-backup-rehearsal` marker as well as the base rehearsal marker; apply also requires both explicit opt-ins `LEDGER_IMPORT_REHEARSAL=1` and `LEDGER_IMPORT_BACKUP_REHEARSAL=1`. The backup approval digest binds source metadata; existing synthetic digests are unchanged.
+
+Measured results: six verified tables had counts 10 campaigns / 63 cast / 10 rules / 508 slots (including 8 skipped) / 500 contents / 0 absences. The real snapshot had no attendance or manually locked rows; separate synthetic tests retain positive lock coverage. Disposable apply, noop replay and restore completed with no external effects. No route or live GM/folder binding was imported. Snapshot fallback timestamps are not legacy event times. Separately, a fresh approved editorial run produced six documents, four clean and two warnings, privately bootstrapped from prior numbered notes; no release or publication occurred. These are completed bounded rehearsal results only; no production readiness claim, cutover, live effects or production migration is made. Next is a separately scoped one-campaign pilot under separate approval.
+
+```sh
+# Offline source extraction: trusted restored offline SOURCE only; read-only UTC
+# umask 077 prevents loose output; explicit offline socket/user/database avoids inherited live connection defaults
+umask 077
+psql -XqAt -v ON_ERROR_STOP=1 \
+  -h /absolute/path/to/offline/pgsock -U example_user -d example_legacy \
+  -v snapshot_at=2026-01-01T00:00:00Z \
+  -v sandbox_env=synthetic-example \
+  -f integration/scheduler-backup-extract.sql \
+  > /absolute/path/to/owner-only-sandbox/backup.json
+
+# Backup dry-run requires both rehearsal markers
+LEDGER_ENV=synthetic-example LEDGER_SANDBOX=/absolute/path/to/owner-only-sandbox \
+  CGO_ENABLED=0 go run ./cmd/scheduler-import --dry-run-backup \
+  /absolute/path/to/owner-only-sandbox/backup.json
+
+# Backup apply on a fresh disposable Unix-socket DB also requires both opt-ins
+LEDGER_IMPORT_REHEARSAL=1 LEDGER_IMPORT_BACKUP_REHEARSAL=1 \
+  LEDGER_ENV=synthetic-example LEDGER_SANDBOX=/absolute/path/to/owner-only-sandbox \
+  LEDGER_DB_USER=example_user \
+  CGO_ENABLED=0 go run ./cmd/scheduler-import --apply-backup-rehearsal \
+  /absolute/path/to/owner-only-sandbox/backup.json CANONICAL_DIGEST
+```
+
 **Remaining full M5 checklist (short):**
-1. Obtain separately approved provider/cost scope and a verified pre-session cumulative snapshot for a fresh representative editorial/model run; supply a real legacy source export for conversion/import rehearsal.
-2. Record operator sign-off and unresolved differences; keep the M4 publisher synthetic-only and do not repoint or bypass it.
+1. Record operator sign-off and unresolved differences for the completed bounded historical backup-adapter and fresh editorial rehearsals; next is a separately scoped one-campaign pilot under separate approval; no production readiness claim.
+2. Keep the M4 publisher synthetic-only and do not repoint or bypass it.
 3. No live effects or deployment; keep production Sync, credentials and destinations out of scope.
 
 ## M6 · Production transition (new approval required)

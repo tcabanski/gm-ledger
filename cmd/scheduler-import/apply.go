@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -28,11 +29,12 @@ import (
 // newline (CRLF accepted): an owner-only (no group/other permission bits),
 // regular, single-link file owned by the current user, at most 1 KiB.
 const (
-	importRehearsalMarkerName = ".gm-ledger-import-rehearsal"
-	importMarkerLimit         = 1 << 10
-	importSchemaName          = "ledger_import"
-	importManifestTableName   = "import_manifest"
-	importLockKey             = int64(0x676d5f696d706c)
+	importRehearsalMarkerName       = ".gm-ledger-import-rehearsal"
+	importBackupRehearsalMarkerName = ".gm-ledger-import-backup-rehearsal"
+	importMarkerLimit               = 1 << 10
+	importSchemaName                = "ledger_import"
+	importManifestTableName         = "import_manifest"
+	importLockKey                   = int64(0x676d5f696d706c)
 )
 
 var (
@@ -86,6 +88,7 @@ type applyExclusion struct {
 }
 
 type applyExpected struct {
+	Mode                  string
 	Source                reportSource
 	ConverterVersion      string
 	CanonicalDigest       string
@@ -235,7 +238,19 @@ type importManifestRow struct {
 }
 
 func runApplyRehearsal(path, digest string, getenv func(string) string, stdout, stderr io.Writer) int {
-	report, err := applyRehearsal(path, digest, getenv)
+	return runApplyReport(func() (*applyReport, error) {
+		return applyRehearsal(path, digest, getenv)
+	}, stdout, stderr)
+}
+
+func runApplyBackupRehearsal(path, digest string, getenv func(string) string, stdout, stderr io.Writer) int {
+	return runApplyReport(func() (*applyReport, error) {
+		return applyRehearsalMode(path, digest, getenv, importModeBackup)
+	}, stdout, stderr)
+}
+
+func runApplyReport(apply func() (*applyReport, error), stdout, stderr io.Writer) int {
+	report, err := apply()
 	if err != nil {
 		fmt.Fprintf(stderr, "scheduler-import: %v\n", err)
 		return 1
@@ -251,8 +266,15 @@ func runApplyRehearsal(path, digest string, getenv func(string) string, stdout, 
 }
 
 func applyRehearsal(path, digest string, getenv func(string) string) (*applyReport, error) {
+	return applyRehearsalMode(path, digest, getenv, importModeSynthetic)
+}
+
+func applyRehearsalMode(path, digest string, getenv func(string) string, mode importMode) (*applyReport, error) {
 	if getenv("LEDGER_IMPORT_REHEARSAL") != "1" {
 		return nil, errors.New("LEDGER_IMPORT_REHEARSAL=1 is required")
+	}
+	if mode == importModeBackup && getenv("LEDGER_IMPORT_BACKUP_REHEARSAL") != "1" {
+		return nil, errors.New("LEDGER_IMPORT_BACKUP_REHEARSAL=1 is required")
 	}
 	environment := getenv("LEDGER_ENV")
 	if !environmentPattern.MatchString(environment) {
@@ -265,6 +287,11 @@ func applyRehearsal(path, digest string, getenv func(string) string) (*applyRepo
 	if err := validateImportRehearsalMarker(sandbox, environment); err != nil {
 		return nil, err
 	}
+	if mode == importModeBackup {
+		if err := validateImportBackupRehearsalMarker(sandbox, environment); err != nil {
+			return nil, err
+		}
+	}
 	sourcePath, err := validateSourceCopyPath(sandbox, path)
 	if err != nil {
 		return nil, err
@@ -273,7 +300,7 @@ func applyRehearsal(path, digest string, getenv func(string) string) (*applyRepo
 	if err != nil {
 		return nil, err
 	}
-	report, err := normalizeExport(data, environment)
+	report, err := normalizeExportMode(data, environment, mode)
 	if err != nil {
 		// Normalization errors can quote source values; do not echo them.
 		return nil, errors.New("export rejected")
@@ -289,7 +316,15 @@ func applyRehearsal(path, digest string, getenv func(string) string) (*applyRepo
 	}
 	expected, err := buildApplyExpected(report)
 	if err != nil {
+		if mode == importModeBackup {
+			return nil, errors.New("export rejected")
+		}
 		return nil, err
+	}
+	if mode == importModeBackup {
+		expected.Mode = "apply-backup-rehearsal"
+	} else {
+		expected.Mode = "apply-rehearsal"
 	}
 	role := getenv("LEDGER_DB_USER")
 	if role == "" {
@@ -306,6 +341,86 @@ func applyRehearsal(path, digest string, getenv func(string) string) (*applyRepo
 		return nil, err
 	}
 	return applyExpectedToStore(ctx, store, expected)
+}
+
+type backupDryRunReport struct {
+	DryRun            bool             `json:"dryRun"`
+	Mode              string           `json:"mode"`
+	DatabaseConnected bool             `json:"databaseConnected"`
+	Imported          bool             `json:"imported"`
+	ConverterVersion  string           `json:"converterVersion"`
+	Source            reportSource     `json:"source"`
+	CanonicalDigest   string           `json:"canonicalDigest"`
+	Counts            reportCounts     `json:"counts"`
+	HoldCodes         []string         `json:"holdCodes"`
+	Exclusions        []applyExclusion `json:"exclusions"`
+}
+
+func runBackupDryRun(path string, getenv func(string) string, stdout, stderr io.Writer) int {
+	report, err := backupDryRun(path, getenv)
+	if err != nil {
+		fmt.Fprintf(stderr, "scheduler-import: %v\n", err)
+		return 1
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
+		fmt.Fprintf(stderr, "scheduler-import: write report: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func backupDryRun(path string, getenv func(string) string) (*backupDryRunReport, error) {
+	environment := getenv("LEDGER_ENV")
+	if !environmentPattern.MatchString(environment) {
+		return nil, errors.New("LEDGER_ENV must be synthetic-<lowercase>")
+	}
+	sandbox := getenv("LEDGER_SANDBOX")
+	if err := validateApplySandbox(sandbox); err != nil {
+		return nil, err
+	}
+	if err := validateImportRehearsalMarker(sandbox, environment); err != nil {
+		return nil, err
+	}
+	if err := validateImportBackupRehearsalMarker(sandbox, environment); err != nil {
+		return nil, err
+	}
+	sourcePath, err := validateSourceCopyPath(sandbox, path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readOwnerOnlyRegular(sourcePath, maxInputBytes, "source copy")
+	if err != nil {
+		return nil, err
+	}
+	report, err := normalizeExportMode(data, environment, importModeBackup)
+	if err != nil {
+		// Normalization errors can quote private source values; do not echo them.
+		return nil, errors.New("backup export rejected")
+	}
+	expected, err := buildApplyExpected(report)
+	if err != nil {
+		return nil, errors.New("backup export rejected")
+	}
+	seen := make(map[string]bool, len(report.Holds))
+	holdCodes := make([]string, 0, len(report.Holds))
+	for _, hold := range report.Holds {
+		if !seen[hold.Code] {
+			seen[hold.Code] = true
+			holdCodes = append(holdCodes, hold.Code)
+		}
+	}
+	sort.Strings(holdCodes)
+	exclusions := make([]applyExclusion, len(expected.Exclusions))
+	copy(exclusions, expected.Exclusions)
+	return &backupDryRunReport{
+		DryRun: true, Mode: "dry-run-backup", DatabaseConnected: false, Imported: false,
+		ConverterVersion: report.ConverterVersion, Source: report.Source,
+		CanonicalDigest: report.Manifest.CanonicalDigest, Counts: report.Counts,
+		HoldCodes: holdCodes, Exclusions: exclusions,
+	}, nil
 }
 
 func applyOwner(info os.FileInfo) bool {
@@ -367,9 +482,17 @@ func readOwnerOnlyRegular(path string, max int64, label string) ([]byte, error) 
 }
 
 func validateImportRehearsalMarker(root, environment string) error {
-	data, err := readOwnerOnlyRegular(filepath.Join(root, importRehearsalMarkerName), importMarkerLimit, "rehearsal marker")
+	return validateSandboxMarker(root, environment, importRehearsalMarkerName, "rehearsal marker")
+}
+
+func validateImportBackupRehearsalMarker(root, environment string) error {
+	return validateSandboxMarker(root, environment, importBackupRehearsalMarkerName, "backup rehearsal marker")
+}
+
+func validateSandboxMarker(root, environment, name, label string) error {
+	data, err := readOwnerOnlyRegular(filepath.Join(root, name), importMarkerLimit, label)
 	if err != nil {
-		return errors.New("rehearsal marker invalid")
+		return errors.New(label + " invalid")
 	}
 	value := string(data)
 	if strings.HasSuffix(value, "\n") {
@@ -377,7 +500,7 @@ func validateImportRehearsalMarker(root, environment string) error {
 		value = strings.TrimSuffix(value, "\r")
 	}
 	if value != environment {
-		return errors.New("rehearsal marker does not match LEDGER_ENV")
+		return errors.New(label + " does not match LEDGER_ENV")
 	}
 	return nil
 }
@@ -628,6 +751,7 @@ func buildApplyExpected(report *report) (applyExpected, error) {
 		return applyExpected{}, errors.New("export projection invalid")
 	}
 	return applyExpected{
+		Mode:   report.Mode,
 		Source: report.Source, ConverterVersion: report.ConverterVersion,
 		CanonicalDigest: report.Manifest.CanonicalDigest, Projection: target,
 		TargetFingerprint: sha256Hex(targetJSON), Exclusions: exclusions,
@@ -644,7 +768,7 @@ func buildApplyOutput(outcome string, imported bool, expected applyExpected) *ap
 	exclusions := make([]applyExclusion, len(expected.Exclusions))
 	copy(exclusions, expected.Exclusions)
 	return &applyReport{
-		DryRun: false, Mode: "apply-rehearsal", Outcome: outcome,
+		DryRun: false, Mode: expected.Mode, Outcome: outcome,
 		DatabaseConnected: true, Imported: imported, Verified: true,
 		ConverterVersion: expected.ConverterVersion, Environment: expected.Source.Environment,
 		SourcePin: expected.Source.Pin, SourceVersion: expected.Source.Version,

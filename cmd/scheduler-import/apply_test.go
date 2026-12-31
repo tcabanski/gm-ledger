@@ -52,6 +52,115 @@ func applyTestInput(t *testing.T) (string, []byte, string) {
 	return environment, data, report.Manifest.CanonicalDigest
 }
 
+func TestBackupRehearsalModeAndPinGuards(t *testing.T) {
+	backupFixture := func() map[string]any {
+		m := validFixture()
+		source := m["source"].(map[string]any)
+		source["version"] = backupPin
+		source["pin"] = backupPin
+		return m
+	}
+	if _, err := normalizeExport(mustMarshal(t, backupFixture()), "synthetic-importer"); err == nil {
+		t.Fatal("synthetic mode accepted backup pin")
+	}
+	if _, err := normalizeExportMode(mustMarshal(t, validFixture()), "synthetic-importer", importModeBackup); err == nil {
+		t.Fatal("backup mode accepted synthetic pin")
+	}
+	if _, err := normalizeExportMode(mustMarshal(t, validFixture()), "synthetic-importer", importMode("unknown")); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+	badEnvelope := []func(map[string]any){
+		func(m map[string]any) { delete(m, "source"); m["version"] = backupPin; m["sourcePin"] = backupPin },
+		func(m map[string]any) { delete(m["source"].(map[string]any), "name") },
+		func(m map[string]any) { m["source"].(map[string]any)["name"] = "other" },
+		func(m map[string]any) { m["source"].(map[string]any)["pin"] = expectedPin },
+		func(m map[string]any) { m["source"].(map[string]any)["commit"] = backupPin },
+	}
+	for i, tweak := range badEnvelope {
+		m := backupFixture()
+		tweak(m)
+		if _, err := normalizeExportMode(mustMarshal(t, m), "synthetic-importer", importModeBackup); err == nil {
+			t.Fatalf("backup envelope case %d accepted", i)
+		}
+	}
+	backupReport, err := normalizeExportMode(mustMarshal(t, backupFixture()), "synthetic-importer", importModeBackup)
+	if err != nil {
+		t.Fatalf("normalizeExportMode backup: %v", err)
+	}
+	if backupReport.Source.Version != backupPin || backupReport.Source.Pin != backupPin {
+		t.Fatalf("backup source pin not retained: %+v", backupReport.Source)
+	}
+	syntheticReport, err := normalizeExport(mustMarshal(t, validFixture()), "synthetic-importer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backupReport.Manifest.CanonicalDigest == syntheticReport.Manifest.CanonicalDigest {
+		t.Fatal("backup digest did not bind source metadata")
+	}
+
+	environment := "synthetic-importer"
+	sandbox := applyTestSandbox(t, environment)
+	data := mustMarshal(t, backupFixture())
+	path := filepath.Join(sandbox, "backup.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]string{
+		"LEDGER_IMPORT_REHEARSAL": "1",
+		"LEDGER_ENV":              environment,
+		"LEDGER_SANDBOX":          sandbox,
+		"LEDGER_DB_USER":          "ledger_test",
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--dry-run-backup", path}, applyTestGetenv(base), &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "backup rehearsal marker invalid") {
+		t.Fatalf("backup dry-run without marker: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if err := os.WriteFile(filepath.Join(sandbox, importBackupRehearsalMarkerName), []byte(environment+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--dry-run-backup", path}, applyTestGetenv(base), &stdout, &stderr)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("backup dry-run: code=%d stderr=%q", code, stderr.String())
+	}
+	var dry backupDryRunReport
+	if err := json.Unmarshal(stdout.Bytes(), &dry); err != nil {
+		t.Fatalf("backup dry-run JSON: %v", err)
+	}
+	if !dry.DryRun || dry.Mode != "dry-run-backup" || dry.DatabaseConnected || dry.Imported ||
+		dry.Source.Pin != backupPin || dry.Source.Version != backupPin ||
+		len(dry.CanonicalDigest) != 64 || len(dry.Exclusions) == 0 || len(dry.HoldCodes) == 0 {
+		t.Fatalf("unexpected backup dry-run report: %+v", dry)
+	}
+	for _, secret := range []string{"camp-1", "Lanterns", "Busy", "80000000000000001"} {
+		if strings.Contains(stdout.String(), secret) {
+			t.Fatalf("backup dry-run leaked %q: %s", secret, stdout.String())
+		}
+	}
+
+	runBackupApply := func(values map[string]string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--apply-backup-rehearsal", path, backupReport.Manifest.CanonicalDigest}, applyTestGetenv(values), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+	code, stdoutText, stderrText := runBackupApply(base)
+	if code != 1 || stdoutText != "" || !strings.Contains(stderrText, "LEDGER_IMPORT_BACKUP_REHEARSAL=1") ||
+		strings.Contains(stderrText, "camp-1") {
+		t.Fatalf("missing backup opt-in: code=%d stdout=%q stderr=%q", code, stdoutText, stderrText)
+	}
+	base["LEDGER_IMPORT_BACKUP_REHEARSAL"] = "1"
+	if err := os.Remove(filepath.Join(sandbox, importBackupRehearsalMarkerName)); err != nil {
+		t.Fatal(err)
+	}
+	code, stdoutText, stderrText = runBackupApply(base)
+	if code != 1 || stdoutText != "" || !strings.Contains(stderrText, "backup rehearsal marker invalid") ||
+		strings.Contains(stderrText, "camp-1") {
+		t.Fatalf("missing backup marker: code=%d stdout=%q stderr=%q", code, stdoutText, stderrText)
+	}
+}
+
 func TestApplyRehearsalRejectsGatesAndBadInputs(t *testing.T) {
 	environment, data, digest := applyTestInput(t)
 	sandbox := applyTestSandbox(t, environment)
