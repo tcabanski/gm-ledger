@@ -520,6 +520,10 @@ func (a App) getNotificationPreference(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !isScheduleAdmin(actor) {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	accountID := notificationAccountID(actor)
 	if accountID == "" {
 		fail(w, http.StatusUnauthorized, "unauthorized")
@@ -554,6 +558,10 @@ func (a App) getNotificationPreference(w http.ResponseWriter, r *http.Request) {
 func (a App) patchNotificationPreference(w http.ResponseWriter, r *http.Request) {
 	actor, ok := a.liveRole(w, r, true)
 	if !ok {
+		return
+	}
+	if !isScheduleAdmin(actor) {
+		fail(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	accountID := notificationAccountID(actor)

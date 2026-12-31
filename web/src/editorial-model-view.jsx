@@ -15,11 +15,21 @@ class EditorialModelViewError extends Error {
   }
 }
 
+function validModelName(value) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 200 &&
+    value.trim() === value &&
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
+}
+
 function normalizeModelViewRole(role) {
   if (!role || typeof role !== 'object' || Array.isArray(role)) return null;
   const model = typeof role.model === 'string' ? role.model : '';
   const reasoningEffort = typeof role.reasoningEffort === 'string' ? role.reasoningEffort : '';
-  if (!model || model.length > 200 || model.trim() !== model || !EFFORTS.has(reasoningEffort)) {
+  if (!validModelName(model) || !EFFORTS.has(reasoningEffort)) {
     return null;
   }
   return { model, reasoningEffort };
@@ -60,7 +70,9 @@ function normalizeModelView(data) {
 
 function draftFromView(view) {
   return {
+    writingModel: view?.writing?.model || '',
     writingEffort: view?.writing?.reasoningEffort || '',
+    analysisReviewModel: view?.analysisReview?.model || '',
     analysisReviewEffort: view?.analysisReview?.reasoningEffort || '',
     creativeEffort: view?.creativeDrafting?.reasoningEffort || '',
   };
@@ -131,7 +143,7 @@ function modelViewErrorMessage(err) {
   }
   if (err.status === 404) return 'Model routing is not available for this session slot.';
   if (err.status === 503 || err.code === 'model_view_unavailable') {
-    return 'The assigned worker is offline or unavailable. Approved model routing could not be loaded, and no work was queued. Try again when the worker is online.';
+    return 'The assigned worker is offline or unavailable. Model routing could not be loaded, and no work was queued. Try again when the worker is online.';
   }
   if (err.code === 'state_unavailable' || err.code === 'stale_revision') {
     return 'This campaign or session slot changed. Reload the latest campaign before trying again.';
@@ -144,27 +156,27 @@ function modelViewErrorMessage(err) {
 
 function saveErrorMessage(err) {
   if (!(err instanceof EditorialModelViewError)) {
-    return 'The model effort change failed or its outcome is uncertain and was not retried automatically. The latest model routing is read back below; check the efforts before trying again.';
+    return 'The model settings change failed or its outcome is uncertain and was not retried automatically. The latest model routing is read back below; check the model names and efforts before trying again.';
   }
   if (err.status === 401) return 'Your session has ended. Sign in again to continue.';
   if (err.status === 403) {
-    return 'Access denied. Only a live installation operator can change model reasoning effort.';
+    return 'Access denied. Only a live installation operator can change model settings.';
   }
   if (err.status === 404) return 'Model routing is not available for this session slot.';
   if (err.status === 409 || err.code === 'conflict' || err.code === 'model_settings_conflict') {
     return 'Model routing changed since it was loaded. Refresh model routing to check the latest policy revision before trying again. The change was not retried automatically.';
   }
   if (err.status === 422 || err.status === 400 || err.code === 'invalid_request') {
-    return 'Check the selected reasoning efforts and try again. No change was accepted.';
+    return 'Check the exact model names and selected reasoning efforts and try again. No change was accepted.';
   }
   if (err.status === 503 || err.code === 'model_view_unavailable' || err.code === 'model_settings_unavailable') {
-    return 'The assigned worker is offline or did not confirm the change. The outcome is uncertain and it was not retried automatically. The latest model routing is read back below; check the efforts before trying again.';
+    return 'The assigned worker is offline, could not apply the exact model names to all configured roles, or did not confirm the change. The outcome is uncertain and it was not retried automatically. The latest model routing is read back below; check the model names and efforts before trying again.';
   }
   if (err.code === 'invalid_model_view') {
-    return 'The worker returned an invalid or uncertain model routing response. The outcome is uncertain and it was not retried automatically. The latest model routing is read back below; check the efforts before trying again.';
+    return 'The worker returned an invalid or uncertain model routing response. The outcome is uncertain and it was not retried automatically. The latest model routing is read back below; check the model names and efforts before trying again.';
   }
   if (err.status >= 500 || err.status === 0) {
-    return 'The model effort change outcome is uncertain and it was not retried automatically. The latest model routing is read back below; check the efforts before trying again.';
+    return 'The model settings change outcome is uncertain and it was not retried automatically. The latest model routing is read back below; check the model names and efforts before trying again.';
   }
   return `The model routing change failed (${err.status}) and was not retried automatically.`;
 }
@@ -183,6 +195,11 @@ function effortLabel(value) {
   return value || 'default';
 }
 
+const MODEL_FIELDS = [
+  { key: 'writingModel', label: 'Writing model' },
+  { key: 'analysisReviewModel', label: 'Analysis & review model' },
+];
+
 const EFFORT_FIELDS = [
   { key: 'writingEffort', label: 'Writing reasoning effort', inherit: false },
   { key: 'analysisReviewEffort', label: 'Analysis & review reasoning effort', inherit: false },
@@ -191,7 +208,13 @@ const EFFORT_FIELDS = [
 
 export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
   const headingId = useId();
-  const fieldIds = [useId(), useId(), useId()];
+  const fieldIds = {
+    writingModel: useId(),
+    writingEffort: useId(),
+    analysisReviewModel: useId(),
+    analysisReviewEffort: useId(),
+    creativeEffort: useId(),
+  };
   const campaignId = campaign?.id || '';
   const slotId = campaign?.slot?.id || '';
   const path =
@@ -279,12 +302,18 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
   if (!path) return null;
   const { loading, view, error } = state;
   const editable = view?.editable === true;
-  const currentEfforts = draftFromView(view);
+  const currentDraft = draftFromView(view);
   const unchanged =
     !view ||
-    (draft.writingEffort === currentEfforts.writingEffort &&
-      draft.analysisReviewEffort === currentEfforts.analysisReviewEffort &&
-      draft.creativeEffort === currentEfforts.creativeEffort);
+    (draft.writingModel === currentDraft.writingModel &&
+      draft.writingEffort === currentDraft.writingEffort &&
+      draft.analysisReviewModel === currentDraft.analysisReviewModel &&
+      draft.analysisReviewEffort === currentDraft.analysisReviewEffort &&
+      draft.creativeEffort === currentDraft.creativeEffort);
+  const modelsChanged =
+    !!view &&
+    (draft.writingModel !== view.writing.model ||
+      draft.analysisReviewModel !== view.analysisReview.model);
 
   function refresh() {
     if (loading || saving) return;
@@ -294,7 +323,7 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
     load();
   }
 
-  function updateEffort(key, value) {
+  function updateField(key, value) {
     setDraft((previous) => ({ ...previous, [key]: value }));
     setConfirming(false);
     setSaveError('');
@@ -306,7 +335,14 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
     if (loading || saving || !view || !editable) return;
     if (unchanged) {
       setConfirming(false);
-      setSaveStatus('No reasoning effort changes to apply.');
+      setSaveStatus('No model or reasoning effort changes to apply.');
+      return;
+    }
+    if (!validModelName(draft.writingModel) || !validModelName(draft.analysisReviewModel)) {
+      setConfirming(false);
+      setSaveError(
+        'Enter exact writing and analysis & review model names without leading or trailing spaces (up to 200 characters).',
+      );
       return;
     }
     if (!csrf) {
@@ -319,7 +355,18 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
   }
 
   async function applyChange() {
-    if (loading || saving || !view || !editable || !csrf || unchanged) return;
+    if (
+      loading ||
+      saving ||
+      !view ||
+      !editable ||
+      !csrf ||
+      unchanged ||
+      !validModelName(draft.writingModel) ||
+      !validModelName(draft.analysisReviewModel)
+    ) {
+      return;
+    }
     abortSave();
     const seq = saveRequestRef.current;
     const controller = new AbortController();
@@ -327,16 +374,21 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
     setSaving(true);
     setConfirming(false);
     setSaveError('');
-    setSaveStatus('Applying reasoning effort change…');
+    setSaveStatus(modelsChanged ? 'Applying model changes…' : 'Applying reasoning effort change…');
     try {
+      const change = {
+        revision: view.revision,
+        writingEffort: draft.writingEffort,
+        analysisReviewEffort: draft.analysisReviewEffort,
+        creativeEffort: draft.creativeEffort,
+      };
+      if (draft.writingModel !== view.writing.model) change.writingModel = draft.writingModel;
+      if (draft.analysisReviewModel !== view.analysisReview.model) {
+        change.analysisReviewModel = draft.analysisReviewModel;
+      }
       const next = await updateModelView(path, {
         csrf,
-        change: {
-          revision: view.revision,
-          writingEffort: draft.writingEffort,
-          analysisReviewEffort: draft.analysisReviewEffort,
-          creativeEffort: draft.creativeEffort,
-        },
+        change,
         signal: controller.signal,
       });
       if (saveRequestRef.current !== seq || controller.signal.aborted) return;
@@ -344,7 +396,9 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
       setState({ loading: false, view: next, error: '' });
       setDraft(draftFromView(next));
       setSaveStatus(
-        'Model reasoning effort updated. It applies globally to future runs on the assigned worker. No work was queued.',
+        modelsChanged
+          ? 'Model and reasoning effort settings updated. They apply globally to future runs on the assigned worker. No work was queued.'
+          : 'Model reasoning effort updated. It applies globally to future runs on the assigned worker. No work was queued.',
       );
     } catch (err) {
       if (saveRequestRef.current !== seq || err?.name === 'AbortError' || controller.signal.aborted) {
@@ -378,12 +432,12 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
       </div>
       <p className="hint">
         {editable
-          ? 'Reasoning effort changes apply globally to future runs on the assigned worker. No work is queued and no endpoints, prompts or credentials are shown.'
+          ? 'Model names and reasoning effort changes apply globally to future runs on the assigned worker. Enter exact model names; no approved model list is used, and no endpoints, prompts or credentials are shown.'
           : 'Read-only routing from the assigned worker. No work is queued and no endpoints, prompts or credentials are shown.'}
       </p>
       {loading && (
         <p role="status" className="hint">
-          Checking the assigned worker for the current approved model routing…
+          Checking the assigned worker for the current model routing…
         </p>
       )}
       {error && (
@@ -429,21 +483,43 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
           {editable && (
             <form
               onSubmit={beginConfirm}
-              aria-label="Model reasoning effort form"
+              aria-label="Model name and reasoning effort form"
               style={{ display: 'grid', gap: '0.5rem', minWidth: 0, margin: 0 }}
             >
+              <div
+                role="group"
+                aria-label="Model name controls"
+                style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem 0.75rem', minWidth: 0 }}
+              >
+                {MODEL_FIELDS.map((field) => (
+                  <div key={field.key} className="field" style={{ minWidth: 0, flex: '1 1 12rem' }}>
+                    <label htmlFor={fieldIds[field.key]}>{field.label}</label>
+                    <input
+                      type="text"
+                      id={fieldIds[field.key]}
+                      value={draft[field.key]}
+                      onChange={(event) => updateField(field.key, event.target.value)}
+                      maxLength={200}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      disabled={saving || loading}
+                    />
+                  </div>
+                ))}
+              </div>
               <div
                 role="group"
                 aria-label="Reasoning effort controls"
                 style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem 0.75rem', minWidth: 0 }}
               >
-                {EFFORT_FIELDS.map((field, index) => (
+                {EFFORT_FIELDS.map((field) => (
                   <div key={field.key} className="field" style={{ minWidth: 0 }}>
-                    <label htmlFor={fieldIds[index]}>{field.label}</label>
+                    <label htmlFor={fieldIds[field.key]}>{field.label}</label>
                     <select
-                      id={fieldIds[index]}
+                      id={fieldIds[field.key]}
                       value={draft[field.key]}
-                      onChange={(event) => updateEffort(field.key, event.target.value)}
+                      onChange={(event) => updateField(field.key, event.target.value)}
                       disabled={saving || loading}
                     >
                       {EFFORT_OPTIONS.map((value) => (
@@ -461,19 +537,28 @@ export function EditorialModelView({ campaign, csrf, onUnauthorized }) {
               </p>
               {unchanged && (
                 <p className="hint" style={{ margin: 0 }}>
-                  No reasoning effort changes to apply.
+                  No model or reasoning effort changes to apply.
                 </p>
               )}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem', minWidth: 0 }}>
                 <button type="submit" disabled={saving || loading || unchanged || confirming}>
-                  {saving ? 'Applying…' : 'Apply effort changes'}
+                  {saving
+                    ? 'Applying…'
+                    : modelsChanged
+                      ? 'Apply model and effort changes'
+                      : 'Apply effort changes'}
                 </button>
               </div>
               {confirming && (
-                <div className="confirm-box" role="group" aria-label="Confirm model effort change">
+                <div
+                  className="confirm-box"
+                  role="group"
+                  aria-label={modelsChanged ? 'Confirm model and effort change' : 'Confirm model effort change'}
+                >
                   <p>
-                    Apply these reasoning effort changes globally to future runs on the assigned
-                    worker? Existing runs are unchanged and no work is queued.
+                    {modelsChanged
+                      ? 'Apply these model names and reasoning effort changes globally to future runs on the assigned worker? Existing runs are unchanged and no work is queued.'
+                      : 'Apply these reasoning effort changes globally to future runs on the assigned worker? Existing runs are unchanged and no work is queued.'}
                   </p>
                   <div className="actions">
                     <button type="button" onClick={applyChange} disabled={saving}>

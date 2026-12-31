@@ -21,6 +21,11 @@ import (
 
 func ledgerTestSpec(t *testing.T, handler http.HandlerFunc) Spec {
 	t.Helper()
+	return ledgerTestSpecCaptions(t, handler, "1\n00:10:00,000 --> 00:10:10,000\nGM: The lantern burns blue.\n\n2\n00:29:00,000 --> 00:29:10,000\nPlayer: I open the iron door.\n")
+}
+
+func ledgerTestSpecCaptions(t *testing.T, handler http.HandlerFunc, srt string) Spec {
+	t.Helper()
 	const env = "LEDGER_LOOPBACK_KEY"
 	t.Setenv(env, "synthetic-loopback-secret")
 	root := t.TempDir()
@@ -62,15 +67,12 @@ max_tokens = 16000
 	const gmID, playerID = "100000000000000001", "100000000000000002"
 	const guildID, channelID = "100000000000000010", "100000000000000011"
 	start := time.Date(2026, 1, 2, 19, 0, 0, 0, time.UTC)
-	const gmLine, playerLine = "The lantern burns blue.", "I open the iron door."
 	info := "Recording ID: ledger-recording\n" +
 		"Guild: Test Guild (" + guildID + ")\n" +
 		"Channel: Table Channel (" + channelID + ")\n" +
 		"Requester: GM (" + gmID + ")\n" +
 		"Start Time: " + start.Format(time.RFC3339) + "\n" +
 		"Tracks:\nGM (" + gmID + ")\nPlayer (" + playerID + ")\n"
-	srt := "1\n00:10:00,000 --> 00:10:10,000\nGM: " + gmLine +
-		"\n\n2\n00:29:00,000 --> 00:29:10,000\nPlayer: " + playerLine + "\n"
 	var archive bytes.Buffer
 	zw := zip.NewWriter(&archive)
 	for _, entry := range []struct{ name, body string }{{"session/info.txt", info}, {"session/captions.srt", srt}} {

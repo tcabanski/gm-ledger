@@ -105,6 +105,18 @@ func editorialUnavailable() error {
 	return &apiError{status: http.StatusConflict, code: "state_unavailable"}
 }
 
+func editorialOperator(actor sessionInfo) bool {
+	return actor.mode == "normal" && actor.operator && actor.liveGrant
+}
+
+func requireEditorialOperator(w http.ResponseWriter, actor sessionInfo) bool {
+	if editorialOperator(actor) {
+		return true
+	}
+	failSchedule(w, scheduleForbidden())
+	return false
+}
+
 func editorialInvalidFolder() error {
 	return &apiError{status: http.StatusUnprocessableEntity, code: "invalid_folder"}
 }
@@ -154,6 +166,9 @@ func loadEditorialView(ctx context.Context, tx *sql.Tx, campaignID, slotID, curr
 func (a App) getEditorial(w http.ResponseWriter, r *http.Request) {
 	actor, ok := a.liveRole(w, r, false)
 	if !ok {
+		return
+	}
+	if !requireEditorialOperator(w, actor) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
@@ -346,6 +361,9 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 	actor, ok := a.liveRole(w, r, true)
 	if !ok {
+		return
+	}
+	if !requireEditorialOperator(w, actor) {
 		return
 	}
 	if !a.editorialClaimModeAllowed(r) {

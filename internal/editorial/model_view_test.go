@@ -36,6 +36,26 @@ func TestModelViewChangeWireStrictness(t *testing.T) {
 	}) {
 		t.Fatal("invalid change validated")
 	}
+	custom := `{"id":"id","change":{"revision":"` + revision +
+		`","writingModel":"custom/writer-v2","analysisReviewModel":"provider:review-2","writingEffort":"low","analysisReviewEffort":"high","creativeEffort":""}}`
+	var customClaim ModelViewClaim
+	if err := json.Unmarshal([]byte(custom), &customClaim); err != nil {
+		t.Fatal(err)
+	}
+	if customClaim.Change == nil || !ValidModelViewChange(customClaim.Change) ||
+		customClaim.Change.WritingModel != "custom/writer-v2" ||
+		customClaim.Change.AnalysisReviewModel != "provider:review-2" {
+		t.Fatalf("custom claim = %+v", customClaim)
+	}
+	for _, invalid := range []ModelViewChange{
+		{Revision: revision, WritingModel: " padded"},
+		{Revision: revision, AnalysisReviewModel: "line\nbreak"},
+		{Revision: revision, WritingModel: strings.Repeat("x", 201)},
+	} {
+		if ValidModelViewChange(&invalid) {
+			t.Fatalf("invalid model name accepted: %+v", invalid)
+		}
+	}
 }
 
 func TestModelViewOptionalEditableAndStatus(t *testing.T) {

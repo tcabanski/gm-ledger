@@ -1079,15 +1079,15 @@ export default function ScheduleConfigure({
   const isAdmin = isScheduleAdminUser(me);
   return (
     <div className="schedule-configure">
-      <CastPanel
-        campaign={campaign}
-        csrf={csrf}
-        onUnauthorized={onUnauthorized}
-        onRevision={onRevision}
-        onReloadLatest={onReloadLatest}
-      />
       {isAdmin ? (
         <>
+          <CastPanel
+            campaign={campaign}
+            csrf={csrf}
+            onUnauthorized={onUnauthorized}
+            onRevision={onRevision}
+            onReloadLatest={onReloadLatest}
+          />
           <MetadataPanel
             campaign={campaign}
             csrf={csrf}
@@ -1106,9 +1106,9 @@ export default function ScheduleConfigure({
         </>
       ) : (
         <section className="schedule-action">
-          <h3>Campaign metadata and settings</h3>
+          <h3>Cast, campaign metadata, and settings</h3>
           <p className="hint">
-            Administrator access is required to edit campaign metadata and settings.
+            Only a live normal super administrator can change cast, campaign metadata, or settings.
           </p>
         </section>
       )}

@@ -524,7 +524,7 @@ func castExpectedRevision(r *http.Request, bodyRevision *int64) (int64, bool) {
 	return *bodyRevision, true
 }
 
-func (a App) beginCastTx(w http.ResponseWriter, r *http.Request, actor sessionInfo, bodyRevision *int64, checkRevision bool) (*scheduleTx, bool) {
+func (a App) beginCastTx(w http.ResponseWriter, r *http.Request, actor sessionInfo, mode string, bodyRevision *int64, checkRevision bool) (*scheduleTx, bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	tx, err := a.Store.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -532,7 +532,7 @@ func (a App) beginCastTx(w http.ResponseWriter, r *http.Request, actor sessionIn
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return nil, false
 	}
-	c, err := lockScheduleCampaign(ctx, tx, r.PathValue("id"), actor, scheduleModeWrite)
+	c, err := lockScheduleCampaign(ctx, tx, r.PathValue("id"), actor, mode)
 	if err != nil {
 		_ = tx.Rollback()
 		cancel()
@@ -574,7 +574,7 @@ func (a App) getScheduleCast(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, ok := a.beginCastTx(w, r, actor, nil, false)
+	st, ok := a.beginCastTx(w, r, actor, scheduleModeRead, nil, false)
 	if !ok {
 		return
 	}
@@ -602,7 +602,7 @@ func (a App) createScheduleCast(w http.ResponseWriter, r *http.Request) {
 		failCast(w, err)
 		return
 	}
-	st, ok := a.beginCastTx(w, r, actor, patch.revision, true)
+	st, ok := a.beginCastTx(w, r, actor, scheduleModeMetadata, patch.revision, true)
 	if !ok {
 		return
 	}
@@ -719,7 +719,7 @@ func (a App) patchScheduleCast(w http.ResponseWriter, r *http.Request) {
 		failCast(w, err)
 		return
 	}
-	st, ok := a.beginCastTx(w, r, actor, patch.revision, true)
+	st, ok := a.beginCastTx(w, r, actor, scheduleModeMetadata, patch.revision, true)
 	if !ok {
 		return
 	}

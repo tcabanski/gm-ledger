@@ -128,6 +128,9 @@ func sameEditorialEditActor(initial, current sessionInfo) bool {
 }
 
 func (a App) getEditorialEditStatusFallback(w http.ResponseWriter, r *http.Request, actor sessionInfo, campaignID, slotID, runID, actionID string) {
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	relay := a.editorialEditStatusRelay
 	if relay == nil {
 		failSchedule(w, editorialEditUnavailable())
@@ -150,6 +153,9 @@ func (a App) getEditorialEditStatusFallback(w http.ResponseWriter, r *http.Reque
 		}
 		current, ok := a.liveRole(w, r, false)
 		if !ok {
+			return
+		}
+		if !requireEditorialOperator(w, current) {
 			return
 		}
 		if !sameEditorialEditActor(actor, current) {

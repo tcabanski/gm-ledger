@@ -30,6 +30,9 @@ func (a App) resumeEditorial(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	tx, err := a.Store.DB.BeginTx(ctx, nil)
@@ -157,6 +160,9 @@ func (a App) resumeEditorial(w http.ResponseWriter, r *http.Request) {
 func (a App) stopEditorial(w http.ResponseWriter, r *http.Request) {
 	actor, ok := a.liveRole(w, r, true)
 	if !ok {
+		return
+	}
+	if !requireEditorialOperator(w, actor) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)

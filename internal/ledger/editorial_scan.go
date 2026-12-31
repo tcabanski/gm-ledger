@@ -177,6 +177,9 @@ func (a App) getManagedRecordings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	tx, err := a.Store.DB.BeginTx(ctx, nil)
@@ -209,6 +212,9 @@ func (a App) requestManagedRecordings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	actor, ok := a.liveRole(w, r, true)
 	if !ok {
+		return
+	}
+	if !requireEditorialOperator(w, actor) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)

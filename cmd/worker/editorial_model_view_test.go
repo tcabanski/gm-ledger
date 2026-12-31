@@ -356,6 +356,118 @@ reasoning_effort = "high"
 	assertNoModelSettingsTemp(t, dir)
 }
 
+func TestEditorialModelSettingsCustomModelNamesAndStaleCAS(t *testing.T) {
+	w, dir, _, models, _ := setupManagedConfigFixture(t)
+	writeManagedTestConfig(t, filepath.Join(dir, managedEditorialConfigName), managedTestConfig())
+	setup, err := w.loadManagedEditorialSetup()
+	if err != nil {
+		t.Fatalf("loadManagedEditorialSetup: %v", err)
+	}
+	t.Setenv(editorialModelSettingsFlagEnv, "1")
+	before, err := w.editorialModelViewFor(setup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, status := w.updateEditorialModelSettings(setup, &editorial.ModelViewChange{
+		Revision: before.Revision, WritingModel: "custom/writer-v2", AnalysisReviewModel: "provider:review-2",
+		WritingEffort: "low", AnalysisReviewEffort: "medium", CreativeEffort: "high",
+	})
+	if status != "" || updated == nil {
+		t.Fatalf("custom update status = %q, view = %+v", status, updated)
+	}
+	if updated.Writing.Model != "custom/writer-v2" || updated.AnalysisReview.Model != "provider:review-2" ||
+		updated.Writing.ReasoningEffort != "low" || updated.AnalysisReview.ReasoningEffort != "medium" ||
+		updated.Revision == before.Revision || updated.Editable == nil || !*updated.Editable {
+		t.Fatalf("custom updated view = %+v", updated)
+	}
+	afterData, err := os.ReadFile(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleConfig, err := decodeEditorialModelViewRoleConfig(afterData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roleConfig.Models.Writing.Connection != managedTestEndpoint || roleConfig.Models.Writing.Model != "custom/writer-v2" ||
+		roleConfig.Models.Writing.ReasoningEffort != "low" || roleConfig.Models.Writing.MaxTokens != 16000 ||
+		roleConfig.Models.AnalysisReview.Connection != managedTestEndpoint ||
+		roleConfig.Models.AnalysisReview.Model != "provider:review-2" ||
+		roleConfig.Models.AnalysisReview.ReasoningEffort != "medium" ||
+		roleConfig.CreativeDrafting == nil || roleConfig.CreativeDrafting.ReasoningEffort != "high" {
+		t.Fatalf("custom model config = %+v", roleConfig)
+	}
+	if stale, status := w.updateEditorialModelSettings(setup, &editorial.ModelViewChange{
+		Revision: before.Revision, WritingModel: "stale/writer", AnalysisReviewModel: "stale/review",
+		WritingEffort: "high", AnalysisReviewEffort: "high", CreativeEffort: "high",
+	}); status != editorial.ModelViewStatusConflict || stale != nil {
+		t.Fatalf("stale custom update = %+v, %q", stale, status)
+	}
+	staleData, err := os.ReadFile(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(staleData) != string(afterData) {
+		t.Fatal("stale custom update changed model configuration")
+	}
+	assertNoModelSettingsTemp(t, dir)
+}
+
+func TestEditorialModelSettingsRejectsIncompatibleCustomModelOverrides(t *testing.T) {
+	w, dir, _, models, _ := setupManagedConfigFixture(t)
+	content := `timeout_seconds = 7
+max_response_bytes = 65536
+whole_input_bytes = 400000
+
+[models.writing]
+connection = "` + managedTestEndpoint + `"
+model = "Sol"
+reasoning_effort = "high"
+max_tokens = 16000
+
+[models.analysis_review]
+connection = "` + managedTestEndpoint + `"
+model = "Astra"
+reasoning_effort = "high"
+max_tokens = 16000
+
+[verifier]
+
+[documents.full.writer]
+model = "Sol"
+`
+	if err := os.WriteFile(models, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeManagedTestConfig(t, filepath.Join(dir, managedEditorialConfigName), managedTestConfig())
+	setup, err := w.loadManagedEditorialSetup()
+	if err != nil {
+		t.Fatalf("loadManagedEditorialSetup: %v", err)
+	}
+	t.Setenv(editorialModelSettingsFlagEnv, "1")
+	before, err := w.editorialModelViewFor(setup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeData, err := os.ReadFile(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view, status := w.updateEditorialModelSettings(setup, &editorial.ModelViewChange{
+		Revision: before.Revision, WritingModel: "different/writer", AnalysisReviewModel: "Astra",
+		WritingEffort: "high", AnalysisReviewEffort: "high", CreativeEffort: "",
+	}); status != editorial.ModelViewStatusUnavailable || view != nil {
+		t.Fatalf("incompatible custom override update = %+v, %q", view, status)
+	}
+	afterData, err := os.ReadFile(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterData) != string(beforeData) {
+		t.Fatal("incompatible custom override update changed model configuration")
+	}
+	assertNoModelSettingsTemp(t, dir)
+}
+
 func TestEditorialModelSettingsRejectsUnsafeTargets(t *testing.T) {
 	validChange := &editorial.ModelViewChange{
 		Revision: strings.Repeat("a", 64), WritingEffort: "low",

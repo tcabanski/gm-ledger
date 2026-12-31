@@ -358,6 +358,8 @@ func (a *App) tryLimerickCorrection(r *Run, d *Document, m *Models, cues []Sourc
 	if in.whole {
 		in.Dialogue, in.SourceCues = documentDialogue(in), nil
 		in.Evidence = compactEvidence(in.Evidence)
+	} else {
+		in.SourceCues = liveSourceCues(in)
 	}
 	_, reviewer := m.documentRoutes("limerick")
 	issues := make([]limerickComparisonIssue, len(repairs.Findings))
@@ -501,11 +503,14 @@ type limerickComparisonResult struct {
 
 func limerickComparisonCitationMaps(evidence []Evidence, cues []SourceCue, whole bool) (map[int][]string, map[int]bool, map[int]bool, error) {
 	known := map[int][]string{}
-	recap := map[int]bool{}
+	recap, noEvent := map[int]bool{}, map[int]bool{}
 	for _, e := range evidence {
 		for _, row := range e.Coverage {
-			if row.Status == "recap" {
+			switch row.Status {
+			case "recap":
 				recap[row.Cue] = true
+			case "no_event":
+				noEvent[row.Cue] = true
 			}
 		}
 		for _, fact := range e.Facts {
@@ -514,7 +519,7 @@ func limerickComparisonCitationMaps(evidence []Evidence, cues []SourceCue, whole
 			}
 		}
 	}
-	full := map[int]bool{}
+	full, seenCues := map[int]bool{}, map[int]bool{}
 	for _, cue := range cues {
 		if cue.Recap {
 			recap[cue.Number] = true
@@ -522,8 +527,12 @@ func limerickComparisonCitationMaps(evidence []Evidence, cues []SourceCue, whole
 		if !whole {
 			continue
 		}
-		if full[cue.Number] {
+		if seenCues[cue.Number] {
 			return nil, nil, nil, errors.New("duplicate review source cue")
+		}
+		seenCues[cue.Number] = true
+		if noEvent[cue.Number] {
+			continue
 		}
 		full[cue.Number] = true
 		known[cue.Number] = []string{cue.Text}

@@ -216,7 +216,7 @@ func modelViewUnavailable() error {
 }
 
 func editorialModelViewOperator(actor sessionInfo) bool {
-	return actor.mode == "normal" && isScheduleAdmin(actor)
+	return editorialOperator(actor)
 }
 
 func editorialModelViewForActor(view editorial.ModelView, actor sessionInfo) editorial.ModelView {
@@ -369,6 +369,9 @@ func (a App) getEditorialModelView(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	campaignID := r.PathValue("id")
 	slotID := r.PathValue("slot")
 	if err := a.checkEditorialModelView(r, campaignID, slotID, actor); err != nil {
@@ -399,6 +402,9 @@ func (a App) getEditorialModelView(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		if !requireEditorialOperator(w, actor) {
+			return
+		}
 		if err := a.checkEditorialModelView(r, campaignID, slotID, actor); err != nil {
 			failSchedule(w, err)
 			return
@@ -418,8 +424,7 @@ func (a App) putEditorialModelView(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !editorialModelViewOperator(actor) {
-		failSchedule(w, scheduleForbidden())
+	if !requireEditorialOperator(w, actor) {
 		return
 	}
 	campaignID := r.PathValue("id")

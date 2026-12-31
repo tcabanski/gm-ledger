@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SchedulePage } from './schedule.jsx';
-import { NewScheduleCampaign } from './schedule-actions.jsx';
+import { NewScheduleCampaign, isScheduleAdminUser } from './schedule-actions.jsx';
 import { EditorialPanel } from './editorial.jsx';
 import './style.css';
 
@@ -509,7 +509,7 @@ function InspectionPanel({ campaign, csrf, onUnauthorized, onReloadLatest }) {
   );
 }
 
-function CampaignEditor({ mode, campaignId, csrf, onUnauthorized }) {
+function CampaignEditor({ mode, campaignId, me, csrf, onUnauthorized }) {
   const isEdit = mode === 'edit';
   const [page, setPage] = useState({ loading: true, error: '' });
   const [campaign, setCampaign] = useState(null);
@@ -907,7 +907,7 @@ function CampaignEditor({ mode, campaignId, csrf, onUnauthorized }) {
         />
       )}
 
-      {isEdit && campaign && campaign.slot?.id && (
+      {isEdit && campaign && campaign.slot?.id && isScheduleAdminUser(me) && (
         <EditorialPanel
           key={`${campaign.revision}:${campaign.slot.id}`}
           campaign={campaign}
@@ -990,7 +990,7 @@ function CampaignList({ onUnauthorized }) {
   );
 }
 
-function CampaignRoute({ pathname, csrf, onUnauthorized }) {
+function CampaignRoute({ pathname, me, csrf, onUnauthorized }) {
   const match = /^\/campaigns\/([^/]+)\/?$/.exec(pathname);
   if (!match) {
     return (
@@ -1022,6 +1022,7 @@ function CampaignRoute({ pathname, csrf, onUnauthorized }) {
       key={campaignId}
       mode="edit"
       campaignId={campaignId}
+      me={me}
       csrf={csrf}
       onUnauthorized={onUnauthorized}
     />
@@ -1309,7 +1310,20 @@ function App() {
     );
   }
 
-  const isOperator = Boolean(auth.me?.account?.operator);
+  if (auth.me?.mode === 'player') {
+    return (
+      <main>
+        <h1>GM Ledger</h1>
+        <p role="alert" className="error">
+          Player seats record their own attendance through signed Discord commands. Browser
+          schedule and control panels are not available.
+        </p>
+        <a href="/auth/login">Sign in with test provider</a>
+      </main>
+    );
+  }
+
+  const isOperator = isScheduleAdminUser(auth.me);
   const isScheduleRoute = pathname === '/schedule' || /^\/schedule\/[^/]+$/.test(pathname);
   if (!isOperator && !isScheduleRoute) {
     return (
@@ -1353,6 +1367,7 @@ function App() {
         {pathname === '/campaigns/new' && (
           <CampaignEditor
             mode="new"
+            me={auth.me}
             csrf={auth.me.csrf}
             onUnauthorized={onUnauthorized}
           />
@@ -1369,6 +1384,7 @@ function App() {
         {pathname !== '/' && pathname !== '/campaigns/new' && !isScheduleRoute && (
           <CampaignRoute
             pathname={pathname}
+            me={auth.me}
             csrf={auth.me.csrf}
             onUnauthorized={onUnauthorized}
           />

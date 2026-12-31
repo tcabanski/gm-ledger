@@ -158,7 +158,179 @@ func (a *App) cues(r Run) ([]SourceCue, error) {
 		}
 		out[i] = SourceCue{Number: i + 1, OriginalNumber: c.Number, Start: c.Start.String(), End: c.End.String(), Speaker: speaker, Text: c.Text, Opening: c.Start.Minutes() < 15}
 	}
-	return out, nil
+	markAnnouncedOpeningRecap(out)
+	return preserveFrozenCueMarks(data, out), nil
+}
+
+// markAnnouncedOpeningRecap conservatively excludes only a plainly announced
+// session-specific opening recap with an explicit return to live play inside
+// the opening cues. Generic announcements and ambiguous returns stay available
+// for the analyst/verifier.
+func markAnnouncedOpeningRecap(cues []SourceCue) {
+	const maxEndCues = 32
+	announce := -1
+	for i := range cues {
+		if !cues[i].Opening {
+			break
+		}
+		if announcesOpeningRecap(cues[i].Text) {
+			announce = i
+			break
+		}
+	}
+	if announce < 0 || mixedAnnouncementCue(cues[announce].Text) {
+		return
+	}
+	limit := announce + 1 + maxEndCues
+	if limit > len(cues) {
+		limit = len(cues)
+	}
+	for i := announce + 1; i < limit; i++ {
+		if !cues[i].Opening {
+			return
+		}
+		if returnsToLivePlay(cues[i].Text) {
+			for j := announce; j < i; j++ {
+				cues[j].Recap = true
+			}
+			return
+		}
+	}
+}
+
+func normalizeCueText(text string) string {
+	text = strings.ToLower(strings.ReplaceAll(text, "’", "'"))
+	return strings.Join(strings.FieldsFunc(text, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '\'')
+	}), " ")
+}
+
+func hasCuePhrase(text, phrase string) bool {
+	return strings.Contains(" "+text+" ", " "+phrase+" ")
+}
+
+func startsCuePhrase(text, phrase string) bool {
+	return text == phrase || strings.HasPrefix(text, phrase+" ")
+}
+
+func trimRecapLead(text string) string {
+	for {
+		word, rest, ok := strings.Cut(text, " ")
+		if !ok {
+			return text
+		}
+		switch word {
+		case "okay", "ok", "alright", "right", "so", "now", "well", "and":
+			text = rest
+		default:
+			return text
+		}
+	}
+}
+
+func announcesOpeningRecap(text string) bool {
+	text = trimRecapLead(normalizeCueText(text))
+	if text == "" {
+		return false
+	}
+	for _, phrase := range []string{
+		"previously on", "last time on", "recapping",
+		"let's recap", "let us recap",
+		"when we last left off", "where we last left off",
+	} {
+		if startsCuePhrase(text, phrase) {
+			for _, noun := range []string{"session", "campaign", "adventure"} {
+				if hasCuePhrase(text, noun) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func mixedAnnouncementCue(text string) bool {
+	if returnsToLivePlay(text) {
+		return true
+	}
+	normalized := normalizeCueText(text)
+	for _, phrase := range []string{"let's start", "let's play", "let's begin", "let's get started"} {
+		if hasCuePhrase(normalized, phrase) {
+			return true
+		}
+	}
+	sentences := 0
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == '.' || r == '!' || r == '?' || r == ';' || r == '\n' || r == '\r'
+	}) {
+		if strings.TrimSpace(part) != "" {
+			sentences++
+		}
+	}
+	return sentences > 1
+}
+
+func returnsToLivePlay(text string) bool {
+	text = normalizeCueText(text)
+	if text == "" {
+		return false
+	}
+	for _, phrase := range []string{
+		"back to the present", "back in the present", "back to live", "back to current play",
+		"return to the present", "returning to the present", "return to live", "returning to live",
+		"return to current play",
+		"start the session", "begin the session", "session begins", "session starts",
+	} {
+		if hasCuePhrase(text, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func cuesWithoutRecap(cues []SourceCue) []SourceCue {
+	out := slices.Clone(cues)
+	for i := range out {
+		out[i].Recap = false
+	}
+	return out
+}
+
+func frozenEvidenceMatchesCues(raw json.RawMessage, cues []SourceCue) bool {
+	var evidence []Evidence
+	if len(raw) == 0 || strictJSON(string(raw), &evidence) != nil {
+		return false
+	}
+	covered := 0
+	for _, window := range evidence {
+		end := covered + len(window.Coverage)
+		if end > len(cues) || end == covered || ValidateEvidence(window, cues[covered:end]) != nil {
+			return false
+		}
+		covered = end
+	}
+	return covered > 0
+}
+
+// Older frozen checkpoints hashed cues before deterministic recap flags
+// existed. Accept their legacy hash and behavior instead of silently
+// invalidating or rewriting an existing run's frozen sources.
+func preserveFrozenCueMarks(data RunData, cues []SourceCue) []SourceCue {
+	if !slices.ContainsFunc(cues, func(cue SourceCue) bool { return cue.Recap }) {
+		return cues
+	}
+	legacy := cuesWithoutRecap(cues)
+	if data.Analysis != nil && data.Analysis.CueHash != "" {
+		if data.Analysis.CueHash == analysisCueHash(legacy) && data.Analysis.CueHash != analysisCueHash(cues) {
+			return legacy
+		}
+		return cues
+	}
+	if !frozenEvidenceMatchesCues(data.Evidence, cues) && frozenEvidenceMatchesCues(data.Evidence, legacy) {
+		return legacy
+	}
+	return cues
 }
 func (a *App) usage(r Run, u UsageReceipt) {
 	if escapedSecret(u.Model, a.clientSecret) || escapedSecret(u.Endpoint, a.clientSecret) {
@@ -768,6 +940,8 @@ func (a *App) compressFull(r *Run, d *Document, m *Models, cues []SourceCue, ev 
 	if in.whole {
 		in.Dialogue, in.SourceCues = documentDialogue(in), nil
 		in.Evidence = compactEvidence(in.Evidence)
+	} else {
+		in.SourceCues = liveSourceCues(in)
 	}
 	comparison := compressionComparison{in, original.Text, text}
 	_, reviewer := m.documentRoutes("full")

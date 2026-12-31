@@ -654,6 +654,7 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
                           campaign={selected}
                           slot={slot}
                           allSlots={slotsState.slots}
+                          me={me}
                           csrf={csrf}
                           viewerTz={viewerTz}
                           canEdit={canEditSelected}
@@ -663,16 +664,18 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
                           onReloadLatest={reloadSelected}
                         />
                       )}
-                      <SlotAttendance
-                        campaign={selected}
-                        slot={slot}
-                        csrf={csrf}
-                        canManage={canEditSelected}
-                        onUnauthorized={onUnauthorized}
-                        onRevision={updateRevision}
-                        onReloadLatest={reloadSelected}
-                      />
-                      {canEditSelected && completedRecapSlot(slot) && (
+                      {isAdmin && (
+                        <SlotAttendance
+                          campaign={selected}
+                          slot={slot}
+                          csrf={csrf}
+                          canManage
+                          onUnauthorized={onUnauthorized}
+                          onRevision={updateRevision}
+                          onReloadLatest={reloadSelected}
+                        />
+                      )}
+                      {isAdmin && completedRecapSlot(slot) && (
                         <>
                           <button
                             type="button"

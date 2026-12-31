@@ -289,6 +289,9 @@ func (a *App) mountEditorialEdit(mux *http.ServeMux) {
 }
 
 func (a App) authorizeEditorialEdit(r *http.Request, campaignID, slotID string, actor sessionInfo) (string, error) {
+	if !editorialOperator(actor) {
+		return "", scheduleForbidden()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
 	defer cancel()
 	tx, err := a.Store.DB.BeginTx(ctx, nil)
@@ -329,6 +332,9 @@ func (a App) finishEditorialEdit(w http.ResponseWriter, r *http.Request, err err
 	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	currentRunID, mode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, runID)
 	if err != nil {
 		failSchedule(w, err)
@@ -346,6 +352,9 @@ func (a App) requestEditorialEdit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	actor, ok := a.liveRole(w, r, true)
 	if !ok {
+		return
+	}
+	if !requireEditorialOperator(w, actor) {
 		return
 	}
 	campaignID := r.PathValue("id")
@@ -408,6 +417,9 @@ func (a App) getEditorialEdit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	campaignID := r.PathValue("id")
 	slotID := r.PathValue("slot")
 	runID, mode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
@@ -436,7 +448,7 @@ func (a App) getEditorialEdit(w http.ResponseWriter, r *http.Request) {
 
 func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *editorialEditPending) (editorial.EditClaim, error) {
 	var runID, status, mode, inputRaw string
-	var revisionMatch, designated, folderScoped, actorSession, actorAdmin, actorGM bool
+	var revisionMatch, designated, folderScoped, actorSession, actorAdmin bool
 	err := tx.QueryRowContext(ctx, `
 		select r.id, r.status,
 			case when r.input->>'mode' = 'model' then 'model' else '' end,
@@ -453,11 +465,10 @@ func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *ed
 				select 1
 				from login_session s
 				where s.token_hash = $7 and s.expires_at > now()
-					and s.account_id = $8 and s.mode = $9
+					and s.account_id = $8 and s.mode = 'normal' and s.mode = $9
 					and coalesce(s.acting_account_id, s.account_id) = $10
 			),
-			exists (select 1 from operator_grant g where g.account_id = $8),
-			coalesce(c.gm_id, '') = $10
+			exists (select 1 from operator_grant g where g.account_id = $8)
 		from editorial_run r
 		join campaign c on c.id = r.campaign_id
 		join slot s on s.campaign_id = r.campaign_id and s.id = r.slot_id
@@ -466,7 +477,7 @@ func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *ed
 		campaignWorkerID, a.WorkerFolderID, a.Store.Environment,
 		pending.Actor.sessionHash, pending.Actor.real, pending.Actor.mode, pending.Actor.effective,
 	).Scan(&runID, &status, &mode, &inputRaw, &revisionMatch, &designated,
-		&folderScoped, &actorSession, &actorAdmin, &actorGM)
+		&folderScoped, &actorSession, &actorAdmin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return editorial.EditClaim{}, editorialUnavailable()
 	}
@@ -482,12 +493,8 @@ func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *ed
 	if !designated || !folderScoped || mode != "model" {
 		return editorial.EditClaim{}, scheduleForbidden()
 	}
-	if pending.Actor.mode == "player" || pending.Actor.effective == "" || !actorSession {
-		return editorial.EditClaim{}, scheduleForbidden()
-	}
-	admin := pending.Actor.mode != "acting" && actorAdmin
-	gm := actorGM && (pending.Actor.mode != "acting" || actorAdmin)
-	if !admin && !gm {
+	if pending.Actor.mode != "normal" || pending.Actor.effective == "" ||
+		!actorSession || !actorAdmin {
 		return editorial.EditClaim{}, scheduleForbidden()
 	}
 	var input editorial.Input

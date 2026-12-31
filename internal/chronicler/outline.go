@@ -407,11 +407,14 @@ func validateOutlineLegacy(text string, cues []SourceCue, evidence []Evidence) (
 
 func outlineCitationMaps(evidence []Evidence, cues []SourceCue) (map[int][]string, map[int]bool, map[int]bool, error) {
 	known := map[int][]string{}
-	recap := map[int]bool{}
+	recap, noEvent := map[int]bool{}, map[int]bool{}
 	for _, e := range evidence {
 		for _, row := range e.Coverage {
-			if row.Status == "recap" {
+			switch row.Status {
+			case "recap":
 				recap[row.Cue] = true
+			case "no_event":
+				noEvent[row.Cue] = true
 			}
 		}
 		for _, fact := range e.Facts {
@@ -420,13 +423,17 @@ func outlineCitationMaps(evidence []Evidence, cues []SourceCue) (map[int][]strin
 			}
 		}
 	}
-	full := map[int]bool{}
+	full, seenCues := map[int]bool{}, map[int]bool{}
 	for _, cue := range cues {
 		if cue.Recap {
 			recap[cue.Number] = true
 		}
-		if full[cue.Number] {
+		if seenCues[cue.Number] {
 			return nil, nil, nil, errors.New("duplicate review source cue")
+		}
+		seenCues[cue.Number] = true
+		if noEvent[cue.Number] {
+			continue
 		}
 		full[cue.Number] = true
 		known[cue.Number] = []string{cue.Text}

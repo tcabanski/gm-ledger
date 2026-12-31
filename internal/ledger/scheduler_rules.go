@@ -150,7 +150,7 @@ func (a App) getScheduleRules(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, ok := a.beginScheduleTx(w, r, actor, scheduleModeWrite, false)
+	st, ok := a.beginScheduleTx(w, r, actor, scheduleModeRead, false)
 	if !ok {
 		return
 	}
@@ -169,16 +169,12 @@ func (a App) putScheduleRule(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !isScheduleAdmin(actor) {
-		fail(w, http.StatusForbidden, "forbidden")
-		return
-	}
 	var in RuleVersion
 	if err := readJSON(w, r, &in); err != nil {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	st, ok := a.beginScheduleTx(w, r, actor, scheduleModeMetadata, true)
+	st, ok := a.beginScheduleTx(w, r, actor, scheduleModeWrite, true)
 	if !ok {
 		return
 	}

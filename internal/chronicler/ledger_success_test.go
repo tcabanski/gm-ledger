@@ -167,6 +167,118 @@ func ledgerReviewResponse(t *testing.T, w http.ResponseWriter, user string) {
 	ledgerModelResponse(w, ledgerCleanReview)
 }
 
+func TestLedgerGenerateOpeningRecapNoEventPayloads(t *testing.T) {
+	const captions = "1\n00:01:00,000 --> 00:01:05,000\nGM: Previously on our campaign, the party met the bronze ferryman.\n\n" +
+		"2\n00:01:10,000 --> 00:01:15,000\nGM: They followed him across the Vesper Bridge.\n\n" +
+		"3\n00:01:20,000 --> 00:01:25,000\nGM: Start the session.\n\n" +
+		"4\n00:01:30,000 --> 00:01:35,000\nGM: After the Knicks game the morning news reported the stock market fell.\n\n" +
+		"5\n00:01:40,000 --> 00:01:45,000\nPlayer: I choose to open the iron door.\n"
+	const analysis = `{"facts":[{"fact":"The player chooses to open the iron door.","citations":[{"cue":5,"quote":"I choose to open the iron door."}]}],"recap":[],"queries":[],"memory":[]}`
+	var mu sync.Mutex
+	var requests []ledgerObservedRequest
+	spec := ledgerTestSpecCaptions(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		observed, ok := ledgerObserveRequest(t, body)
+		if !ok {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, observed)
+		mu.Unlock()
+		switch {
+		case strings.HasPrefix(observed.version, analysisVersion):
+			ledgerModelResponse(w, analysis)
+		case strings.HasPrefix(observed.version, verifierVersion):
+			ledgerModelResponse(w, ledgerCleanVerification)
+		case strings.HasPrefix(observed.version, outlineVersion):
+			ledgerOutlineResponse(t, w, observed.user)
+		case strings.HasPrefix(observed.version, outlineReviewVersion):
+			ledgerModelResponse(w, ledgerCleanReview)
+		case strings.HasPrefix(observed.version, limerickCandidateVersion):
+			poem := ledgerLimerickWinner
+			if !strings.Contains(observed.system, "reversal") {
+				if strings.Contains(observed.system, "escalation") {
+					poem = ledgerLimerickOtherOne
+				} else {
+					poem = ledgerLimerickOtherTwo
+				}
+			}
+			ledgerModelResponse(w, poem)
+		case strings.HasPrefix(observed.version, limerickSelectionVersion):
+			ledgerModelResponse(w, `{"winner":1}`)
+		case strings.HasPrefix(observed.version, compressorVersion):
+			ledgerModelResponse(w, `{"edits":[]}`)
+		case strings.HasPrefix(observed.version, WriterPromptVersion):
+			ledgerWriterResponse(t, w, observed.user)
+		case strings.HasPrefix(observed.version, ReviewPromptVersion):
+			ledgerModelResponse(w, ledgerCleanReview)
+		default:
+			t.Errorf("unexpected model request version %q", observed.version)
+			http.Error(w, "unexpected request", http.StatusInternalServerError)
+		}
+	}, captions)
+	result, err := Generate(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if result.Status != "review" || len(result.Documents) != 6 || len(result.Receipts) != 0 {
+		t.Fatalf("unexpected result status=%q documents=%d receipts=%d reason=%q", result.Status, len(result.Documents), len(result.Receipts), result.Reason)
+	}
+	var evidence []Evidence
+	if err := json.Unmarshal(result.Evidence, &evidence); err != nil || len(evidence) != 1 {
+		t.Fatalf("unexpected evidence: %s err=%v", result.Evidence, err)
+	}
+	wantCoverage := []CueCoverage{{1, "recap"}, {2, "recap"}, {3, "no_event"}, {4, "no_event"}, {5, "evidence"}}
+	if len(evidence[0].Coverage) != len(wantCoverage) {
+		t.Fatalf("coverage=%+v, want %+v", evidence[0].Coverage, wantCoverage)
+	}
+	for i, want := range wantCoverage {
+		if evidence[0].Coverage[i] != want {
+			t.Fatalf("coverage[%d]=%+v, want %+v; all=%+v", i, evidence[0].Coverage[i], want, evidence[0].Coverage)
+		}
+	}
+	if len(evidence[0].Facts) != 1 || len(evidence[0].Facts[0].Citations) != 1 || evidence[0].Facts[0].Citations[0].Cue != 5 {
+		t.Fatalf("unexpected facts: %+v", evidence[0].Facts)
+	}
+
+	mu.Lock()
+	recorded := append([]ledgerObservedRequest(nil), requests...)
+	mu.Unlock()
+	counts := map[string]int{}
+	for _, request := range recorded {
+		counts[request.operation]++
+		if request.operation == "analysis" || request.operation == "verification" {
+			continue
+		}
+		for _, forbidden := range []string{
+			"Previously on our campaign", "bronze ferryman", "Vesper Bridge",
+			"Start the session", "Knicks", "morning news", "stock market",
+		} {
+			if strings.Contains(request.body, forbidden) {
+				t.Fatalf("post-evidence %s payload leaked %q: %s", request.operation, forbidden, request.body)
+			}
+		}
+		keepsLive := request.operation == "outline" || request.operation == "outline review" || request.operation == "review" ||
+			request.operation == "draft" && strings.Contains(request.user, `"kind":"full"`)
+		if keepsLive && !strings.Contains(request.user, "I choose to open the iron door.") {
+			t.Fatalf("post-evidence %s payload dropped live cue: %s", request.operation, request.user)
+		}
+	}
+	if len(recorded) != 20 || counts["analysis"] != 1 || counts["verification"] != 1 || counts["outline"] != 1 ||
+		counts["outline review"] != 1 || counts["limerick candidate"] != 3 || counts["limerick selection"] != 1 ||
+		counts["compression"] != 1 || counts["rewrite"] != 0 {
+		t.Fatalf("unexpected model call mix: total=%d %v", len(recorded), counts)
+	}
+	entries, err := os.ReadDir(spec.VaultDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("vault changed without release: entries=%d err=%v", len(entries), err)
+	}
+	if err := verifyArchiveDigest(spec.ArchivePath, spec.ArchiveSHA256); err != nil {
+		t.Fatalf("source archive changed: %v", err)
+	}
+}
+
 func TestLedgerGenerateCompletesSuccessFlowWithoutPublishing(t *testing.T) {
 	var mu sync.Mutex
 	var calls []ledgerCall

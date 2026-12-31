@@ -422,9 +422,8 @@ func ChangeAttendance(ctx context.Context, tx *sql.Tx, campaign scheduleCampaign
 	}
 	actorID := scheduleActorID(actor)
 	admin := isScheduleAdmin(actor)
-	gm := scheduleIsGM(actor, campaign)
 	var target scheduleCastMember
-	if !admin && !gm {
+	if !admin {
 		own, ok, err := findAttendanceOwnCast(ctx, tx, campaign.ID, actorID)
 		if err != nil {
 			return result, err
@@ -451,7 +450,7 @@ func ChangeAttendance(ctx context.Context, tx *sql.Tx, campaign scheduleCampaign
 		}
 		target = own
 	}
-	if change.notesSet && !(admin || gm) {
+	if change.notesSet && !admin {
 		return result, scheduleForbidden()
 	}
 	if campaign.Status != "active" {
@@ -636,12 +635,16 @@ func (a App) putScheduleAttendance(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !isScheduleAdmin(actor) {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	var in AttendanceRequest
 	if err := readJSON(w, r, &in); err != nil {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	st, ok := a.beginScheduleTx(w, r, actor, scheduleModeRead, false)
+	st, ok := a.beginScheduleTx(w, r, actor, scheduleModeMetadata, false)
 	if !ok {
 		return
 	}

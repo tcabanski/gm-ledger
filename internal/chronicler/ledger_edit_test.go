@@ -22,15 +22,19 @@ type ledgerEditReviewCall struct {
 type ledgerEditFixture struct {
 	spec    Spec
 	reply   func(string) string
+	after   func(http.ResponseWriter, string, string)
 	calls   atomic.Int64
 	editing atomic.Bool
 	mu      sync.Mutex
 	reviews []ledgerEditReviewCall
 }
 
-func newLedgerEditFixture(t *testing.T, reply func(string) string) *ledgerEditFixture {
+func newLedgerEditFixture(t *testing.T, reply func(string) string, after ...func(http.ResponseWriter, string, string)) *ledgerEditFixture {
 	t.Helper()
 	f := &ledgerEditFixture{reply: reply}
+	if len(after) != 0 {
+		f.after = after[0]
+	}
 	f.spec = ledgerTestSpec(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.calls.Add(1)
@@ -48,6 +52,10 @@ func newLedgerEditFixture(t *testing.T, reply func(string) string) *ledgerEditFi
 		version, _, _ := strings.Cut(req.Messages[0].Content, "\n")
 		user := req.Messages[1].Content
 		if f.editing.Load() {
+			if f.after != nil {
+				f.after(w, version, user)
+				return
+			}
 			if !strings.HasPrefix(version, ReviewPromptVersion) {
 				t.Errorf("edit made unexpected model request %q", version)
 				http.Error(w, "unexpected request", http.StatusInternalServerError)
@@ -234,6 +242,28 @@ func TestLedgerEditPrivateDraftHoldsFindingsAndMechanicalFailures(t *testing.T) 
 		edited := ledgerEditDocument(t, result.Documents, "full")
 		if edited.State != "held" || result.Status != "held" {
 			t.Fatalf("protected finding was accepted: state=%q status=%q findings=%v", edited.State, result.Status, edited.Findings)
+		}
+	})
+
+	t.Run("eligible finding at rewrite cap", func(t *testing.T) {
+		f := newLedgerEditFixture(t, func(string) string { return ledgerMajorReview })
+		rewriteLedgerRun(t, f.spec, func(r *Run) {
+			d := findDoc(r, "full")
+			d.Used = d.Max
+		})
+		before := readStoredRun(t, f.spec)
+		prior := *findDoc(&before, "full")
+		replacement := "The lantern burns bright blue.\n\nThe iron door opened."
+		result, err := EditPrivateDraft(context.Background(), f.spec, "full", prior.Revision, replacement)
+		if err != nil {
+			t.Fatalf("EditPrivateDraft: %v", err)
+		}
+		edited := ledgerEditDocument(t, result.Documents, "full")
+		if edited.State != "accepted with warnings" || result.Status != "review" || len(edited.Findings) != 1 {
+			t.Fatalf("eligible finding at rewrite cap: state=%q status=%q findings=%v", edited.State, result.Status, edited.Findings)
+		}
+		if edited.Text != replacement || edited.Revision != prior.Revision+1 || edited.Used != edited.Max {
+			t.Fatalf("eligible finding did not retain bounded revision: %+v", edited)
 		}
 	})
 }
@@ -455,4 +485,84 @@ func TestLedgerEditPrivateDraftLockAndSourceValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestLedgerLimerickDeclinedCorrectionKeepsReviewedOriginalWithinBudget(t *testing.T) {
+	const proposedLine = "And the blue lantern lit up the hall"
+	var writerCalls, comparisonCalls atomic.Int64
+	f := newLedgerEditFixture(t, func(string) string { return ledgerCleanReview },
+		func(w http.ResponseWriter, version, _ string) {
+			switch {
+			case strings.HasPrefix(version, WriterPromptVersion):
+				writerCalls.Add(1)
+				ledgerModelResponse(w, `{"edits":[{"stanza":1,"lines":["A lantern burned blue in the hall","An iron door stood sturdy and tall","The player walked through","To find something new","`+proposedLine+`"]}]}`)
+			case strings.HasPrefix(version, limerickComparisonVersion):
+				comparisonCalls.Add(1)
+				ledgerModelResponse(w, `{"assessments":[{"issue_id":1,"status":"still_present","rationale":"The poem still omits the recorded blue lantern fact.","stanza":1,"citations":[]}],"regressions":[]}`)
+			default:
+				t.Errorf("unexpected limerick correction request %q", version)
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		})
+	rewriteLedgerRun(t, f.spec, func(r *Run) {
+		d := findDoc(r, "limerick")
+		if d.Max < 2 {
+			t.Fatalf("limerick rewrite cap=%d, want at least 2", d.Max)
+		}
+		d.State = "held"
+		d.Review = []byte(ledgerMajorReview)
+		d.Findings = []string{"major / fact: State that the lantern burns blue, matching the recorded event."}
+		d.Used = d.Max - 1
+	})
+	before := readStoredRun(t, f.spec)
+	original := *findDoc(&before, "limerick")
+	app, err := openResumeApp(f.spec)
+	if err != nil {
+		t.Fatalf("openResumeApp: %v", err)
+	}
+	defer app.close()
+	run, err := app.load(f.spec.RunID)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	m, err := app.pinnedModels(run)
+	if err != nil {
+		t.Fatalf("pinnedModels: %v", err)
+	}
+	cues, err := app.cues(run)
+	if err != nil {
+		t.Fatalf("cues: %v", err)
+	}
+	data, err := runData(run)
+	if err != nil {
+		t.Fatalf("runData: %v", err)
+	}
+	evidence, covered, err := evidencePrefix(data, cues)
+	if err != nil || covered != len(cues) {
+		t.Fatalf("evidencePrefix: covered=%d/%d err=%v", covered, len(cues), err)
+	}
+	d := findDoc(&run, "limerick")
+	if err := app.correctLimerick(&run, d, m, cues, evidence); err != nil {
+		t.Fatalf("correctLimerick: %v", err)
+	}
+	if d.Text != original.Text || d.Revision != original.Revision {
+		t.Fatalf("declined correction replaced reviewed original: before=%+v after=%+v", original, *d)
+	}
+	if strings.Contains(d.Text, proposedLine) {
+		t.Fatalf("declined correction retained proposed text: %q", d.Text)
+	}
+	if d.Used != original.Used+1 || d.Used > d.Max {
+		t.Fatalf("declined correction budget used=%d max=%d original=%d", d.Used, d.Max, original.Used)
+	}
+	if writerCalls.Load() != int64(d.Used-original.Used) || comparisonCalls.Load() != writerCalls.Load() {
+		t.Fatalf("declined correction calls writer=%d comparison=%d budget=%d", writerCalls.Load(), comparisonCalls.Load(), d.Used-original.Used)
+	}
+	persisted, err := app.load(run.ID)
+	if err != nil {
+		t.Fatalf("load persisted: %v", err)
+	}
+	stored := *findDoc(&persisted, "limerick")
+	if stored.Text != original.Text || stored.Revision != original.Revision || stored.Used != stored.Max || !reflect.DeepEqual(stored.Review, original.Review) {
+		t.Fatalf("persisted declined correction did not retain reviewed original: before=%+v after=%+v", original, stored)
+	}
 }

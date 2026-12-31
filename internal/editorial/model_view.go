@@ -16,6 +16,8 @@ const (
 
 type ModelViewChange struct {
 	Revision             string `json:"revision"`
+	WritingModel         string `json:"writingModel,omitempty"`
+	AnalysisReviewModel  string `json:"analysisReviewModel,omitempty"`
 	WritingEffort        string `json:"writingEffort"`
 	AnalysisReviewEffort string `json:"analysisReviewEffort"`
 	CreativeEffort       string `json:"creativeEffort"`
@@ -105,6 +107,8 @@ func validModelViewRole(role ModelViewRole) bool {
 
 func ValidModelViewChange(change *ModelViewChange) bool {
 	return change != nil && validManagedSHA256(change.Revision) &&
+		(change.WritingModel == "" || validModelViewAlias(change.WritingModel)) &&
+		(change.AnalysisReviewModel == "" || validModelViewAlias(change.AnalysisReviewModel)) &&
 		validModelViewEffort(change.WritingEffort) &&
 		validModelViewEffort(change.AnalysisReviewEffort) &&
 		validModelViewEffort(change.CreativeEffort)

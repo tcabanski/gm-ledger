@@ -100,8 +100,13 @@ function campaignPatch(data) {
 }
 
 export function isScheduleAdminUser(me) {
-  if (!me || me.mode === 'player' || me.mode === 'acting') return false;
-  return Boolean(me.operator || me.account?.operator);
+  return Boolean(
+    me &&
+      me.mode === 'normal' &&
+      me.liveGrant &&
+      me.operator &&
+      me.account?.operator,
+  );
 }
 
 export function canManageSchedule(campaign, me) {
@@ -201,7 +206,7 @@ function emptyRuleForm() {
 }
 
 function RulePanel({ campaign, me, csrf, onUnauthorized, onCampaignPatch, onReloadLatest }) {
-  const isAdmin = isScheduleAdminUser(me);
+  const canManage = canManageSchedule(campaign, me);
   const [loadState, setLoadState] = useState({ loading: true, error: '' });
   const [rules, setRules] = useState([]);
   const [form, setForm] = useState(emptyRuleForm);
@@ -242,7 +247,7 @@ function RulePanel({ campaign, me, csrf, onUnauthorized, onCampaignPatch, onRelo
     return () => controller.abort();
   }, [loadRules]);
 
-  const locked = !isAdmin || campaign.status === 'ended';
+  const locked = !canManage || campaign.status === 'ended';
   const formDisabled = locked || saving || loadState.loading || conflict;
 
   function update(field, value) {
@@ -296,8 +301,10 @@ function RulePanel({ campaign, me, csrf, onUnauthorized, onCampaignPatch, onRelo
   return (
     <section className="schedule-action" aria-labelledby={`rule-heading-${campaign.id}`}>
       <h3 id={`rule-heading-${campaign.id}`}>Recurrence rule</h3>
-      {!isAdmin && (
-        <p className="hint">Only administrators can change recurrence rules.</p>
+      {!canManage && (
+        <p className="hint">
+          Only the assigned GM or a live normal super administrator can change recurrence rules.
+        </p>
       )}
       {campaign.status === 'ended' && (
         <p className="hint">Ended campaigns cannot change their recurrence rule.</p>
@@ -594,6 +601,7 @@ function LifecyclePanel({ campaign, csrf, onUnauthorized, onCampaignPatch, onRel
 
 function AddSessionPanel({
   campaign,
+  isAdmin,
   csrf,
   viewerTz,
   onUnauthorized,
@@ -636,8 +644,8 @@ function AddSessionPanel({
       sessionZero: form.kind === 'zero',
       oneOff: form.kind === 'oneOff',
     };
-    if (form.title.trim()) body.title = form.title;
-    if (form.teaser.trim()) body.teaser = form.teaser;
+    if (isAdmin && form.title.trim()) body.title = form.title;
+    if (isAdmin && form.teaser.trim()) body.teaser = form.teaser;
     try {
       const data = await scheduleRequest(
         `/api/scheduler/campaigns/${encodeURIComponent(campaign.id)}/slots`,
@@ -726,32 +734,42 @@ function AddSessionPanel({
               <option value="zero">Session 0</option>
             </select>
           </div>
+          {isAdmin && (
+            <div className="field">
+              <label htmlFor="add-session-title">Title (optional)</label>
+              <input
+                id="add-session-title"
+                type="text"
+                value={form.title}
+                onChange={(event) => update('title', event.target.value)}
+                disabled={disabled}
+                maxLength={200}
+              />
+            </div>
+          )}
+        </div>
+        {isAdmin && (
           <div className="field">
-            <label htmlFor="add-session-title">Title (optional)</label>
-            <input
-              id="add-session-title"
-              type="text"
-              value={form.title}
-              onChange={(event) => update('title', event.target.value)}
+            <label htmlFor="add-session-teaser">Teaser (optional)</label>
+            <textarea
+              id="add-session-teaser"
+              value={form.teaser}
+              onChange={(event) => update('teaser', event.target.value)}
               disabled={disabled}
-              maxLength={200}
+              maxLength={10000}
+              rows={3}
             />
           </div>
-        </div>
-        <div className="field">
-          <label htmlFor="add-session-teaser">Teaser (optional)</label>
-          <textarea
-            id="add-session-teaser"
-            value={form.teaser}
-            onChange={(event) => update('teaser', event.target.value)}
-            disabled={disabled}
-            maxLength={10000}
-            rows={3}
-          />
-        </div>
+        )}
         <p className="hint">
           One-off sessions are extra sessions. Session 0 must start before regular sessions.
         </p>
+        {!isAdmin && (
+          <p className="hint">
+            Session titles and teasers are content metadata; only a live normal super administrator
+            can set them.
+          </p>
+        )}
         {error && <ReloadAlert message={error} conflict={conflict} onReloadLatest={onReloadLatest} />}
         {status && (
           <p role="status" className="status">
@@ -779,6 +797,7 @@ export function ScheduleManagement({
   onSlotsRefresh,
   onReloadLatest,
 }) {
+  const isAdmin = isScheduleAdminUser(me);
   return (
     <>
       <RulePanel
@@ -789,15 +808,25 @@ export function ScheduleManagement({
         onCampaignPatch={onCampaignPatch}
         onReloadLatest={onReloadLatest}
       />
-      <LifecyclePanel
-        campaign={campaign}
-        csrf={csrf}
-        onUnauthorized={onUnauthorized}
-        onCampaignPatch={onCampaignPatch}
-        onReloadLatest={onReloadLatest}
-      />
+      {isAdmin ? (
+        <LifecyclePanel
+          campaign={campaign}
+          csrf={csrf}
+          onUnauthorized={onUnauthorized}
+          onCampaignPatch={onCampaignPatch}
+          onReloadLatest={onReloadLatest}
+        />
+      ) : (
+        <section className="schedule-action">
+          <h3>Campaign lifecycle</h3>
+          <p className="hint">
+            Only a live normal super administrator can launch, pause, activate, or end a campaign.
+          </p>
+        </section>
+      )}
       <AddSessionPanel
         campaign={campaign}
+        isAdmin={isAdmin}
         csrf={csrf}
         viewerTz={viewerTz}
         onUnauthorized={onUnauthorized}
@@ -813,6 +842,7 @@ export function SlotRowActions({
   campaign,
   slot,
   allSlots,
+  me,
   csrf,
   viewerTz,
   canEdit,
@@ -822,6 +852,7 @@ export function SlotRowActions({
   onReloadLatest,
 }) {
   const prefix = useId();
+  const isAdmin = isScheduleAdminUser(me);
   const [editOpen, setEditOpen] = useState(false);
   const [editForm, setEditForm] = useState({
     title: slot.title || '',
@@ -846,9 +877,13 @@ export function SlotRowActions({
   const started = !(Date.parse(slot.start) > Date.now());
   const frozen = Boolean(slot.manual || slot.locked || slot.cancelled || slot.skipped || started);
   const editDisabled = ended || frozen;
-  const skipDisabled = ended || Boolean(slot.manual || slot.locked || slot.cancelled);
+  const skipDisabled =
+    ended || started || Boolean(slot.manual || slot.locked || slot.cancelled);
   const restoreDisabled =
-    ended || !slot.skipped || Boolean(slot.manual || slot.locked || slot.cancelled);
+    ended ||
+    !slot.skipped ||
+    Boolean(slot.manual || slot.locked || slot.cancelled) ||
+    (!isAdmin && started);
   const editDisabledReason = ended
     ? 'This campaign has ended, so sessions are read-only.'
     : frozen
@@ -893,8 +928,8 @@ export function SlotRowActions({
     setEditConflict(false);
     setEditStatus('');
     const patch = {};
-    if (editForm.title !== (slot.title || '')) patch.title = editForm.title;
-    if (editForm.teaser !== (slot.teaser || '')) patch.teaser = editForm.teaser;
+    if (isAdmin && editForm.title !== (slot.title || '')) patch.title = editForm.title;
+    if (isAdmin && editForm.teaser !== (slot.teaser || '')) patch.teaser = editForm.teaser;
     if (editForm.localTime !== slotLocalTime(slot)) {
       patch.localTime = editForm.localTime;
       patch.timezone = slot.timezone;
@@ -1060,6 +1095,11 @@ export function SlotRowActions({
           {editDisabledReason}
         </p>
       )}
+      {slot.skipped && !isAdmin && started && (
+        <p className="hint">
+          Only a live normal super administrator can restore a past session.
+        </p>
+      )}
 
       {skipConfirm && (
         <div className="confirm-box" role="group" aria-label="Confirm skipping session">
@@ -1084,32 +1124,42 @@ export function SlotRowActions({
           onSubmit={handleEditSubmit}
           aria-label={`Edit ${slotName(slot)}`}
         >
-          <div className="field">
-            <label htmlFor={`${prefix}-title`}>Title</label>
-            <input
-              id={`${prefix}-title`}
-              type="text"
-              value={editForm.title}
-              onChange={(event) =>
-                setEditForm((previous) => ({ ...previous, title: event.target.value }))
-              }
-              disabled={editSaving || editConflict}
-              maxLength={200}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor={`${prefix}-teaser`}>Teaser</label>
-            <textarea
-              id={`${prefix}-teaser`}
-              value={editForm.teaser}
-              onChange={(event) =>
-                setEditForm((previous) => ({ ...previous, teaser: event.target.value }))
-              }
-              disabled={editSaving || editConflict}
-              maxLength={10000}
-              rows={3}
-            />
-          </div>
+          {isAdmin && (
+            <>
+              <div className="field">
+                <label htmlFor={`${prefix}-title`}>Title</label>
+                <input
+                  id={`${prefix}-title`}
+                  type="text"
+                  value={editForm.title}
+                  onChange={(event) =>
+                    setEditForm((previous) => ({ ...previous, title: event.target.value }))
+                  }
+                  disabled={editSaving || editConflict}
+                  maxLength={200}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`${prefix}-teaser`}>Teaser</label>
+                <textarea
+                  id={`${prefix}-teaser`}
+                  value={editForm.teaser}
+                  onChange={(event) =>
+                    setEditForm((previous) => ({ ...previous, teaser: event.target.value }))
+                  }
+                  disabled={editSaving || editConflict}
+                  maxLength={10000}
+                  rows={3}
+                />
+              </div>
+            </>
+          )}
+          {!isAdmin && (
+            <p className="hint">
+              Session titles and teasers are content metadata; only a live normal super
+              administrator can change them.
+            </p>
+          )}
           <div className="schedule-action-grid">
             <div className="field">
               <label htmlFor={`${prefix}-time`}>Start time (local, {slot.timezone})</label>

@@ -127,11 +127,8 @@ func previewUnavailable() error {
 	return &apiError{status: http.StatusServiceUnavailable, code: "preview_unavailable"}
 }
 
-func editorialPreviewAccess(actor sessionInfo, campaign scheduleCampaign) bool {
-	if actor.mode == "player" {
-		return false
-	}
-	return isScheduleAdmin(actor) || scheduleIsGM(actor, campaign)
+func editorialPreviewAccess(actor sessionInfo, _ scheduleCampaign) bool {
+	return editorialOperator(actor)
 }
 
 func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID string, actor sessionInfo, environment, folderID, expectedRunID string) (string, string, error) {
@@ -212,6 +209,9 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireEditorialOperator(w, actor) {
+		return
+	}
 	campaignID := r.PathValue("id")
 	slotID := r.PathValue("slot")
 	runID, mode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, "")
@@ -241,6 +241,9 @@ func (a App) previewEditorial(w http.ResponseWriter, r *http.Request) {
 		}
 		actor, ok = a.liveRole(w, r, false)
 		if !ok {
+			return
+		}
+		if !requireEditorialOperator(w, actor) {
 			return
 		}
 		currentRunID, currentMode, err := a.checkEditorialPreview(r, campaignID, slotID, actor, runID)

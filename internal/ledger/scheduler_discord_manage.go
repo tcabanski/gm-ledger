@@ -247,18 +247,11 @@ func (a App) handleDiscordManageInteraction(ctx context.Context, tx *sql.Tx, in 
 		return discordPrivateResponse(discordContentManageCancel), nil
 	}
 	moderator := discordManageIsModerator(actor, campaign)
-	if !moderatorAllowed(token.action, moderator) {
+	if !moderator {
 		if token.action == discordManagePanel {
-			linked, err := scheduleActiveCastLinked(ctx, tx, campaign.ID, userID)
-			if err != nil {
-				return discordInteractionResponse{}, err
-			}
-			if !linked {
-				return discordPrivateResponse(discordContentUnsupported), nil
-			}
-		} else {
-			return discordPrivateResponse(discordContentManageReject), nil
+			return discordPrivateResponse(discordContentUnsupported), nil
 		}
+		return discordPrivateResponse(discordContentManageReject), nil
 	}
 
 	slots, err := listCalendarSlots(ctx, tx, campaign.ID)
@@ -267,6 +260,10 @@ func (a App) handleDiscordManageInteraction(ctx context.Context, tx *sql.Tx, in 
 	}
 	index, slot := scheduleFindSlot(slots, token.slotID)
 	if index < 0 {
+		return discordPrivateResponse(discordContentManageReject), nil
+	}
+	if token.action != discordManagePanel &&
+		!discordManageSlotActionAllowed(actor, campaign, slot, token.action, now) {
 		return discordPrivateResponse(discordContentManageReject), nil
 	}
 	switch token.action {
@@ -390,8 +387,18 @@ func (a App) handleDiscordManageInteraction(ctx context.Context, tx *sql.Tx, in 
 	return discordPrivateResponse(discordContentUnsupported), nil
 }
 
-func moderatorAllowed(action discordManageAction, moderator bool) bool {
-	return moderator
+func discordManageSlotActionAllowed(actor sessionInfo, campaign scheduleCampaign, slot CalendarSlot, action discordManageAction, now time.Time) bool {
+	switch action {
+	case discordManagePanel:
+		return discordManageIsModerator(actor, campaign)
+	case discordManagePreviewSkip, discordManageConfirmSkip:
+		return slot.Start.After(now) &&
+			(isScheduleAdmin(actor) || scheduleIsGM(actor, campaign))
+	case discordManagePreviewRestore, discordManageConfirmRestore:
+		return scheduleSlotMutationAllowed(actor, campaign, slot, now)
+	default:
+		return false
+	}
 }
 
 func bumpDiscordManageRevision(ctx context.Context, tx *sql.Tx, campaign scheduleCampaign, now time.Time) (scheduleCampaign, error) {
@@ -406,10 +413,12 @@ func (a App) discordManagePanel(ctx context.Context, tx *sql.Tx, campaign schedu
 	}
 	controls := discordManageControls{}
 	if moderator {
-		if _, err := discordSkipPreview(slots, slot, campaign.StartNumber, now); err == nil {
+		if _, err := discordSkipPreview(slots, slot, campaign.StartNumber, now); err == nil &&
+			scheduleSlotMutationAllowed(actor, campaign, slot, now) {
 			controls.Skip = true
 		}
-		if _, _, err := discordRestorePreview(slots, slot, campaign.StartNumber, now); err == nil {
+		if _, _, err := discordRestorePreview(slots, slot, campaign.StartNumber, now); err == nil &&
+			scheduleSlotMutationAllowed(actor, campaign, slot, now) {
 			controls.Restore = true
 		}
 	}

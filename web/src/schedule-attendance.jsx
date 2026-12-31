@@ -38,18 +38,12 @@ export default function SlotAttendance({
   const [loadState, setLoadState] = useState({ loading: false, error: '' });
   const [records, setRecords] = useState([]);
   const [edits, setEdits] = useState({});
-  const [selfForm, setSelfForm] = useState({ status: 'in', reason: '', keepPrivate: true });
-  const [savedSelf, setSavedSelf] = useState(null);
   const [savingKey, setSavingKey] = useState('');
   const [error, setError] = useState('');
   const [conflict, setConflict] = useState(false);
   const [status, setStatus] = useState('');
 
-  if (!canManage) {
-    if (campaign.status !== 'active' || slot.cancelled || slot.skipped) return null;
-    const start = Date.parse(slot.start);
-    if (!Number.isFinite(start) || start <= Date.now()) return null;
-  }
+  if (!canManage) return null;
 
   const url = `/api/scheduler/campaigns/${encodeURIComponent(campaign.id)}/slots/${encodeURIComponent(slot.id)}/attendance`;
   const locked =
@@ -136,40 +130,6 @@ export default function SlotAttendance({
       }));
       if (typeof revision === 'number') onRevision(revision);
       setStatus(`Attendance saved for ${record.character}.`);
-    } catch (err) {
-      if (err instanceof ScheduleActionError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      if (needsReload(err)) setConflict(true);
-      setError(actionErrorMessage(err));
-    } finally {
-      setSavingKey('');
-    }
-  }
-
-  async function saveSelf(event) {
-    event.preventDefault();
-    if (savingKey || locked || conflict) return;
-    const body = { status: selfForm.status };
-    if (selfForm.reason.trim() !== '') {
-      body.reason = selfForm.reason;
-      body.shared = !selfForm.keepPrivate;
-    }
-    setSavingKey('self');
-    setError('');
-    setConflict(false);
-    setStatus('');
-    try {
-      const data = await scheduleRequest(url, {
-        method: 'PUT',
-        body,
-        csrf,
-      });
-      const { record: saved, revision } = recordData(data);
-      setSavedSelf(saved);
-      if (typeof revision === 'number') onRevision(revision);
-      setStatus('Your attendance was saved.');
     } catch (err) {
       if (err instanceof ScheduleActionError && err.status === 401) {
         onUnauthorized();
@@ -297,71 +257,6 @@ export default function SlotAttendance({
                 );
               })}
             </div>
-          )}
-
-          {!canManage && (
-            <form className="schedule-slot-editor" onSubmit={saveSelf} aria-label="My attendance">
-              <p className="hint">
-                Update your own linked cast attendance. New attendance defaults to In with a
-                private reason.
-              </p>
-              <div className="schedule-action-grid">
-                <div className="field">
-                  <label htmlFor={`${idPrefix}-self-status`}>Your attendance</label>
-                  <select
-                    id={`${idPrefix}-self-status`}
-                    value={selfForm.status}
-                    onChange={(event) =>
-                      setSelfForm((previous) => ({ ...previous, status: event.target.value }))
-                    }
-                    disabled={savingKey === 'self' || locked || conflict}
-                  >
-                    <option value="in">In</option>
-                    <option value="out">Out</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor={`${idPrefix}-self-reason`}>Reason (optional)</label>
-                  <textarea
-                    id={`${idPrefix}-self-reason`}
-                    value={selfForm.reason}
-                    onChange={(event) =>
-                      setSelfForm((previous) => ({ ...previous, reason: event.target.value }))
-                    }
-                    rows={2}
-                    maxLength={2000}
-                    disabled={savingKey === 'self' || locked || conflict}
-                  />
-                </div>
-              </div>
-              <label className="schedule-choice">
-                <input
-                  type="checkbox"
-                  checked={selfForm.keepPrivate}
-                  onChange={(event) =>
-                    setSelfForm((previous) => ({
-                      ...previous,
-                      keepPrivate: event.target.checked,
-                    }))
-                  }
-                  disabled={savingKey === 'self' || locked || conflict}
-                />
-                Keep reason private (only you, the GM, and admins can see it)
-              </label>
-              <div className="actions">
-                <button type="submit" disabled={savingKey === 'self' || locked || conflict}>
-                  {savingKey === 'self' ? 'Saving…' : 'Save my attendance'}
-                </button>
-              </div>
-              {savedSelf && (
-                <p className="hint">
-                  Saved: {savedSelf.status === 'out' ? 'Out' : 'In'}
-                  {savedSelf.reason
-                    ? ` — ${savedSelf.private ? 'Private reason' : 'Shared reason'}: ${savedSelf.reason}`
-                    : ''}
-                </p>
-              )}
-            </form>
           )}
 
           {status && (

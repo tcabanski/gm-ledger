@@ -97,6 +97,12 @@ async function loginPlayer() {
   await page.getByRole('button', { name: 'Continue as operator' }).click(); await page.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
   await page.close(); return ctx;
 }
+async function loginOutsider() {
+  const ctx = await browser.newContext(), page = await ctx.newPage();
+  await page.goto(`${cfg.origin}/auth/login`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'Continue as outsider' }).click(); await page.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+  await page.close(); return ctx;
+}
 async function openCampaign(page, campaignId, name) {
   await page.goto(`${cfg.origin}/?campaign=${encodeURIComponent(campaignId)}`, { waitUntil: 'domcontentloaded' });
   await page.getByRole('link', { name }).click(); await page.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
@@ -1403,8 +1409,10 @@ async function managedMain() {
   pass('managed browser safe Stop and Resume preserved checkpoint, receipts, source, baseline calls/routes, and served no-store six-document preview without publication');
 
   {
-  const effortBaseline = snap();
-  const callsBeforeEffort = providerCallCount();
+  const modelBaseline = snap();
+  const callsBeforeModel = providerCallCount();
+  const syntheticWritingModel = 'synthetic-freeform-writing-7f3a';
+  const syntheticAnalysisModel = 'synthetic-freeform-analysis-9c2e';
   const modelsPath = path.join(cfg.sandbox, modelsRel);
   const parseModelsToml = (file) => {
     const script =
@@ -1547,7 +1555,7 @@ async function managedMain() {
     100,
     'opted-in managed worker heartbeat',
   );
-  assert(providerCallCount() === callsBeforeEffort, 'pre-opt model routing called model provider');
+  assert(providerCallCount() === callsBeforeModel, 'pre-opt model routing called model provider');
   pass('model routing stayed read-only without edit controls before opt-in; opted-in real worker heartbeat did not call model provider');
 
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -1586,13 +1594,31 @@ async function managedMain() {
   assert(initialView.revision === sha256(modelsBeforeRaw), 'opt-in model routing revision did not match current config bytes');
   routed = ed.locator('section.editorial-preview').filter({ hasText: 'Approved model routing' });
   await routed.getByRole('heading', { name: 'Approved model routing' }).waitFor({ timeout: 10000 });
-  const writingSelect = routed.getByLabel('Writing reasoning effort', { exact: true });
-  const analysisSelect = routed.getByLabel('Analysis & review reasoning effort', { exact: true });
-  const creativeSelect = routed.getByLabel('Creative drafting reasoning effort', { exact: true });
-  await writingSelect.waitFor({ timeout: 10000 });
+  const modelForm = routed.getByRole('form', { name: 'Model name and reasoning effort form' });
+  await modelForm.waitFor({ timeout: 10000 });
+  const writingModelInput = modelForm.getByLabel('Writing model', { exact: true });
+  const analysisModelInput = modelForm.getByLabel('Analysis & review model', { exact: true });
+  const writingSelect = modelForm.getByLabel('Writing reasoning effort', { exact: true });
+  const analysisSelect = modelForm.getByLabel('Analysis & review reasoning effort', { exact: true });
+  const creativeSelect = modelForm.getByLabel('Creative drafting reasoning effort', { exact: true });
+  await writingModelInput.waitFor({ timeout: 10000 });
   assert(
-    (await routed.locator('select').count()) === 3 && (await routed.locator('input').count()) === 0,
-    'opt-in model routing exposed unexpected endpoint or credential fields',
+    (await modelForm.locator('select').count()) === 3 &&
+      (await modelForm.locator('input').count()) === 2 &&
+      (await modelForm.getByRole('group', { name: 'Model name controls' }).count()) === 1 &&
+      (await modelForm.getByRole('group', { name: 'Reasoning effort controls' }).count()) === 1,
+    'opt-in model routing exposed unexpected fields or missing free-form model controls',
+  );
+  assert(
+    (await writingModelInput.inputValue()) === 'sol' &&
+      (await analysisModelInput.inputValue()) === 'astra' &&
+      (await writingModelInput.getAttribute('maxlength')) === '200' &&
+      (await analysisModelInput.getAttribute('maxlength')) === '200' &&
+      (await writingModelInput.getAttribute('autocomplete')) === 'off' &&
+      (await analysisModelInput.getAttribute('autocapitalize')) === 'none' &&
+      (await writingModelInput.getAttribute('spellcheck')) === 'false' &&
+      (await analysisModelInput.getAttribute('spellcheck')) === 'false',
+    'opt-in free-form model inputs did not match current view or attributes',
   );
   assert(
     (await writingSelect.inputValue()) === 'high' &&
@@ -1600,21 +1626,63 @@ async function managedMain() {
       (await creativeSelect.inputValue()) === '',
     'opt-in model routing select presets did not match current view',
   );
-  const applyButton = routed.getByRole('button', { name: 'Apply effort changes' });
-  assert(await applyButton.isDisabled(), 'Apply effort changes enabled before selection change');
+  await routed
+    .getByText(
+      'Model names and reasoning effort changes apply globally to future runs on the assigned worker. Enter exact model names; no approved model list is used, and no endpoints, prompts or credentials are shown.',
+      { exact: true },
+    )
+    .waitFor({ timeout: 10000 });
+  await routed.getByText('No model or reasoning effort changes to apply.', { exact: true }).waitFor({ timeout: 10000 });
+  const submitButton = modelForm.locator('button[type="submit"]');
+  assert(
+    (await submitButton.isDisabled()) && (await submitButton.textContent()).trim() === 'Apply effort changes',
+    'Apply effort changes enabled before model or effort change',
+  );
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await assertEffortFit(routed, `opt-in model routing ${width}px`);
+    await assertVisibleKeyboardFocus(writingModelInput, `opt-in model routing ${width}px writing model input`);
     await assertVisibleKeyboardFocus(writingSelect, `opt-in model routing ${width}px writing select`);
   }
 
+  await writingModelInput.fill(` ${syntheticWritingModel} `);
+  await waitUntil(
+    async () =>
+      (await submitButton.isEnabled()) &&
+      (await submitButton.textContent()).trim() === 'Apply model and effort changes',
+    5000,
+    50,
+    'Apply model and effort changes did not enable for invalid free-form model name',
+  );
+  await submitButton.click();
+  await routed
+    .getByText(
+      'Enter exact writing and analysis & review model names without leading or trailing spaces (up to 200 characters).',
+      { exact: true },
+    )
+    .waitFor({ timeout: 5000 });
+  assert(
+    (await routed.locator('.confirm-box').count()) === 0,
+    'invalid free-form model name opened confirmation',
+  );
+
+  await writingModelInput.fill(syntheticWritingModel);
+  await analysisModelInput.fill(syntheticAnalysisModel);
   await writingSelect.selectOption('low');
   await analysisSelect.selectOption('medium');
   await creativeSelect.selectOption('high');
-  await waitUntil(() => applyButton.isEnabled(), 5000, 50, 'Apply effort changes did not enable after changing presets');
-  await applyButton.click();
-  await routed.locator('.confirm-box').waitFor({ state: 'visible', timeout: 5000 });
-  const confirmButton = routed.getByRole('button', { name: 'Confirm apply globally' });
+  await waitUntil(
+    async () =>
+      (await submitButton.isEnabled()) &&
+      (await submitButton.textContent()).trim() === 'Apply model and effort changes',
+    5000,
+    50,
+    'Apply model and effort changes did not enable after changing free-form names and presets',
+  );
+  await submitButton.click();
+  const confirmGroup = routed.getByRole('group', { name: 'Confirm model and effort change' });
+  await confirmGroup.waitFor({ state: 'visible', timeout: 5000 });
+  const confirmButton = confirmGroup.getByRole('button', { name: 'Confirm apply globally' });
   await confirmButton.waitFor({ timeout: 5000 });
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -1623,7 +1691,9 @@ async function managedMain() {
   }
   const expectedChange = {
     revision: initialView.revision,
+    writingModel: syntheticWritingModel,
     writingEffort: 'low',
+    analysisReviewModel: syntheticAnalysisModel,
     analysisReviewEffort: 'medium',
     creativeEffort: 'high',
   };
@@ -1631,39 +1701,46 @@ async function managedMain() {
     page.waitForResponse((r) => r.url() === `${cfg.origin}${modelViewPath}` && r.request().method() === 'PUT'),
     confirmButton.click(),
   ]);
-  assert(putResp.status() === 200, `model effort PUT status=${putResp.status()}`);
-  assert((putResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'model effort PUT missing no-store');
+  assert(putResp.status() === 200, `model settings PUT status=${putResp.status()}`);
+  assert((putResp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'model settings PUT missing no-store');
   const putReq = putResp.request();
   const putBody = putReq.postDataJSON();
-  deepEqual(putBody, expectedChange, `model effort PUT body=${JSON.stringify(putBody)}`);
-  assert((putReq.headers()['x-csrf-token'] || '') === csrf, 'model effort PUT omitted operator CSRF');
+  deepEqual(putBody, expectedChange, `model settings PUT body=${JSON.stringify(putBody)}`);
+  assert((putReq.headers()['x-csrf-token'] || '') === csrf, 'model settings PUT omitted operator CSRF');
   const updatedText = await putResp.text();
-  assertNoModelSecrets(updatedText, 'model effort PUT');
+  assertNoModelSecrets(updatedText, 'model settings PUT');
   const updatedView = JSON.parse(updatedText);
-  assertViewShape(updatedView, true, 'model effort PUT');
+  assertViewShape(updatedView, true, 'model settings PUT');
   assert(
     updatedView.revision !== initialView.revision &&
-      updatedView.writing.model === 'sol' &&
+      updatedView.writing.model === syntheticWritingModel &&
       updatedView.writing.reasoningEffort === 'low' &&
-      updatedView.analysisReview.model === 'astra' &&
+      updatedView.analysisReview.model === syntheticAnalysisModel &&
       updatedView.analysisReview.reasoningEffort === 'medium' &&
       updatedView.creativeDrafting.reasoningEffort === 'high' &&
       updatedView.creativeDrafting.temperature === 0.8,
-    `model effort PUT view=${updatedText}`,
+    `model settings PUT view=${updatedText}`,
   );
   await routed
-    .getByText('Model reasoning effort updated. It applies globally to future runs on the assigned worker. No work was queued.')
+    .getByText('Model and reasoning effort settings updated. They apply globally to future runs on the assigned worker. No work was queued.')
     .waitFor({ timeout: 10000 });
   assert(
-    (await writingSelect.inputValue()) === 'low' &&
+    (await writingModelInput.inputValue()) === syntheticWritingModel &&
+      (await analysisModelInput.inputValue()) === syntheticAnalysisModel &&
+      (await writingSelect.inputValue()) === 'low' &&
       (await analysisSelect.inputValue()) === 'medium' &&
       (await creativeSelect.inputValue()) === 'high',
-    'model effort UI did not read back selected presets',
+    'model settings UI did not exactly read back free-form model names and efforts',
   );
-  assert(await applyButton.isDisabled(), 'Apply effort changes stayed enabled after accepted readback');
+  assert(
+    (await submitButton.isDisabled()) &&
+      (await submitButton.textContent()).trim() === 'Apply effort changes' &&
+      (await routed.getByText('No model or reasoning effort changes to apply.', { exact: true }).count()) === 1,
+    'Apply effort changes stayed enabled after accepted readback',
+  );
 
   const modelsAfterRaw = fs.readFileSync(modelsPath);
-  assert(updatedView.revision === sha256(modelsAfterRaw), 'model effort PUT revision did not match atomic config bytes');
+  assert(updatedView.revision === sha256(modelsAfterRaw), 'model settings PUT revision did not match atomic config bytes');
   const afterStat = fs.lstatSync(modelsPath);
   assert(
     afterStat.isFile() &&
@@ -1671,27 +1748,29 @@ async function managedMain() {
       afterStat.nlink === 1 &&
       (afterStat.mode & 0o777) === 0o600 &&
       afterStat.ino !== beforeStat.ino,
-    'model effort config was not atomically replaced owner-only single-link',
+    'model settings config was not atomically replaced owner-only single-link',
   );
   const leftoverTemps = fs.readdirSync(path.dirname(modelsPath)).filter((name) => name.startsWith('.models-settings-'));
-  assert(leftoverTemps.length === 0, `model effort left temporary config files: ${JSON.stringify(leftoverTemps)}`);
+  assert(leftoverTemps.length === 0, `model settings left temporary config files: ${JSON.stringify(leftoverTemps)}`);
   const modelsAfter = parseModelsToml(modelsPath);
   const expectedConfig = JSON.parse(JSON.stringify(modelsBefore));
+  expectedConfig.models.writing.model = syntheticWritingModel;
   expectedConfig.models.writing.reasoning_effort = 'low';
+  expectedConfig.models.analysis_review.model = syntheticAnalysisModel;
   expectedConfig.models.analysis_review.reasoning_effort = 'medium';
   expectedConfig.creative_drafting = { ...(expectedConfig.creative_drafting || {}), reasoning_effort: 'high' };
   deepEqual(
     stripEmptyConfig(modelsAfter),
     stripEmptyConfig(expectedConfig),
-    'model effort config changed unrelated fields or chosen presets',
+    'model settings config changed unrelated fields or chosen free-form names/efforts',
   );
   assert(
     modelsAfter.models.writing.connection === endpoint &&
-      modelsAfter.models.writing.model === 'sol' &&
+      modelsAfter.models.writing.model === syntheticWritingModel &&
       modelsAfter.models.writing.reasoning_effort === 'low' &&
       modelsAfter.models.writing.max_tokens === 16000 &&
       modelsAfter.models.analysis_review.connection === endpoint &&
-      modelsAfter.models.analysis_review.model === 'astra' &&
+      modelsAfter.models.analysis_review.model === syntheticAnalysisModel &&
       modelsAfter.models.analysis_review.reasoning_effort === 'medium' &&
       modelsAfter.models.analysis_review.max_tokens === 16000 &&
       modelsAfter.writer === undefined &&
@@ -1701,12 +1780,12 @@ async function managedMain() {
       modelsAfter.max_rewrites === 2 &&
       modelsAfter.whole_input_bytes === 400000 &&
       modelsAfter.creative_drafting?.temperature === undefined,
-    'model effort config did not preserve surrounding settings',
+    'model settings config did not preserve surrounding settings',
   );
-  assert(providerCallCount() === callsBeforeEffort, 'browser model effort PUT called model provider');
-  assert(JSON.stringify(snap()) === JSON.stringify(effortBaseline), 'browser model effort PUT changed managed vault or inbox');
+  assert(providerCallCount() === callsBeforeModel, 'browser model settings PUT called model provider');
+  assert(JSON.stringify(snap()) === JSON.stringify(modelBaseline), 'browser model settings PUT changed managed vault or inbox');
   pass(
-    'authorized browser opt-in model effort view fit 320/desktop with keyboard focus, select+confirm PUT updated chosen presets atomically without provider or source changes',
+    'authorized browser opt-in free-form model settings fit 320/desktop with keyboard focus, exact names+efforts PUT updated atomically without provider or source changes',
   );
 
   const staleResp = await ctx.request.fetch(`${cfg.origin}${modelViewPath}`, {
@@ -1741,41 +1820,73 @@ async function managedMain() {
   );
   assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'missing CSRF model effort changed model config');
 
-  const effortPlayerCtx = await loginPlayer();
-  try {
-    const playerMe = await api(effortPlayerCtx, '/api/me');
+  const assertModelDenied = async (deniedContext, deniedCsrf, label) => {
+    const getDenied = await deniedContext.request.fetch(`${cfg.origin}${modelViewPath}`, { failOnStatusCode: false });
+    const getDeniedBody = await getDenied.json();
+    assert(getDenied.status() === 403, `${label} model view GET status=${getDenied.status()}`);
+    deepEqual(getDeniedBody, { error: 'forbidden' }, `${label} model view GET body shape mismatch`);
     assert(
-      playerMe.status === 200 && playerMe.body?.mode === 'player' && playerMe.body?.operator === false && playerMe.body?.csrf,
-      'player model effort session unavailable',
+      (getDenied.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+      `${label} model view GET missing no-store`,
     );
-    const playerGet = await effortPlayerCtx.request.fetch(`${cfg.origin}${modelViewPath}`, {
-      failOnStatusCode: false,
-    });
-    const playerGetBody = await playerGet.json();
-    assert(playerGet.status() === 403, `player model view GET status=${playerGet.status()}`);
-    deepEqual(playerGetBody, { error: 'forbidden' }, 'player model view GET body shape mismatch');
-    assert((playerGet.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'player model view GET missing no-store');
-    const playerPut = await effortPlayerCtx.request.fetch(`${cfg.origin}${modelViewPath}`, {
+    const putDenied = await deniedContext.request.fetch(`${cfg.origin}${modelViewPath}`, {
       method: 'PUT',
       failOnStatusCode: false,
-      headers: { Origin: cfg.origin, 'X-CSRF-Token': playerMe.body.csrf, 'Content-Type': 'application/json' },
+      headers: { Origin: cfg.origin, 'X-CSRF-Token': deniedCsrf, 'Content-Type': 'application/json' },
       data: JSON.stringify({
         revision: updatedView.revision,
+        writingModel: 'denied-freeform-writing',
+        analysisReviewModel: 'denied-freeform-analysis',
         writingEffort: 'medium',
         analysisReviewEffort: 'low',
         creativeEffort: '',
       }),
     });
-    const playerPutBody = await playerPut.json();
-    assert(playerPut.status() === 403, `player model effort PUT status=${playerPut.status()}`);
-    deepEqual(playerPutBody, { error: 'forbidden' }, 'player model effort PUT body shape mismatch');
-    assert((playerPut.headers()['cache-control'] || '').toLowerCase().includes('no-store'), 'player model effort PUT missing no-store');
+    const putDeniedBody = await putDenied.json();
+    assert(putDenied.status() === 403, `${label} model settings PUT status=${putDenied.status()}`);
+    deepEqual(putDeniedBody, { error: 'forbidden' }, `${label} model settings PUT body shape mismatch`);
+    assert(
+      (putDenied.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
+      `${label} model settings PUT missing no-store`,
+    );
+  };
+
+  const playerModelCtx = await loginPlayer();
+  try {
+    const playerMe = await api(playerModelCtx, '/api/me');
+    assert(
+      playerMe.status === 200 && playerMe.body?.mode === 'player' && playerMe.body?.operator === false && playerMe.body?.csrf,
+      'player model settings session unavailable',
+    );
+    await assertModelDenied(playerModelCtx, playerMe.body.csrf, 'player');
   } finally {
-    await effortPlayerCtx.close();
+    await playerModelCtx.close();
   }
-  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'denied model effort changed model config');
-  assert(providerCallCount() === callsBeforeEffort, 'denied model effort called model provider');
-  pass('stale old policy 409 conflict, missing CSRF 403, player GET/PUT 403 all no-store and unchanged without provider calls');
+
+  psql(`insert into account (id, name) values ('fixture-outsider', 'Fixture Outsider') on conflict (id) do nothing;
+    insert into campaign (id, owner_id, name, revision, worker_id, folder_id, gm_id, status, settings)
+    values ('managed-gm-denial-campaign', 'fixture-operator', 'Managed GM Denial', 1, null, null, 'fixture-outsider', 'setup', '{}'::jsonb)
+    on conflict (id) do update set gm_id = excluded.gm_id;`);
+  const gmModelCtx = await loginOutsider();
+  try {
+    const gmMe = await api(gmModelCtx, '/api/me');
+    assert(
+      gmMe.status === 200 && gmMe.body?.mode === 'normal' && gmMe.body?.operator === false &&
+        gmMe.body?.account?.id === 'fixture-outsider' && gmMe.body?.csrf,
+      'assigned GM model settings session unavailable',
+    );
+    const assigned = await api(gmModelCtx, '/api/scheduler/campaigns/managed-gm-denial-campaign');
+    assert(
+      assigned.status === 200 && assigned.body?.id === 'managed-gm-denial-campaign' && assigned.body?.gmId === 'fixture-outsider',
+      `assigned GM campaign read failed status=${assigned.status} ${JSON.stringify(assigned.body)}`,
+    );
+    await assertModelDenied(gmModelCtx, gmMe.body.csrf, 'assigned GM');
+  } finally {
+    await gmModelCtx.close();
+  }
+  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'denied model settings changed model config');
+  assert(providerCallCount() === callsBeforeModel, 'denied model settings called model provider');
+  pass('stale old policy 409 conflict, missing CSRF 403, assigned GM and player GET/PUT 403 all no-store and unchanged without provider calls');
 
   await stop(worker);
   psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
@@ -1804,29 +1915,55 @@ async function managedMain() {
   assertNoModelSecrets(freshText, 'fresh restarted model routing');
   const freshView = JSON.parse(freshText);
   assertViewShape(freshView, true, 'fresh restarted model routing');
-  deepEqual(freshView, updatedView, 'fresh GET after worker restart did not return updated effort view');
+  deepEqual(freshView, updatedView, 'fresh GET after worker restart did not return updated free-form model view');
   const freshRouted = ed.locator('section.editorial-preview').filter({ hasText: 'Approved model routing' });
   await freshRouted.getByRole('heading', { name: 'Approved model routing' }).waitFor({ timeout: 10000 });
   assert(
-    (await freshRouted.getByLabel('Writing reasoning effort', { exact: true }).inputValue()) === 'low' &&
+    (await freshRouted.getByLabel('Writing model', { exact: true }).inputValue()) === syntheticWritingModel &&
+      (await freshRouted.getByLabel('Analysis & review model', { exact: true }).inputValue()) === syntheticAnalysisModel &&
+      (await freshRouted.getByLabel('Writing reasoning effort', { exact: true }).inputValue()) === 'low' &&
       (await freshRouted.getByLabel('Analysis & review reasoning effort', { exact: true }).inputValue()) === 'medium' &&
       (await freshRouted.getByLabel('Creative drafting reasoning effort', { exact: true }).inputValue()) === 'high',
-    'fresh restarted model routing UI did not show accepted presets',
+    'fresh restarted model routing UI did not exactly show accepted synthetic model names and efforts',
   );
   assert(
-    await freshRouted.getByRole('button', { name: 'Apply effort changes' }).isDisabled(),
+    (await freshRouted.getByRole('button', { name: 'Apply effort changes' }).isDisabled()) &&
+      (await freshRouted.getByText('No model or reasoning effort changes to apply.', { exact: true }).count()) === 1,
     'fresh restarted model routing enabled unchanged apply',
   );
   assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'fresh restarted model routing changed model config');
-  assert(providerCallCount() === callsBeforeEffort, 'fresh restarted model routing called model provider');
-  assert(JSON.stringify(snap()) === JSON.stringify(effortBaseline), 'model effort sequence changed managed vault or inbox');
+  assert(providerCallCount() === callsBeforeModel, 'fresh restarted model routing called model provider');
+  assert(JSON.stringify(snap()) === JSON.stringify(modelBaseline), 'model settings sequence changed managed vault or inbox');
   assert(
     fs.readdirSync(path.dirname(modelsPath)).every((name) => !name.startsWith('.models-settings-')),
-    'model effort sequence left temporary config file',
+    'model settings sequence left temporary config file',
   );
   pass(
-    'fresh GET after opted-in worker restart returned same updated policy/presets no-store with no temp files, provider calls, or source changes',
+    'fresh GET after opted-in worker restart returned same exact synthetic model names/efforts no-store with no temp files, provider calls, or source changes',
   );
+
+  const actingStart = await api(ctx, '/api/roles/act-as', {
+    method: 'POST',
+    headers: { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ accountId: '910000000000000001' }),
+  });
+  assert(
+    actingStart.status === 200 && actingStart.body?.mode === 'acting' && actingStart.body?.operator === false && actingStart.body?.csrf,
+    `acting GM model settings session failed status=${actingStart.status} ${JSON.stringify(actingStart.body)}`,
+  );
+  await assertModelDenied(ctx, actingStart.body.csrf, 'acting GM');
+  const actingStop = await api(ctx, '/api/roles/stop', {
+    method: 'POST',
+    headers: { Origin: cfg.origin, 'X-CSRF-Token': actingStart.body.csrf },
+  });
+  assert(
+    actingStop.status === 200 && actingStop.body?.mode === 'normal' && actingStop.body?.operator === true &&
+      actingStop.body?.account?.id === 'fixture-operator',
+    `stop acting GM model settings session failed status=${actingStop.status} ${JSON.stringify(actingStop.body)}`,
+  );
+  assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'acting GM model settings changed model config');
+  assert(providerCallCount() === callsBeforeModel, 'acting GM model settings called model provider');
+  pass('acting assigned GM GET/PUT 403 no-store; stop restores operator without config or provider changes');
   }
 }
 

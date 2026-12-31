@@ -98,6 +98,41 @@ func setEditorialModelViewEffort(base *chronicler.RoleBinding, override *chronic
 	base.ReasoningEffort = effort
 }
 
+func modelViewOverrideModelCompatible(override *chronicler.RouteOverride, model string) bool {
+	return override == nil || override.Model == nil || *override.Model == model
+}
+
+func modelViewWritingOverridesCompatible(roleConfig *chronicler.RoleConfig, model string) bool {
+	if !modelViewOverrideModelCompatible(roleConfig.Writer, model) ||
+		!modelViewOverrideModelCompatible(roleConfig.Verifier, model) {
+		return false
+	}
+	for _, doc := range roleConfig.Documents {
+		if !modelViewOverrideModelCompatible(doc.Writer, model) {
+			return false
+		}
+		for _, step := range doc.WriterEscalation {
+			if !modelViewOverrideModelCompatible(&step.Route, model) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func modelViewAnalysisOverridesCompatible(roleConfig *chronicler.RoleConfig, model string) bool {
+	if !modelViewOverrideModelCompatible(roleConfig.Reviewer, model) ||
+		!modelViewOverrideModelCompatible(roleConfig.Evidence, model) {
+		return false
+	}
+	for _, doc := range roleConfig.Documents {
+		if !modelViewOverrideModelCompatible(doc.Reviewer, model) {
+			return false
+		}
+	}
+	return true
+}
+
 func editorialModelViewRevision(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -331,18 +366,39 @@ func (w *worker) updateEditorialModelSettings(managed *managedEditorialSetup, ch
 	if err != nil {
 		return nil, editorial.ModelViewStatusUnavailable
 	}
+	currentWriting := effectiveModelViewRole(roleConfig.Models.Writing, roleConfig.Writer)
+	currentAnalysis := effectiveModelViewRole(roleConfig.Models.AnalysisReview, roleConfig.Reviewer)
+	writingModel := currentWriting.Model
+	analysisModel := currentAnalysis.Model
+	writingModelChanged := change.WritingModel != "" && change.WritingModel != writingModel
+	analysisModelChanged := change.AnalysisReviewModel != "" && change.AnalysisReviewModel != analysisModel
 	creativeEffort := ""
 	if roleConfig.CreativeDrafting != nil {
 		creativeEffort = roleConfig.CreativeDrafting.ReasoningEffort
 	}
-	if effectiveModelViewRole(roleConfig.Models.Writing, roleConfig.Writer).ReasoningEffort == change.WritingEffort &&
-		effectiveModelViewRole(roleConfig.Models.AnalysisReview, roleConfig.Reviewer).ReasoningEffort == change.AnalysisReviewEffort &&
+	if !writingModelChanged && !analysisModelChanged &&
+		currentWriting.ReasoningEffort == change.WritingEffort &&
+		currentAnalysis.ReasoningEffort == change.AnalysisReviewEffort &&
 		creativeEffort == change.CreativeEffort {
 		view, err := w.editorialModelViewFor(managed, nil)
 		if err != nil {
 			return nil, editorial.ModelViewStatusUnavailable
 		}
 		return &view, ""
+	}
+	if writingModelChanged {
+		if !modelViewWritingOverridesCompatible(roleConfig, change.WritingModel) {
+			return nil, editorial.ModelViewStatusUnavailable
+		}
+		roleConfig.Models.Writing.Model = change.WritingModel
+		writingModel = change.WritingModel
+	}
+	if analysisModelChanged {
+		if !modelViewAnalysisOverridesCompatible(roleConfig, change.AnalysisReviewModel) {
+			return nil, editorial.ModelViewStatusUnavailable
+		}
+		roleConfig.Models.AnalysisReview.Model = change.AnalysisReviewModel
+		analysisModel = change.AnalysisReviewModel
 	}
 	setEditorialModelViewEffort(&roleConfig.Models.Writing, roleConfig.Writer, change.WritingEffort)
 	setEditorialModelViewEffort(&roleConfig.Models.AnalysisReview, roleConfig.Reviewer, change.AnalysisReviewEffort)
@@ -444,8 +500,10 @@ func (w *worker) updateEditorialModelSettings(managed *managedEditorialSetup, ch
 	if writtenRole.CreativeDrafting != nil {
 		writtenCreative = writtenRole.CreativeDrafting.ReasoningEffort
 	}
-	if effectiveModelViewRole(writtenRole.Models.Writing, writtenRole.Writer).ReasoningEffort != change.WritingEffort ||
-		effectiveModelViewRole(writtenRole.Models.AnalysisReview, writtenRole.Reviewer).ReasoningEffort != change.AnalysisReviewEffort ||
+	writtenWriting := effectiveModelViewRole(writtenRole.Models.Writing, writtenRole.Writer)
+	writtenAnalysis := effectiveModelViewRole(writtenRole.Models.AnalysisReview, writtenRole.Reviewer)
+	if writtenWriting.Model != writingModel || writtenWriting.ReasoningEffort != change.WritingEffort ||
+		writtenAnalysis.Model != analysisModel || writtenAnalysis.ReasoningEffort != change.AnalysisReviewEffort ||
 		writtenCreative != change.CreativeEffort {
 		return nil, editorial.ModelViewStatusUnavailable
 	}

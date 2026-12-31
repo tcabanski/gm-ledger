@@ -41,6 +41,7 @@ func meView(s sessionInfo) map[string]any {
 		},
 		"mode":               s.mode,
 		"operator":           s.operator,
+		"liveGrant":          s.liveGrant,
 		"effectiveAccountId": s.effective,
 		"realAccountId":      s.real,
 		"effective": map[string]any{

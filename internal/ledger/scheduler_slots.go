@@ -423,6 +423,11 @@ func (a App) createScheduleSlot(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, scheduleConflict("invalid_transition"))
 		return
 	}
+	contentPatch := in.contentPatch()
+	if !scheduleContentMutationAllowed(actor, contentPatch) {
+		failSchedule(w, scheduleForbidden())
+		return
+	}
 
 	rules, err := listRules(st.ctx, st.tx, st.campaign.ID)
 	if err != nil {
@@ -474,6 +479,10 @@ func (a App) createScheduleSlot(w http.ResponseWriter, r *http.Request) {
 	}
 	if start.In(loc).Format(dateLayout) != date {
 		failSchedule(w, calendarConflict())
+		return
+	}
+	if !isScheduleAdmin(actor) && !start.After(st.now) {
+		failSchedule(w, scheduleForbidden())
 		return
 	}
 	duration, hasDuration := scheduleInputDuration(in)
@@ -540,7 +549,7 @@ func (a App) createScheduleSlot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, slot := scheduleFindSlot(slots, slotID)
-	if _, err := applyScheduleContent(st.ctx, st.tx, st.campaign.ID, slot, in.contentPatch()); err != nil {
+	if _, err := applyScheduleContent(st.ctx, st.tx, st.campaign.ID, slot, contentPatch); err != nil {
 		failSchedule(w, err)
 		return
 	}
@@ -580,6 +589,11 @@ func (a App) patchScheduleSlot(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, scheduleConflict("invalid_transition"))
 		return
 	}
+	contentPatch := in.contentPatch()
+	if !scheduleContentMutationAllowed(actor, contentPatch) {
+		failSchedule(w, scheduleForbidden())
+		return
+	}
 
 	slots, err := listCalendarSlots(st.ctx, st.tx, st.campaign.ID)
 	if err != nil {
@@ -592,7 +606,15 @@ func (a App) patchScheduleSlot(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, scheduleSlotNotFound())
 		return
 	}
-	if slot.Manual || slot.Locked || slot.Cancelled || !slot.Start.After(st.now) {
+	if slot.Manual || slot.Locked || slot.Cancelled {
+		failSchedule(w, calendarConflict())
+		return
+	}
+	if !scheduleSlotMutationAllowed(actor, st.campaign, slot, st.now) {
+		failSchedule(w, scheduleForbidden())
+		return
+	}
+	if !slot.Start.After(st.now) {
 		failSchedule(w, calendarConflict())
 		return
 	}
@@ -677,7 +699,7 @@ func (a App) patchScheduleSlot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	contentChanged, err := applyScheduleContent(st.ctx, st.tx, st.campaign.ID, slot, in.contentPatch())
+	contentChanged, err := applyScheduleContent(st.ctx, st.tx, st.campaign.ID, slot, contentPatch)
 	if err != nil {
 		failSchedule(w, err)
 		return
@@ -742,6 +764,10 @@ func (a App) skipScheduleSlot(w http.ResponseWriter, r *http.Request) {
 	}
 	if slot.Manual || slot.Locked || slot.Cancelled {
 		failSchedule(w, calendarConflict())
+		return
+	}
+	if !scheduleSlotMutationAllowed(actor, st.campaign, slot, st.now) {
+		failSchedule(w, scheduleForbidden())
 		return
 	}
 	if slot.Skipped {
@@ -914,6 +940,10 @@ func (a App) previewRestoreScheduleSlot(w http.ResponseWriter, r *http.Request) 
 		failSchedule(w, scheduleSlotNotFound())
 		return
 	}
+	if !scheduleSlotMutationAllowed(actor, st.campaign, slot, st.now) {
+		failSchedule(w, scheduleForbidden())
+		return
+	}
 	mutableStartedID, err := scheduleRestorableMutableID(slots, slot, st.now)
 	if err != nil {
 		failSchedule(w, err)
@@ -991,6 +1021,10 @@ func (a App) restoreScheduleSlot(w http.ResponseWriter, r *http.Request) {
 	index, slot := scheduleFindSlot(slots, slotID)
 	if index < 0 {
 		failSchedule(w, scheduleSlotNotFound())
+		return
+	}
+	if !scheduleSlotMutationAllowed(actor, st.campaign, slot, st.now) {
+		failSchedule(w, scheduleForbidden())
 		return
 	}
 	mutableStartedID, err := scheduleRestorableMutableID(slots, slot, st.now)

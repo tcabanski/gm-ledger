@@ -88,10 +88,7 @@ func scheduleActorID(actor sessionInfo) string {
 }
 
 func isScheduleAdmin(actor sessionInfo) bool {
-	if actor.mode == "player" || actor.mode == "acting" {
-		return false
-	}
-	return actor.operator || actor.liveGrant
+	return editorialOperator(actor)
 }
 
 func scheduleIsGM(actor sessionInfo, c scheduleCampaign) bool {
@@ -102,6 +99,17 @@ func scheduleIsGM(actor sessionInfo, c scheduleCampaign) bool {
 	return actorID != "" && c.GMID == actorID
 }
 
+func scheduleSlotMutationAllowed(actor sessionInfo, c scheduleCampaign, slot CalendarSlot, now time.Time) bool {
+	if isScheduleAdmin(actor) {
+		return true
+	}
+	return scheduleIsGM(actor, c) && slot.Start.After(now)
+}
+
+func scheduleContentMutationAllowed(actor sessionInfo, patch scheduleContentInput) bool {
+	return patch.empty() || isScheduleAdmin(actor)
+}
+
 func scheduleForbidden() error {
 	return &apiError{status: http.StatusForbidden, code: "forbidden"}
 }
@@ -110,26 +118,10 @@ func scheduleConflict(code string) error {
 	return &apiError{status: http.StatusConflict, code: code}
 }
 
-func scheduleActiveCastLinked(ctx context.Context, tx *sql.Tx, campaignID, actorID string) (bool, error) {
-	if actorID == "" {
-		return false, nil
-	}
-	var linked bool
-	err := tx.QueryRowContext(ctx, `
-		select exists (
-			select 1
-			from cast_member
-			where campaign_id = $1
-				and retired_at is null
-				and discord_id = $2
-		)`, campaignID, actorID).Scan(&linked)
-	return linked, err
-}
-
 // lockScheduleCampaign authorizes actor for the campaign and locks its row for
-// the enclosing mutation transaction. Baseline reads are scoped to operators,
-// the direct assigned GM (including acting) and active linked cast members.
-// Metadata/private mode is operator-only; player mode never grants GM rights.
+// the enclosing mutation transaction. Browser schedule access is limited to a
+// live normal super admin or the direct assigned GM (including acting); player
+// mode never grants GM rights. Metadata/private mode is admin-only.
 func lockScheduleCampaign(ctx context.Context, tx *sql.Tx, campaignID string, actor sessionInfo, mode string) (scheduleCampaign, error) {
 	kind := scheduleModeKind(mode)
 	if kind == "" {
@@ -153,16 +145,7 @@ func lockScheduleCampaign(ctx context.Context, tx *sql.Tx, campaignID string, ac
 		}
 	case scheduleModeRead:
 		if !admin && !gm {
-			if c.Status != "active" {
-				return scheduleCampaign{}, scheduleForbidden()
-			}
-			linked, err := scheduleActiveCastLinked(ctx, tx, c.ID, scheduleActorID(actor))
-			if err != nil {
-				return scheduleCampaign{}, err
-			}
-			if !linked {
-				return scheduleCampaign{}, scheduleForbidden()
-			}
+			return scheduleCampaign{}, scheduleForbidden()
 		}
 	}
 	return c, nil
@@ -259,22 +242,18 @@ func (a App) listScheduleCampaigns(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if actor.mode == "player" {
+		fail(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	admin := isScheduleAdmin(actor)
 	actorID := scheduleActorID(actor)
-	playerMode := actor.mode == "player"
 	rows, err := tx.QueryContext(ctx, `
 		select `+scheduleCampaignColumns+`
 		from campaign c
-		where ($1)
-			or (not $2 and c.gm_id = $3)
-			or (c.status = 'active' and exists (
-				select 1 from cast_member cm
-				where cm.campaign_id = c.id
-					and cm.retired_at is null
-					and cm.discord_id = $4
-			))
+		where $1 or c.gm_id = $2
 		order by lower(c.name), c.id`,
-		admin, playerMode, actorID, actorID)
+		admin, actorID)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -299,15 +278,7 @@ func (a App) listScheduleCampaigns(w http.ResponseWriter, r *http.Request) {
 	if len(out) == 0 && !admin {
 		var known bool
 		err = tx.QueryRowContext(ctx, `
-			select exists (select 1 from campaign where gm_id = $1 and $2)
-				or exists (
-					select 1
-					from cast_member cm
-					join campaign c on c.id = cm.campaign_id
-					where cm.retired_at is null
-						and cm.discord_id = $1
-						and c.status = 'active'
-				)`, actorID, !playerMode).Scan(&known)
+			select exists (select 1 from campaign where gm_id = $1)`, actorID).Scan(&known)
 		if err != nil {
 			fail(w, http.StatusInternalServerError, "internal_error")
 			return
@@ -651,7 +622,7 @@ func (a App) setScheduleCampaignStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	current, err := lockScheduleCampaign(ctx, tx, r.PathValue("id"), actor, scheduleModeWrite)
+	current, err := lockScheduleCampaign(ctx, tx, r.PathValue("id"), actor, scheduleModeMetadata)
 	if err != nil {
 		failSchedule(w, err)
 		return

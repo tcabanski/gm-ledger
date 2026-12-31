@@ -271,9 +271,9 @@ function findChrome() {
   throw new Error('no Chromium executable found; set CHROME_BIN');
 }
 
-async function oauthLogin(context, choice) {
+async function oauthLogin(context, choice, player = false) {
   const page = await context.newPage();
-  await page.goto(`${cfg.origin}/auth/login`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${cfg.origin}/auth/login${player ? '?mode=player' : ''}`, { waitUntil: 'domcontentloaded' });
   const label = choice === 'operator' ? 'Continue as operator' : 'Continue as outsider';
   await page.getByRole('button', { name: label }).click();
   await page.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
@@ -387,6 +387,7 @@ async function main() {
     for (const [method, p, body] of [
       ['GET', '/api/scheduler/campaigns'],
       ['GET', '/api/scheduler/keys'],
+      ['GET', '/api/scheduler/notifications/preferences'],
       ['POST', '/api/scheduler/campaigns', { name: 'Should not create' }],
     ]) {
       const r = await ctxReq(outsiderCtx, p, {
@@ -1236,15 +1237,9 @@ async function main() {
   assert(
     playerManage.res.status === 200 && playerManage.res.body?.type === 4 &&
       playerManage.res.body?.data?.flags === 64 &&
-      playerManage.res.body?.data?.content?.startsWith(`Attendance for slot ${s1.id} (`) &&
-      playerManage.res.body?.data?.content?.includes('- GM: in') &&
-      playerManage.res.body?.data?.content?.includes('- Synthetic Discord Player: out') &&
-      !playerManage.res.body?.data?.content?.includes('preview skip') &&
-      !playerManage.res.body?.data?.content?.includes('preview restore') &&
-      !manageButton(playerManage.res, 'Preview skip') &&
-      !manageButton(playerManage.res, 'Preview restore') &&
+      playerManage.res.body?.data?.content === 'Unsupported interaction.' &&
       playerManage.res.setCookie === null && playerManage.res.cacheControl === 'no-store',
-    `linked player manage panel status=${playerManage.res.status} ${playerManage.res.text}`,
+    `linked player manage panel denial status=${playerManage.res.status} ${playerManage.res.text}`,
   );
   assert(isDeepStrictEqual(await manageState(), beforeManage), 'manage panel reads mutated state');
 
@@ -1415,6 +1410,7 @@ async function main() {
   for (const pathname of [
     '/api/scheduler/keys',
     '/api/scheduler/notifications/routes',
+    '/api/scheduler/notifications/preferences',
     '/api/campaigns',
     `/api/scheduler/campaigns/${outsiderCampaign.id}/settings`,
   ]) {
@@ -1454,7 +1450,211 @@ async function main() {
   csrf = restoredMe.body.csrf;
   r = await ctxReq(opCtx, '/api/scheduler/keys');
   assert(r.status === 200 && Array.isArray(r.body), `restored operator keys status=${r.status} ${r.text}`);
+  r = await ctxReq(opCtx, '/api/scheduler/notifications/preferences');
+  assert(
+    r.status === 200 && r.body?.accountId === 'fixture-operator' && r.body?.dmOptIn === false,
+    `operator notification preference GET status=${r.status} ${r.text}`,
+  );
+  r = await ctxReq(opCtx, '/api/scheduler/notifications/preferences', {
+    method: 'PATCH',
+    headers: mut(),
+    body: { dmOptIn: true },
+  });
+  assert(
+    r.status === 200 && r.body?.accountId === 'fixture-operator' && r.body?.dmOptIn === true,
+    `operator notification preference PATCH status=${r.status} ${r.text}`,
+  );
   pass('Act as GM: cookie rotation/invalidation, global settings denied, stop restores operator');
+
+  // Non-admin assigned GM: scheduling positives stay available, while cast/content/admin-only routes deny.
+  r = await ctxReq(opCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}/rules`, {
+    method: 'PUT',
+    headers: mut(1),
+    body: rule,
+  });
+  assert(r.status === 200 && r.body?.revision === 2, `outsider GM rule setup status=${r.status} ${r.text}`);
+  r = await ctxReq(opCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}/status`, {
+    method: 'POST',
+    headers: mut(2),
+    body: { action: 'launch' },
+  });
+  assert(
+    r.status === 200 && r.body?.status === 'active' && r.body?.revision === 3,
+    `outsider GM launch setup status=${r.status} ${r.text}`,
+  );
+  const gmRev = 3;
+  r = await ctxReq(opCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}/slots`);
+  assert(r.status === 200 && Array.isArray(r.body) && r.body.length > 0, `outsider GM slots setup status=${r.status} ${r.text}`);
+  const gmSlot = r.body.find((slot) => !slot.skipped && Date.parse(slot.start) > Date.now());
+  assert(gmSlot && Number.isInteger(gmSlot.number), `no future numbered slot for outsider GM: ${r.text}`);
+  const q = (value) => `'${String(value).replaceAll("'", "''")}'`;
+
+  const gmCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const gmPage = await oauthLogin(gmCtx, 'outsider');
+    const gmMe = await ctxReq(gmCtx, '/api/me');
+    assert(
+      gmMe.status === 200 && gmMe.body?.mode === 'normal' && gmMe.body?.operator === false &&
+        gmMe.body?.account?.id === 'fixture-outsider' && gmMe.body?.csrf,
+      `assigned GM /api/me mismatch: ${gmMe.text}`,
+    );
+    const gmHeaders = (revision) => ({
+      Origin: cfg.origin,
+      'X-CSRF-Token': gmMe.body.csrf,
+      ...(revision === undefined ? {} : { 'If-Match': `"${revision}"` }),
+    });
+
+    await gmPage.goto(`${cfg.origin}/schedule`, { waitUntil: 'domcontentloaded' });
+    await gmPage.getByRole('heading', { name: 'Schedule campaigns' }).waitFor({ timeout: 10000 });
+    await gmPage.getByRole('link', { name: /M2 Outsider GM/ }).click();
+    await gmPage.getByRole('heading', { name: 'M2 Outsider GM sessions' }).waitFor({ timeout: 10000 });
+    await gmPage.getByRole('form', { name: 'Recurrence rule form' }).waitFor({ timeout: 10000 });
+    await gmPage.getByRole('form', { name: 'Add one-off or Session 0 form' }).waitFor({ timeout: 10000 });
+    await gmPage
+      .getByText('Only a live normal super administrator can launch, pause, activate, or end a campaign.', { exact: true })
+      .waitFor({ timeout: 10000 });
+    await gmPage
+      .getByText('Only a live normal super administrator can change cast, campaign metadata, or settings.', { exact: true })
+      .waitFor({ timeout: 10000 });
+    assert(
+      (await gmPage.getByRole('link', { name: 'New schedule campaign' }).count()) === 0 &&
+        (await gmPage.getByRole('form', { name: 'Add cast member' }).count()) === 0 &&
+        (await gmPage.getByRole('form', { name: 'Campaign metadata' }).count()) === 0 &&
+        (await gmPage.getByRole('form', { name: 'Campaign settings' }).count()) === 0,
+      'non-admin GM browser workbench exposed admin-only controls',
+    );
+
+    r = await ctxReq(gmCtx, '/api/scheduler/campaigns');
+    assert(
+      r.status === 200 && Array.isArray(r.body) &&
+        r.body.some((item) => item.id === outsiderCampaign.id) &&
+        !r.body.some((item) => item.id === campaign.id),
+      `non-admin GM campaign list mismatch: status=${r.status} ${r.text}`,
+    );
+    r = await ctxReq(gmCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}`);
+    assert(
+      r.status === 200 && r.body?.id === outsiderCampaign.id && r.body?.gmId === 'fixture-outsider' &&
+        r.body?.revision === gmRev,
+      `non-admin GM own campaign status=${r.status} ${r.text}`,
+    );
+    r = await ctxReq(gmCtx, `/api/scheduler/campaigns/${campaign.id}`);
+    assert(r.status === 403 && r.body?.error === 'forbidden', `non-admin GM unrelated campaign status=${r.status} ${r.text}`);
+    r = await ctxReq(gmCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}/rules`);
+    assert(r.status === 200 && Array.isArray(r.body) && r.body.length === 1, `non-admin GM rules status=${r.status} ${r.text}`);
+    r = await ctxReq(gmCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}/cast`);
+    assert(r.status === 200 && Array.isArray(r.body), `non-admin GM cast read status=${r.status} ${r.text}`);
+    const gmCast = r.body.find((member) => member.is_gm && member.discordId === 'fixture-outsider');
+    assert(gmCast?.id, `non-admin GM cast missing assigned GM seat: ${r.text}`);
+
+    const gmDeniedStateSql = `select
+      (select revision::text from campaign where id = ${q(outsiderCampaign.id)}),
+      (select count(*)::text from campaign),
+      (select count(*)::text from cast_member where campaign_id = ${q(outsiderCampaign.id)}),
+      coalesce((select coalesce(title, '') || '|' || coalesce(teaser, '')
+        from content where campaign_id = ${q(outsiderCampaign.id)} and number = ${Number(gmSlot.number)}), ''),
+      (select skipped::text || '|' || coalesce(number::text, 'null') || '|' || date::text || '|' ||
+        to_char(start_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') || '|' || duration_minutes::text
+        from slot where campaign_id = ${q(outsiderCampaign.id)} and id = ${q(gmSlot.id)})`;
+    const beforeGmDenied = await psql(gmDeniedStateSql);
+    for (const [label, method, pathname, body, revision] of [
+      ['campaign metadata PATCH', 'PATCH', `/api/scheduler/campaigns/${outsiderCampaign.id}`, { name: 'GM Rename Denied' }, gmRev],
+      ['campaign status POST', 'POST', `/api/scheduler/campaigns/${outsiderCampaign.id}/status`, { action: 'pause' }, gmRev],
+      ['settings GET', 'GET', `/api/scheduler/campaigns/${outsiderCampaign.id}/settings`, undefined, undefined],
+      ['settings PATCH', 'PATCH', `/api/scheduler/campaigns/${outsiderCampaign.id}/settings`, { guildId: '910000000000000099' }, gmRev],
+      ['campaign create', 'POST', '/api/scheduler/campaigns', { name: 'GM Create Denied' }, undefined],
+      ['cast POST', 'POST', `/api/scheduler/campaigns/${outsiderCampaign.id}/cast`, { character: 'GM Forbidden', discordId: '910000000000000099' }, gmRev],
+      ['cast PATCH', 'PATCH', `/api/scheduler/campaigns/${outsiderCampaign.id}/cast/${gmCast.id}`, { character: 'GM Rename Forbidden' }, gmRev],
+      ['content PATCH', 'PATCH', `/api/scheduler/campaigns/${outsiderCampaign.id}/slots/${gmSlot.id}`, { title: 'GM Forbidden Title', teaser: 'GM Forbidden Teaser' }, gmRev],
+      ['slot create with content', 'POST', `/api/scheduler/campaigns/${outsiderCampaign.id}/slots`, { date: gmSlot.date, start: gmSlot.start, duration: 60, title: 'GM Forbidden New Slot' }, gmRev],
+      ['keys GET', 'GET', '/api/scheduler/keys', undefined, undefined],
+      ['notifications GET', 'GET', '/api/scheduler/notifications/routes', undefined, undefined],
+      ['notification prefs GET', 'GET', '/api/scheduler/notifications/preferences', undefined, undefined],
+      ['notification prefs PATCH', 'PATCH', '/api/scheduler/notifications/preferences', { dmOptIn: true }, undefined],
+      ['legacy campaigns GET', 'GET', '/api/campaigns', undefined, undefined],
+      ['folders GET', 'GET', '/api/folders', undefined, undefined],
+    ]) {
+      r = await ctxReq(gmCtx, pathname, {
+        method,
+        headers: gmHeaders(revision),
+        ...(body === undefined ? {} : { body }),
+      });
+      assert(r.status === 403 && r.body?.error === 'forbidden', `non-admin GM denied ${label} status=${r.status} ${r.text}`);
+    }
+    assert((await psql(gmDeniedStateSql)) === beforeGmDenied, 'non-admin GM denied requests mutated campaign state');
+
+    r = await ctxReq(gmCtx, `/api/scheduler/campaigns/${outsiderCampaign.id}/slots/${gmSlot.id}/skip`, {
+      method: 'POST',
+      headers: gmHeaders(gmRev),
+    });
+    assert(
+      r.status === 200 && r.body?.id === gmSlot.id && r.body?.skipped === true && r.body?.revision === gmRev + 1,
+      `own-GM scheduling skip status=${r.status} ${r.text}`,
+    );
+    pass('assigned non-admin GM scheduling read/skip 200; cast/content/metadata/settings/global controls 403 unchanged');
+  } finally {
+    await gmCtx.close();
+  }
+
+  const playerCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const playerPage = await oauthLogin(playerCtx, 'operator', true);
+    const playerMe = await ctxReq(playerCtx, '/api/me');
+    assert(
+      playerMe.status === 200 && playerMe.body?.mode === 'player' && playerMe.body?.operator === false &&
+        playerMe.body?.account?.id === 'fixture-operator' && playerMe.body?.csrf,
+      `player browser /api/me mismatch: ${playerMe.text}`,
+    );
+    for (const pathname of ['/', '/schedule', `/schedule/${outsiderCampaign.id}`, '/schedule/new']) {
+      await playerPage.goto(`${cfg.origin}${pathname}`, { waitUntil: 'domcontentloaded' });
+      const alert = playerPage.getByRole('alert');
+      await alert.waitFor({ timeout: 10000 });
+      const text = (await alert.textContent()).replace(/\s+/g, ' ').trim();
+      assert(
+        text === 'Player seats record their own attendance through signed Discord commands. Browser schedule and control panels are not available.',
+        `player browser ${pathname} alert=${text}`,
+      );
+      assert(
+        (await playerPage.getByRole('heading', { name: 'Schedule campaigns' }).count()) === 0 &&
+          (await playerPage.getByRole('link', { name: 'Schedule' }).count()) === 0 &&
+          (await playerPage.getByRole('link', { name: 'New schedule campaign' }).count()) === 0 &&
+          (await playerPage.getByRole('form', { name: 'New schedule campaign form' }).count()) === 0 &&
+          (await playerPage.getByRole('form', { name: 'Recurrence rule form' }).count()) === 0 &&
+          (await playerPage.getByRole('form', { name: 'Add one-off or Session 0 form' }).count()) === 0,
+        `player browser ${pathname} exposed schedule workbench controls`,
+      );
+    }
+    const mainStateSql = `select revision::text || '|' ||
+      (select count(*)::text from audit where campaign_id = ${q(campaign.id)}) || '|' ||
+      (select count(*)::text from campaign)
+      from campaign where id = ${q(campaign.id)}`;
+    const beforePlayerDenied = await psql(mainStateSql);
+    const playerHeaders = { Origin: cfg.origin, 'X-CSRF-Token': playerMe.body.csrf };
+    for (const [label, method, pathname, body] of [
+      ['list campaigns', 'GET', '/api/scheduler/campaigns', undefined],
+      ['own campaign read', 'GET', `/api/scheduler/campaigns/${outsiderCampaign.id}`, undefined],
+      ['slots read', 'GET', `/api/scheduler/campaigns/${outsiderCampaign.id}/slots`, undefined],
+      ['settings read', 'GET', `/api/scheduler/campaigns/${outsiderCampaign.id}/settings`, undefined],
+      ['keys read', 'GET', '/api/scheduler/keys', undefined],
+      ['notification prefs read', 'GET', '/api/scheduler/notifications/preferences', undefined],
+      ['notification prefs write', 'PATCH', '/api/scheduler/notifications/preferences', { dmOptIn: true }],
+      ['legacy campaigns read', 'GET', '/api/campaigns', undefined],
+      ['folders read', 'GET', '/api/folders', undefined],
+      ['campaign create', 'POST', '/api/scheduler/campaigns', { name: 'Player Create Denied' }],
+      ['campaign status', 'POST', `/api/scheduler/campaigns/${outsiderCampaign.id}/status`, { action: 'pause' }],
+      ['slot skip', 'POST', `/api/scheduler/campaigns/${campaign.id}/slots/${s1.id}/skip`, undefined],
+    ]) {
+      r = await ctxReq(playerCtx, pathname, {
+        method,
+        headers: playerHeaders,
+        ...(body === undefined ? {} : { body }),
+      });
+      assert(r.status === 403 && r.body?.error === 'forbidden', `player denied ${label} status=${r.status} ${r.text}`);
+    }
+    assert((await psql(mainStateSql)) === beforePlayerDenied, 'player denied scheduler requests mutated campaign state');
+    pass('browser player mode shows only Discord attendance denial and exposes no schedule workbench; scheduler APIs 403');
+  } finally {
+    await playerCtx.close();
+  }
 
   verifyManifest();
   pass('source manifest unchanged');
