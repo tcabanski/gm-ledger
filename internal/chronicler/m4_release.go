@@ -1256,6 +1256,18 @@ func m4PrivateRead(path string, max int64, exact0600 bool, allowNlink2 bool) ([]
 	return data, perm, nil
 }
 
+// m4WriteFileHook lets tests inject a staging or durable write failure.
+var m4WriteFileHook func() error
+
+func m4WriteFileData(f *os.File, data []byte) (int, error) {
+	if m4WriteFileHook != nil {
+		if err := m4WriteFileHook(); err != nil {
+			return 0, err
+		}
+	}
+	return f.Write(data)
+}
+
 func m4WritePrivateNew(path string, data []byte, mode os.FileMode) error {
 	if linfo, err := os.Lstat(path); err == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() || !adapterOwner(linfo) {
@@ -1278,7 +1290,7 @@ func m4WritePrivateNew(path string, data []byte, mode os.FileMode) error {
 			_ = os.Remove(path)
 		}
 	}()
-	if _, err := f.Write(data); err != nil {
+	if _, err := m4WriteFileData(f, data); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -1415,7 +1427,7 @@ func m4WriteJournal(stateDir string, j *m4ReleaseJournal, create bool) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := f.Write(data); err != nil {
+	if _, err := m4WriteFileData(f, data); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {

@@ -65,11 +65,39 @@ func adapterPDFSignature(path string) error {
 
 // LedgerLibrarySource is one explicit, launcher-approved local reference.
 type LedgerLibrarySource struct {
-	Path       string `json:"path"`
-	Role       string `json:"role"`
-	Scope      string `json:"scope"`
-	Restricted string `json:"restricted,omitempty"`
-	Number     int    `json:"number"`
+	Path       string       `json:"path"`
+	Role       string       `json:"role"`
+	Scope      string       `json:"scope"`
+	Restricted string       `json:"restricted,omitempty"`
+	Number     int          `json:"number"`
+	Pin        *M4SourcePin `json:"-"`
+}
+
+func verifyLedgerLibraryPin(spec Spec, entry LedgerLibrarySource, raw []byte, info os.FileInfo) error {
+	pin := entry.Pin
+	if pin == nil {
+		return nil
+	}
+	if pin.Path == "" || pin.Root == "" || pin.Name == "" || pin.ReaderRevision == "" || pin.Digest == "" ||
+		m4SourceControl(pin.Path) || m4SourceRemote(pin.Path) || !m4SourceHasPrefix(pin.Path, pin.Root) ||
+		pin.Path == pin.Root || filepath.Base(pin.Path) != pin.Name {
+		return errors.New("library source pin invalid")
+	}
+	expected := filepath.Join(filepath.Clean(spec.VaultDir), filepath.FromSlash(pin.Path))
+	if filepath.Clean(entry.Path) != expected {
+		return errors.New("library source pin mismatch")
+	}
+	if info == nil || info.Size() != pin.Size {
+		return errors.New("library source changed")
+	}
+	dev, ino, ok := m4StatIdentity(info)
+	if !ok || dev != pin.Device || ino != pin.Inode {
+		return errors.New("library source changed")
+	}
+	if raw != nil && (int64(len(raw)) != pin.Size || hash(raw) != pin.Digest) {
+		return errors.New("library source changed")
+	}
+	return nil
 }
 
 func adapterLibraryPath(raw string) (string, error) {
@@ -211,6 +239,9 @@ func validateLedgerLibrarySpec(spec Spec) error {
 		}
 		info, err := adapterLibraryFileInfo(path, adapterLibraryMaxBytes(path))
 		if err != nil {
+			return err
+		}
+		if err := verifyLedgerLibraryPin(spec, entry, nil, info); err != nil {
 			return err
 		}
 		if ext == ".pdf" {
@@ -500,6 +531,9 @@ func indexLedgerLibrary(ctx context.Context, a *App, spec Spec) error {
 		}
 		raw, info, err := readAdapterLibraryFile(path, adapterLibraryMaxBytes(path))
 		if err != nil {
+			return err
+		}
+		if err := verifyLedgerLibraryPin(spec, entry, raw, info); err != nil {
 			return err
 		}
 		base.Size = info.Size()

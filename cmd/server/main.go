@@ -69,7 +69,7 @@ func loopbackAddr(raw string) (string, bool) {
 	return host + ":" + port, true
 }
 
-func run(ctx context.Context, cmd string) error {
+func run(ctx context.Context, cmd string, args ...string) error {
 	root, err := requireEnv("LEDGER_SANDBOX")
 	if err != nil {
 		return err
@@ -109,6 +109,13 @@ func run(ctx context.Context, cmd string) error {
 	}
 	if _, err := time.LoadLocation(scanZone); err != nil {
 		return fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
+	}
+
+	if cmd == "rehearse-release" {
+		if len(args) != 1 {
+			return fail("config", "usage: server rehearse-release <manifest>")
+		}
+		return runRehearseRelease(ctx, root, environment, role, args[0])
 	}
 
 	if cmd == "migrate" {
@@ -271,15 +278,18 @@ func run(ctx context.Context, cmd string) error {
 }
 
 func main() {
-	if len(os.Args) != 2 || (os.Args[1] != "migrate" && os.Args[1] != "register-worker" && os.Args[1] != "serve") {
-		fmt.Fprintln(os.Stderr, "usage: server <migrate|register-worker|serve>")
+	args := os.Args[1:]
+	valid := len(args) == 1 && (args[0] == "migrate" || args[0] == "register-worker" || args[0] == "serve") ||
+		len(args) == 2 && args[0] == "rehearse-release"
+	if !valid {
+		fmt.Fprintln(os.Stderr, "usage: server <migrate|register-worker|serve> | server rehearse-release <manifest>")
 		os.Exit(2)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	if err := run(ctx, os.Args[1]); err != nil {
+	if err := run(ctx, args[0], args[1:]...); err != nil {
 		var fatal *fatalError
 		if errors.As(err, &fatal) {
 			fmt.Fprintf(os.Stderr, "server: %s: %s\n", fatal.category, fatal.message)

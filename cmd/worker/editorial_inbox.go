@@ -76,25 +76,28 @@ func validateManagedPDFSignature(abs string) error {
 }
 
 type managedEditorialConfig struct {
-	VaultDir   string                     `json:"vaultDir"`
-	ModelsPath string                     `json:"modelsPath"`
-	Campaigns  []managedEditorialCampaign `json:"campaigns"`
+	VaultDir    string                     `json:"vaultDir"`
+	ModelsPath  string                     `json:"modelsPath"`
+	SharedRoots []string                   `json:"sharedRoots,omitempty"`
+	Campaigns   []managedEditorialCampaign `json:"campaigns"`
 }
 
 type managedEditorialCampaign struct {
-	CampaignID string                           `json:"campaignId"`
-	Folder     string                           `json:"folder"`
-	InboxDir   string                           `json:"inboxDir"`
-	Drive      *managedDriveConfig              `json:"drive,omitempty"`
-	Library    []chronicler.LedgerLibrarySource `json:"library,omitempty"`
+	CampaignID  string                           `json:"campaignId"`
+	Folder      string                           `json:"folder"`
+	InboxDir    string                           `json:"inboxDir"`
+	Drive       *managedDriveConfig              `json:"drive,omitempty"`
+	SharedRoots []string                         `json:"sharedRoots,omitempty"`
+	Library     []chronicler.LedgerLibrarySource `json:"library,omitempty"`
 }
 
 type managedEditorialBinding struct {
-	CampaignID string
-	Folder     string
-	InboxDir   string
-	Drive      *managedDriveConfig
-	Library    []chronicler.LedgerLibrarySource
+	CampaignID  string
+	Folder      string
+	InboxDir    string
+	Drive       *managedDriveConfig
+	SharedRoots []string
+	Library     []chronicler.LedgerLibrarySource
 }
 
 type managedEditorialSetup struct {
@@ -158,6 +161,35 @@ func resolveManagedLibraryPath(rootPath, vault, raw string, config bool) (string
 		return "", err
 	}
 	return abs, nil
+}
+
+func managedLibraryScope(vault, folder string, shared []string) chronicler.M4SourceScope {
+	return chronicler.M4SourceScope{
+		VaultRoot:   vault,
+		Campaign:    filepath.ToSlash(filepath.Join("RPG", "Campaigns", folder)),
+		SharedRoots: append([]string(nil), shared...),
+	}
+}
+
+func resolveManagedLibrarySourceReference(vault string, scope chronicler.M4SourceScope, raw string) (string, *chronicler.M4SourcePin, error) {
+	ref := chronicler.M4SourceReference{Raw: raw, Destination: raw, Kind: "bare", Line: 1}
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "[[") || strings.HasPrefix(trimmed, "[") {
+		refs, err := chronicler.M4ExtractSourceReferences([]byte(raw))
+		if err != nil || len(refs) != 1 {
+			return "", nil, errors.New("library source reference invalid")
+		}
+		ref = refs[0]
+	}
+	pin, err := chronicler.M4ResolveSource(scope, ref)
+	if err != nil {
+		return "", nil, err
+	}
+	abs := filepath.Join(vault, filepath.FromSlash(pin.Path))
+	if !managedLibraryPathInVault(vault, abs) {
+		return "", nil, errors.New("library path outside vault")
+	}
+	return abs, &pin, nil
 }
 
 func managedLibraryNumber(name, role string) (int, bool) {
@@ -245,7 +277,7 @@ func validateManagedLibraryFile(rootPath, abs string) error {
 	return nil
 }
 
-func checkManagedLibrarySources(rootPath, vault string, entries []chronicler.LedgerLibrarySource, resolve bool) ([]chronicler.LedgerLibrarySource, error) {
+func checkManagedLibrarySources(rootPath, vault string, scope chronicler.M4SourceScope, entries []chronicler.LedgerLibrarySource, resolve bool) ([]chronicler.LedgerLibrarySource, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -256,7 +288,22 @@ func checkManagedLibrarySources(rootPath, vault string, entries []chronicler.Led
 	seen := make(map[string]bool, len(entries))
 	var total, pdfTotal int64
 	for _, entry := range entries {
+		if resolve {
+			entry.Pin = nil
+		}
+		if !resolve && entry.Pin != nil {
+			if err := chronicler.M4VerifySourcePinTarget(scope, *entry.Pin); err != nil {
+				return nil, errors.New("library source pin mismatch")
+			}
+		}
 		path, err := resolveManagedLibraryPath(rootPath, vault, entry.Path, resolve)
+		if resolve && err != nil && !filepath.IsAbs(entry.Path) {
+			var pin *chronicler.M4SourcePin
+			path, pin, err = resolveManagedLibrarySourceReference(vault, scope, entry.Path)
+			if err == nil {
+				entry.Pin = pin
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -433,7 +480,10 @@ func (w *worker) loadManagedEditorialSetup() (*managedEditorialSetup, error) {
 		if inbox == "" && drive == nil {
 			return nil, fail("config", "editorial managed configuration rejected")
 		}
-		library, err := checkManagedLibrarySources(rootPath, vault, campaign.Library, true)
+		shared := append([]string(nil), cfg.SharedRoots...)
+		shared = append(shared, campaign.SharedRoots...)
+		library, err := checkManagedLibrarySources(rootPath, vault,
+			managedLibraryScope(vault, campaign.Folder, shared), campaign.Library, true)
 		if err != nil {
 			return nil, fail("config", "editorial managed configuration rejected")
 		}
@@ -441,11 +491,12 @@ func (w *worker) loadManagedEditorialSetup() (*managedEditorialSetup, error) {
 			return nil, fail("config", "editorial managed configuration rejected")
 		}
 		bindings[campaign.CampaignID] = managedEditorialBinding{
-			CampaignID: campaign.CampaignID,
-			Folder:     campaign.Folder,
-			InboxDir:   inbox,
-			Drive:      drive,
-			Library:    library,
+			CampaignID:  campaign.CampaignID,
+			Folder:      campaign.Folder,
+			InboxDir:    inbox,
+			Drive:       drive,
+			SharedRoots: shared,
+			Library:     library,
 		}
 	}
 	if err := managedInboxInputsOutsideState(rootPath, vault, models, bindings); err != nil {
@@ -1111,7 +1162,8 @@ func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedE
 	var library []chronicler.LedgerLibrarySource
 	if !claim.Resume {
 		var err error
-		library, err = checkManagedLibrarySources(rootPath, cfg.VaultDir, binding.Library, false)
+		library, err = checkManagedLibrarySources(rootPath, cfg.VaultDir,
+			managedLibraryScope(cfg.VaultDir, binding.Folder, binding.SharedRoots), binding.Library, false)
 		if err != nil {
 			return nil, stateUnavailable
 		}
@@ -1193,6 +1245,7 @@ func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedE
 		Mapping:       mapping,
 		ModelEndpoint: cfg.ModelEndpoint,
 		CredentialEnv: cfg.CredentialEnv,
+		SharedRoots:   binding.SharedRoots,
 		Library:       library,
 	}, nil
 }

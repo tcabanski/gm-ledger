@@ -60,6 +60,7 @@ type editorialModelSetup struct {
 	Mapping       map[string]string
 	ModelEndpoint string
 	CredentialEnv string
+	SharedRoots   []string
 	Library       []chronicler.LedgerLibrarySource
 }
 
@@ -342,7 +343,8 @@ func buildModelEditorialSpec(rootPath string, setup *editorialModelSetup, claim 
 			return chronicler.Spec{}, err
 		}
 		var err error
-		if library, err = checkManagedLibrarySources(rootPath, setup.VaultDir, setup.Library, false); err != nil {
+		if library, err = checkManagedLibrarySources(rootPath, setup.VaultDir,
+			managedLibraryScope(setup.VaultDir, setup.Folder, setup.SharedRoots), setup.Library, false); err != nil {
 			return chronicler.Spec{}, err
 		}
 	}

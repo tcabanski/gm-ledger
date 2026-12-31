@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const m4TestEnvironment = "rehearsal-test"
@@ -976,4 +980,155 @@ func TestM4FailureRecoveryAfterDurableIntent(t *testing.T) {
 			t.Fatal("journal lost exact prior aggregate bytes")
 		}
 	})
+}
+
+func TestM4ReleaseENOSPCRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		third bool
+	}{
+		{"retry resumes after space returned", false},
+		{"third bytes preserved while held", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, campaign := m4TestSetup(t, true)
+			plan, err := M4PrepareRehearsal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aggregateIndex := -1
+			for i, f := range plan.Files {
+				if f.Kind == "aggregate" {
+					aggregateIndex = i
+				}
+			}
+			if aggregateIndex < 0 {
+				t.Fatal("plan missing aggregate")
+			}
+			aggregatePath := filepath.Join(campaign, "Session Notes.md")
+			prior := m4TestRead(t, aggregatePath)
+			injected := 0
+			m4WriteFileHook = func() error {
+				if injected == 0 {
+					injected++
+					return syscall.ENOSPC
+				}
+				return nil
+			}
+			t.Cleanup(func() { m4WriteFileHook = nil })
+			receipt, err := M4RecoverRehearsal(req)
+			if !errors.Is(err, syscall.ENOSPC) || receipt.Verified || len(receipt.Files) != 0 {
+				t.Fatalf("receipt=%+v err=%v", receipt, err)
+			}
+			if injected != 1 {
+				t.Fatalf("injected writes=%d, want 1", injected)
+			}
+			if got := m4TestRead(t, aggregatePath); !bytes.Equal(got, prior) {
+				t.Fatalf("ENOSPC changed prior bytes: %q", got)
+			}
+			journal, exists, err := m4LoadJournal(req.StateDir, req.RunID)
+			if err != nil || !exists || journal == nil || journal.Started || journal.Done || journal.Held != "" {
+				t.Fatalf("journal=%+v exists=%v err=%v", journal, exists, err)
+			}
+			if !bytes.Equal(journal.Plan.Files[aggregateIndex].Base, prior) {
+				t.Fatal("journal lost exact prior aggregate bytes")
+			}
+			m4WriteFileHook = nil
+			if tc.third {
+				third := []byte("# Synced Edit\n\nKeep third bytes.\n")
+				tmp := aggregatePath + ".sync"
+				m4TestFile(t, tmp, third, 0o644)
+				if err := os.Rename(tmp, aggregatePath); err != nil {
+					t.Fatal(err)
+				}
+				receipt, err := M4RecoverRehearsal(req)
+				if receipt.Verified || !errors.Is(err, ErrReleaseConflict) || !errors.Is(err, ErrM4ReleaseHeld) {
+					t.Fatalf("receipt=%+v err=%v", receipt, err)
+				}
+				if got := m4TestRead(t, aggregatePath); !bytes.Equal(got, third) {
+					t.Fatalf("third bytes changed: %q", got)
+				}
+				return
+			}
+			receipt, err = M4RecoverRehearsal(req)
+			m4TestAssertRecovered(t, req, plan, receipt, err)
+			got := m4TestRead(t, aggregatePath)
+			if !bytes.HasPrefix(got, prior) || bytes.Count(got, []byte("# #42: The Crossing")) != 1 {
+				t.Fatalf("retry aggregate not appended exactly once: %q", got)
+			}
+		})
+	}
+}
+
+func TestM4ReleaseRealENOSPC(t *testing.T) {
+	if os.Getenv("LEDGER_M4_ENOSPC_TEST") != "1" {
+		t.Skip("set LEDGER_M4_ENOSPC_TEST=1 inside an isolated small tmpfs")
+	}
+	tmp := t.TempDir()
+	var st unix.Statfs_t
+	if err := unix.Statfs(tmp, &st); err != nil {
+		t.Fatalf("statfs %s: %v", tmp, err)
+	}
+	if st.Type != unix.TMPFS_MAGIC || st.Bsize <= 0 {
+		t.Fatalf("refusing real ENOSPC fill: %s is not a Linux tmpfs (type=%#x)", tmp, st.Type)
+	}
+	const minFree, maxFree = 1 << 20, 16 << 20
+	free := uint64(st.Bavail) * uint64(st.Bsize)
+	total := uint64(st.Blocks) * uint64(st.Bsize)
+	if free < minFree || free > maxFree || total > maxFree {
+		t.Fatalf("refusing real ENOSPC fill: %s free=%d total=%d, need fresh tmpfs with 1-16 MiB", tmp, free, total)
+	}
+
+	req, campaign := m4TestSetup(t, true)
+	plan, err := M4PrepareRehearsal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorFiles := m4TestVaultFiles(t, req.VaultRoot)
+	aggregatePath := filepath.Join(campaign, "Session Notes.md")
+	prior := m4TestRead(t, aggregatePath)
+
+	filler, err := os.CreateTemp(t.TempDir(), "m4-enospc-fill-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillerPath := filler.Name()
+	t.Cleanup(func() {
+		_ = filler.Close()
+		_ = os.Remove(fillerPath)
+	})
+	chunk := make([]byte, 64<<10)
+	for {
+		_, err := filler.Write(chunk)
+		if errors.Is(err, syscall.ENOSPC) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("owned filler write before ENOSPC: %v", err)
+		}
+	}
+
+	receipt, err := M4RecoverRehearsal(req)
+	if !errors.Is(err, syscall.ENOSPC) || receipt.Verified || len(receipt.Files) != 0 {
+		t.Fatalf("real ENOSPC release receipt=%+v err=%v", receipt, err)
+	}
+	if !maps.EqualFunc(priorFiles, m4TestVaultFiles(t, req.VaultRoot), bytes.Equal) {
+		t.Fatal("failed real ENOSPC release changed vault bytes")
+	}
+	if got := m4TestRead(t, aggregatePath); !bytes.Equal(got, prior) {
+		t.Fatalf("readback changed prior bytes: %q", got)
+	}
+
+	if err := filler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(fillerPath); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err = M4RecoverRehearsal(req)
+	m4TestAssertRecovered(t, req, plan, receipt, err)
+	got := m4TestRead(t, aggregatePath)
+	if !bytes.HasPrefix(got, prior) || bytes.Count(got, []byte("# #42: The Crossing")) != 1 {
+		t.Fatalf("recovered aggregate not appended exactly once: %q", got)
+	}
 }

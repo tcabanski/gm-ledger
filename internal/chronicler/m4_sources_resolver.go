@@ -433,6 +433,12 @@ func M4VerifySourcePin(scope M4SourceScope, pin M4SourcePin) error {
 	if revision := currentLibraryReaderRevision(); pin.ReaderRevision != revision {
 		return fmt.Errorf("%w: got %q want %q", ErrM4SourceReaderVersion, pin.ReaderRevision, revision)
 	}
+	return M4VerifySourcePinTarget(scope, pin)
+}
+
+// M4VerifySourcePinTarget rechecks grant, path identity and digest without
+// rejecting an older reader revision so unchanged bytes can be reindexed.
+func M4VerifySourcePinTarget(scope M4SourceScope, pin M4SourcePin) error {
 	r, err := m4OpenSourceResolver(scope)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrM4SourceChanged, err)

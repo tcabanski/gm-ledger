@@ -381,6 +381,113 @@ func TestManagedLibraryConfigRejectsUnsafeSources(t *testing.T) {
 	}
 }
 
+func TestM4ManagedLibrarySourcesResolutionAndPin(t *testing.T) {
+	setup := func(t *testing.T) (*worker, string, string, *managedEditorialConfig, string) {
+		t.Helper()
+		w, dir, vault, _, _ := setupManagedConfigFixture(t)
+		campaign := filepath.Join(vault, "RPG", "Campaigns", "Fixture")
+		shared := filepath.Join(vault, "RPG", "Shared")
+		if err := os.MkdirAll(campaign, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pdf := []byte("%PDF-1.4\nsynthetic shared-only book\n%%EOF\n")
+		for name, body := range map[string][]byte{
+			"Shared Only.pdf": pdf,
+			"Extra Link.pdf":  []byte("%PDF-1.4\nextra link must not auto-import\n%%EOF\n"),
+		} {
+			if err := os.WriteFile(filepath.Join(shared, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		note := []byte("- [[Shared Only.pdf|Shared Book]]\n- [[Extra Link.pdf]]\n")
+		if err := os.WriteFile(filepath.Join(campaign, "Sources.md"), note, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := managedTestConfig()
+		cfg.Campaigns[0].SharedRoots = []string{"RPG/Shared"}
+		cfg.Campaigns[0].Library = []chronicler.LedgerLibrarySource{{
+			Path: "[[Shared Only.pdf|Shared Book]]", Role: "reference", Scope: "current",
+		}}
+		return w, dir, vault, &cfg, filepath.Join(shared, "Shared Only.pdf")
+	}
+	write := func(t *testing.T, dir string, cfg *managedEditorialConfig) {
+		t.Helper()
+		writeManagedTestConfig(t, filepath.Join(dir, managedEditorialConfigName), *cfg)
+	}
+
+	t.Run("shared-only unique PDF pinned", func(t *testing.T) {
+		w, dir, _, cfg, pdfPath := setup(t)
+		write(t, dir, cfg)
+		set, err := w.loadManagedEditorialSetup()
+		if err != nil {
+			t.Fatalf("loadManagedEditorialSetup: %v", err)
+		}
+		library := set.bindings["campaign-one"].Library
+		if len(library) != 1 || library[0].Path != pdfPath || library[0].Pin == nil {
+			t.Fatalf("library = %+v", library)
+		}
+		pin := library[0].Pin
+		data, err := os.ReadFile(pdfPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		if pin.Path != "RPG/Shared/Shared Only.pdf" || pin.Root != "RPG/Shared" ||
+			pin.Digest != hex.EncodeToString(sum[:]) || pin.Size != int64(len(data)) ||
+			pin.ReaderRevision != chronicler.M4SourceReaderRevision {
+			t.Fatalf("pin = %+v", pin)
+		}
+	})
+
+	t.Run("ambiguous shared and campaign name rejected", func(t *testing.T) {
+		w, dir, vault, cfg, _ := setup(t)
+		write(t, dir, cfg)
+		campaign := filepath.Join(vault, "RPG", "Campaigns", "Fixture")
+		if err := os.WriteFile(filepath.Join(campaign, "Shared Only.pdf"), []byte("%PDF-1.4\ncampaign duplicate\n%%EOF\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.loadManagedEditorialSetup(); err == nil {
+			t.Fatal("ambiguous Sources reference accepted")
+		}
+	})
+
+	t.Run("escaping reference rejected", func(t *testing.T) {
+		w, dir, _, cfg, _ := setup(t)
+		cfg.Campaigns[0].Library[0].Path = "../Shared/Shared Only.pdf"
+		write(t, dir, cfg)
+		if _, err := w.loadManagedEditorialSetup(); err == nil {
+			t.Fatal("escaping library reference accepted")
+		}
+	})
+
+	t.Run("mismatched pin or substitution rejected", func(t *testing.T) {
+		w, dir, vault, cfg, pdfPath := setup(t)
+		write(t, dir, cfg)
+		set, err := w.loadManagedEditorialSetup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding := set.bindings["campaign-one"]
+		scope := managedLibraryScope(vault, binding.Folder, binding.SharedRoots)
+		mismatched := append([]chronicler.LedgerLibrarySource(nil), binding.Library...)
+		pin := *mismatched[0].Pin
+		pin.Digest = strings.Repeat("0", 64)
+		mismatched[0].Pin = &pin
+		if _, err := checkManagedLibrarySources(dir, vault, scope, mismatched, false); err == nil {
+			t.Fatal("mismatched pin accepted")
+		}
+		if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\nsubstituted bytes\n%%EOF\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkManagedLibrarySources(dir, vault, scope, binding.Library, false); err == nil {
+			t.Fatal("substituted library source accepted")
+		}
+	})
+}
+
 func managedTestZip(t *testing.T, recordingID, guildID, channelID string, start time.Time, gmLine string) []byte {
 	t.Helper()
 	srt := "1\n00:10:00,000 --> 00:10:10,000\nGM: " + gmLine +
