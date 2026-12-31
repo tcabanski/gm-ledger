@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Command scheduler-import is a bounded, read-only dry-run importer for a
-// synthetic Scheduler export copy. It never connects to a database, never writes
-// outside stdout on success, and never turns historical sends into live work.
+// Command scheduler-import imports a synthetic Scheduler export copy. It
+// defaults to a bounded, read-only dry-run report that never connects to a
+// database and writes only to stdout. Opt-in --apply-rehearsal imports into a
+// fresh synthetic PostgreSQL target; it never writes to the source, never turns
+// historical sends into live work, and is not a real-data copy converter.
 //
 // Canonical input envelope:
 //
@@ -66,7 +68,7 @@ var (
 )
 
 var contractLimits = []string{
-	"dry-run only: no database connection, no writes to the source or target, no actual import",
+	"dry-run path: no database connection, no writes to the source or target, no actual import",
 	"single synthetic export JSON copy; no live data, credentials, secrets or private worker state",
 	"maximum input size is 4 MiB; duplicate JSON keys, invalid UTF-8 and trailing input are rejected",
 	"unknown schemas, fields, settings and drift are rejected rather than ignored",
@@ -86,8 +88,11 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		path = args[0]
 	case len(args) == 2 && (args[0] == "--dry-run" || args[0] == "-dry-run") && !strings.HasPrefix(args[1], "-"):
 		path = args[1]
+	case len(args) == 3 && args[0] == "--apply-rehearsal":
+		return runApplyRehearsal(args[1], args[2], getenv, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, "usage: scheduler-import [--dry-run] <synthetic-export.json>")
+		fmt.Fprintln(stderr, "       scheduler-import --apply-rehearsal <absolute-copy.json> <canonical-digest>")
 		return 2
 	}
 	data, err := readInput(path)

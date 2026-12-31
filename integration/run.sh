@@ -243,7 +243,7 @@ run_db_check() {
     chmod 0600 "$sandbox/.gm-ledger-synthetic"
     local log="$scratch/logs/${dir}-test.log" rc=0
     (
-        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST
+        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST
         export LEDGER_SANDBOX="$sandbox" LEDGER_ENV="$environment" LEDGER_DB_USER="$db_user"
         export "$opt_in=1"
         go test "$package" -run "^${test_name}$" -count=1 -v
@@ -355,11 +355,12 @@ scratch_owned=1
 chmod 0700 "$scratch"
 mkdir -p "$scratch/logs"
 if [ "$mode" = db-check ]; then
-    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST
+    unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST
     run_db_check s synthetic-editorial-scan-test LEDGER_EDITORIAL_SCAN_TEST TestManagedEditorialScanScheduleIntegration
     run_db_check n synthetic-notify-test LEDGER_NOTIFY_TEST TestSchedulerNotifyIntegration
     run_db_check m synthetic-m4-next-test LEDGER_M4_NEXT_TEST TestM4NextContentIntegration
     run_db_check r synthetic-m4-rehearsal-test LEDGER_M4_REHEARSAL_TEST TestM4ReleaseOperatorRehearsalIntegration ./cmd/server
+    run_db_check i synthetic-importer LEDGER_IMPORT_REHEARSAL_TEST TestApplyRehearsalIntegration ./cmd/scheduler-import
 
     m4_sock="$scratch/m/pgsock"
     dump="$scratch/m4-next.dump"
@@ -397,6 +398,56 @@ order by c.campaign_id, c.number"
     [ "$original_after" = "$original_before" ] ||
         fatal "restore proof modified original database query result"
     echo "ok: restored target matches original exact query; original unchanged"
+
+    import_sock="$scratch/i/pgsock"
+    import_query='select jsonb_build_array(
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.id), jsonb_build_array())
+            from (select id, owner_id, name, revision, worker_id, folder_id, gm_id, status, system, short_name, description, start_number, status_at, settings from public.campaign) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.campaign_id, t.id), jsonb_build_array())
+            from (select campaign_id, id, character, discord_id, discord_name, real_name, is_gm, companions, retired_at from public.cast_member) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.campaign_id, t.effective_date), jsonb_build_array())
+            from (select campaign_id, effective_date, first_date, local_time, timezone, honors_dst, duration_minutes, pattern, monthly_ordinal from public.recurrence_rule) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.campaign_id, t.start_at, t.date, t.id), jsonb_build_array())
+            from (select campaign_id, id, number, date, start_at, duration_minutes, time_override, duration_override_minutes, timezone, skipped, cancelled, extra, session_zero, m1_manual from public.slot) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.campaign_id, t.number), jsonb_build_array())
+            from (select campaign_id, number, title, teaser, title_manual, teaser_manual from public.content) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.campaign_id, t.slot_id, t.cast_member_id), jsonb_build_array())
+            from (select campaign_id, slot_id, cast_member_id, status, shared_reason, private_reason, reason_author_id, reason_shared, notes, updated_by, updated_at from public.attendance) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.singleton), jsonb_build_array())
+            from (select singleton, environment, source_schema_version, source_version, source_pin, converter_version, canonical_digest, target_fingerprint, exclusions_fingerprint, created_at from ledger_import.import_manifest) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.id), jsonb_build_array()) from (select * from public.account) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.account_id), jsonb_build_array()) from (select * from public.operator_grant) t),
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.singleton), jsonb_build_array()) from (select * from public.gm_ledger_meta) t)
+    )::text'
+    import_original_before=$(PGTZ=UTC psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$import_sock" -p 5432 -U "$db_user" -d "$db_name" -c "$import_query") ||
+        fatal "import exact query failed on original database"
+    [ -n "$import_original_before" ] || fatal "import exact query returned no rows from original database"
+    import_dump="$scratch/import.dump"
+    if ! pg_dump --no-password -h "$import_sock" -p 5432 -U "$db_user" -d "$db_name" -Fc -f "$import_dump" \
+        >"$scratch/logs/import-pg-dump.log" 2>&1; then
+        cat "$scratch/logs/import-pg-dump.log" >&2 || true
+        fatal "import pg_dump failed"
+    fi
+    echo "ok: pg_dump produced disposable scheduler import database dump"
+
+    import_restore_root="$scratch/import-restore"
+    init_socket_pg "$import_restore_root" "import-restore-"
+    import_restore_sock="$import_restore_root/pgsock"
+    if ! pg_restore --no-password --exit-on-error -h "$import_restore_sock" -p 5432 -U "$db_user" -d "$db_name" "$import_dump" \
+        >"$scratch/logs/import-pg-restore.log" 2>&1; then
+        cat "$scratch/logs/import-pg-restore.log" >&2 || true
+        fatal "import pg_restore into fresh target failed"
+    fi
+    echo "ok: pg_restore loaded scheduler import dump into fresh socket-only target"
+    import_restored=$(PGTZ=UTC psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$import_restore_sock" -p 5432 -U "$db_user" -d "$db_name" -c "$import_query") ||
+        fatal "import exact query failed on restored target database"
+    [ "$import_restored" = "$import_original_before" ] ||
+        fatal "restored target complete public/import rows mismatch"
+    import_original_after=$(PGTZ=UTC psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$import_sock" -p 5432 -U "$db_user" -d "$db_name" -c "$import_query") ||
+        fatal "import exact query failed on original database after restore proof"
+    [ "$import_original_after" = "$import_original_before" ] ||
+        fatal "import restore proof modified original database query result"
+    echo "ok: restored import target matches original complete public/import rows; original unchanged"
 
     rollback_baseline=${LEDGER_SCHEMA_BASELINE_BIN:-}
     if [ -z "$rollback_baseline" ]; then

@@ -920,6 +920,57 @@ async function main() {
   await mainPage.locator('.inspection-job').getByText('Queued', { exact: true }).waitFor();
   pass('browser offline queue created inspection job');
 
+  // M5.3 synthetic home outage: independent schedule-only campaign and slot while worker is offline.
+  const outageCampaignResp = await ctxReq(opCtx, '/api/scheduler/campaigns', {
+    method: 'POST',
+    headers: { Origin: cfg.origin, 'X-CSRF-Token': csrf },
+    body: {
+      name: 'M5.3 Synthetic Home Outage',
+      shortName: 'M5.3 Home Outage',
+      system: 'Synthetic',
+      description: 'Synthetic M5.3 schedule-only home-outage campaign',
+      gmId: 'fixture-operator',
+    },
+  });
+  assert(
+    outageCampaignResp.status === 201,
+    `M5.3 schedule campaign status=${outageCampaignResp.status} ${outageCampaignResp.text}`,
+  );
+  const outageCampaign = outageCampaignResp.body;
+  assert(
+    outageCampaign.status === 'setup' &&
+      outageCampaign.revision === 1 &&
+      outageCampaign.gmId === 'fixture-operator' &&
+      typeof outageCampaign.id === 'string' &&
+      outageCampaign.id.length > 0 &&
+      !Object.hasOwn(outageCampaign, 'workerId') &&
+      !Object.hasOwn(outageCampaign, 'folderId'),
+    `M5.3 independent schedule campaign mismatch: ${outageCampaignResp.text}`,
+  );
+  const outageDate = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const outageStart = `${outageDate}T19:30:00Z`;
+  const outageTitle = 'M5.3 Home Outage Slot';
+  const outageSlotResp = await ctxReq(opCtx, `/api/scheduler/campaigns/${outageCampaign.id}/slots`, {
+    method: 'POST',
+    headers: { Origin: cfg.origin, 'X-CSRF-Token': csrf, 'If-Match': '"1"' },
+    body: { date: outageDate, start: outageStart, duration: 120, title: outageTitle },
+  });
+  assert(
+    outageSlotResp.status === 201,
+    `M5.3 schedule slot status=${outageSlotResp.status} ${outageSlotResp.text}`,
+  );
+  const outageSlot = outageSlotResp.body;
+  assert(
+    typeof outageSlot.id === 'string' &&
+      outageSlot.id.length > 0 &&
+      outageSlot.date === outageDate &&
+      outageSlot.start === outageStart &&
+      outageSlot.number === 1 &&
+      outageSlot.title === outageTitle &&
+      outageSlot.revision === 2,
+    `M5.3 saved schedule slot mismatch: ${outageSlotResp.text}`,
+  );
+
   // Relaunch the same server binary; session, campaign values and queued job survive.
   await stopProcess(server);
   server = await startServer();
@@ -959,6 +1010,20 @@ async function main() {
   );
   await reopened.locator('.inspection-job').getByText('Queued', { exact: true }).waitFor({ timeout: 10000 });
   pass('server binary relaunch kept session, values and queued job');
+
+  const outageSlotsAfterRestart = await ctxReq(opCtx, `/api/scheduler/campaigns/${outageCampaign.id}/slots`);
+  assert(
+    outageSlotsAfterRestart.status === 200 && Array.isArray(outageSlotsAfterRestart.body),
+    `M5.3 schedule slots after restart status=${outageSlotsAfterRestart.status} ${outageSlotsAfterRestart.text}`,
+  );
+  const persistedOutageSlot = outageSlotsAfterRestart.body.find((slot) => slot.id === outageSlot.id);
+  assert(
+    persistedOutageSlot?.date === outageDate &&
+      persistedOutageSlot?.number === 1 &&
+      persistedOutageSlot?.title === outageTitle,
+    `M5.3 stored schedule slot lost after restart: ${outageSlotsAfterRestart.text}`,
+  );
+  pass('M5.3 schedule-only campaign slot date/number/title survived offline server restart');
 
   // Concurrent claim probes with fixed request IDs.
   const idA = 'a'.repeat(64);
@@ -1203,10 +1268,10 @@ async function main() {
       (select result->>'castCount' from job)
   `);
   assert(
-    dbRow === '1|2|1:1,2:1|1|1|2|succeeded|2|true|true|true|2',
+    dbRow === '1|2|1:1,2:1|1|2|3|succeeded|2|true|true|true|2',
     `database readback mismatch: ${dbRow}`,
   );
-  pass('DB count/readback: 1 job, 2 events (1 per attempt, 1 visible), 2 cast, verified result');
+  pass('DB count/readback: 1 job, 2 events (1 per attempt, 1 visible), 3 cast, verified result');
 
   await stopProcess(worker);
   worker = null;
