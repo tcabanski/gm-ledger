@@ -194,7 +194,7 @@ export function EditorialIntake({
   const [castLoaded, setCastLoaded] = useState(false);
   const [castError, setCastError] = useState('');
   const [castReloadToken, setCastReloadToken] = useState(0);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedIndex, setSelectedIndex] = useState(null);
   const [mapping, setMapping] = useState({});
   const [confirmed, setConfirmed] = useState(false);
 
@@ -209,7 +209,7 @@ export function EditorialIntake({
 
   const applyView = useCallback((next, focus) => {
     setView(next);
-    setSelectedIndex(0);
+    setSelectedIndex(null);
     setMapping({});
     setConfirmed(false);
     if (focus) focusReady.current = true;
@@ -236,7 +236,7 @@ export function EditorialIntake({
     setRefreshError('');
     setFinding(false);
     setView(null);
-    setSelectedIndex(0);
+    setSelectedIndex(null);
     setMapping({});
     setConfirmed(false);
 
@@ -389,20 +389,25 @@ export function EditorialIntake({
   }, [hasCandidates, viewKey, castPath, castReloadToken, resetToken, onUnauthorized]);
 
   const candidates = view?.status === 'ready' ? view.candidates : [];
-  const selectedCandidate = candidates[selectedIndex] || candidates[0] || null;
+  const chosenIndex =
+    selectedIndex !== null && candidates[selectedIndex]
+      ? selectedIndex
+      : candidates.length === 1
+        ? 0
+        : null;
+  const selectedCandidate = chosenIndex !== null ? candidates[chosenIndex] : null;
+  const needsChoice = candidates.length > 1 && chosenIndex === null;
 
   useEffect(() => {
-    if (!view || view.status !== 'ready' || view.candidates.length === 0) {
-      setSelectedIndex(0);
-      setMapping({});
-      setConfirmed(false);
-      return;
-    }
-    const first = view.candidates[0];
-    setSelectedIndex(0);
+    setSelectedIndex(null);
+  }, [viewKey, resetToken]);
+
+  useEffect(() => {
+    const next =
+      view?.status === 'ready' && chosenIndex !== null ? view.candidates[chosenIndex] : null;
+    setMapping(next ? initialMapping(next, cast) : {});
     setConfirmed(false);
-    setMapping(initialMapping(first, cast));
-  }, [viewKey, resetToken, cast]);
+  }, [viewKey, resetToken, cast, selectedIndex]);
 
   const activeIds = new Set(cast.map((member) => member.id));
   const speakers = selectedCandidate?.speakers || [];
@@ -581,9 +586,12 @@ export function EditorialIntake({
             </>
           )}
 
-          {view?.status === 'ready' && view.candidates.length > 0 && selectedCandidate && (
+          {view?.status === 'ready' && view.candidates.length > 0 && (
             <>
-              <fieldset className="schedule-choice-group">
+              <fieldset
+                className="schedule-choice-group"
+                aria-describedby={needsChoice ? `${idPrefix}-recording-prompt` : undefined}
+              >
                 <legend>Choose recording</legend>
                 {view.candidates.map((candidate, index) => (
                   <label key={candidate.digest} className="schedule-choice">
@@ -591,7 +599,7 @@ export function EditorialIntake({
                       type="radio"
                       name={`${idPrefix}-recording`}
                       value={index}
-                      checked={selectedIndex === index}
+                      checked={chosenIndex === index}
                       onChange={() => chooseCandidate(index)}
                     />
                     <span>
@@ -599,8 +607,25 @@ export function EditorialIntake({
                     </span>
                   </label>
                 ))}
+                {needsChoice && (
+                  <p id={`${idPrefix}-recording-prompt`} className="hint">
+                    Choose the matching recording before matching speakers. If you cannot tell which
+                    digest belongs to the intended .zip, leave only the approved .zip in the
+                    worker's configured recording source (inbox or Drive), then choose Find
+                    recordings to run a fresh search.
+                  </p>
+                )}
               </fieldset>
+              {view.candidates.length > 1 && (
+                <button type="button" onClick={findRecordings} disabled={finding}>
+                  {finding ? 'Finding recordings…' : 'Find recordings'}
+                </button>
+              )}
+            </>
+          )}
 
+          {selectedCandidate && (
+            <>
               {!castLoaded && !castError && (
                 <p role="status" className="hint">
                   Loading current cast…

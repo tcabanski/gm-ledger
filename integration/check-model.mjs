@@ -13,6 +13,12 @@ const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 const deepEqual = (actual, expected, message) => { try { deepStrictEqual(actual, expected); } catch { throw new Error(message); } };
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const pass = (label) => console.log(`ok: ${label}`);
+const reviewDir = process.env.LEDGER_TEST_REVIEW_DIR;
+const screenshot = async (target, name) => {
+  if (!reviewDir) return;
+  fs.mkdirSync(reviewDir, { recursive: true });
+  await target.screenshot({ path: path.join(reviewDir, name), fullPage: true });
+};
 const fatal = (message) => Object.assign(new Error(message), { fatal: true });
 const tc = JSON.parse(fs.readFileSync(process.env.LEDGER_TEST_CASE, 'utf8'));
 const db = tc.database || {};
@@ -297,18 +303,24 @@ async function managedMain() {
   const made = spawnSync('python3', [path.join(here, 'model-fixture.py'), zipAbs], { encoding: 'utf8' });
   assert(made.status === 0, `model-fixture.py failed: ${made.stderr}`);
   const fixtureDigest = sha256(fs.readFileSync(zipAbs));
-  const repackAbs = path.join(fixtureDir, 'repacked.zip');
-  const repack = 'import copy, sys, zipfile\nsrc, dst = sys.argv[1:3]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
-  const repacked = spawnSync('python3', ['-c', repack, zipAbs, repackAbs], { encoding: 'utf8' });
-  assert(repacked.status === 0, `repack fixture failed: ${repacked.stderr}`);
+  const fixtureIdentity = sha256('rec-model-lantern-check');
+  const rewriteFixture = (name, id = 'rec-model-lantern-check', start = '2026-01-02T19:00:00Z') => {
+    const script = 'import copy, sys, zipfile\nsrc, dst, rec_id, start = sys.argv[1:5]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: " + rec_id)\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: " + start)\n            if f"Recording ID: {rec_id}" not in text or f"Start Time: {start}" not in text: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
+    const dst = path.join(fixtureDir, name);
+    const result = spawnSync('python3', ['-c', script, zipAbs, dst, id, start], { encoding: 'utf8' });
+    assert(result.status === 0, `${name} fixture rewrite failed: ${result.stderr}`);
+    return dst;
+  };
+  const repackAbs = rewriteFixture('repacked.zip');
   const repackedDigest = sha256(fs.readFileSync(repackAbs));
   assert(repackedDigest !== fixtureDigest, 'repacked fixture did not change digest');
-  const stopZipAbs = path.join(fixtureDir, 'stop.zip');
-  const stopRepack = 'import copy, sys, zipfile\nsrc, dst = sys.argv[1:3]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            old = text\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: rec-model-lantern-stop")\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: 2026-01-05T19:00:00Z")\n            if text == old: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
-  const stopRepacked = spawnSync('python3', ['-c', stopRepack, zipAbs, stopZipAbs], { encoding: 'utf8' });
-  assert(stopRepacked.status === 0, `stop fixture repack failed: ${stopRepacked.stderr}`);
+  const stopZipAbs = rewriteFixture('stop.zip', 'rec-model-lantern-stop', '2026-01-05T19:00:00Z');
   const stopZipBytes = fs.readFileSync(stopZipAbs), stopDigest = sha256(stopZipBytes), stopIdentity = sha256('rec-model-lantern-stop');
-  assert(stopDigest !== fixtureDigest && stopDigest !== repackedDigest && stopIdentity !== sha256('rec-model-lantern-check'), 'stop fixture was not distinct');
+  assert(stopDigest !== fixtureDigest && stopDigest !== repackedDigest && stopIdentity !== fixtureIdentity, 'stop fixture was not distinct');
+  const otherZipAbs = rewriteFixture('other.zip', 'rec-model-lantern-other');
+  const otherZipBytes = fs.readFileSync(otherZipAbs), otherDigest = sha256(otherZipBytes), otherIdentity = sha256('rec-model-lantern-other');
+  assert(otherDigest !== fixtureDigest && otherDigest !== repackedDigest && otherDigest !== stopDigest &&
+    otherIdentity !== fixtureIdentity && otherIdentity !== stopIdentity, 'other fixture was not distinct');
   fs.writeFileSync(path.join(cfg.sandbox, 'editorial-managed.json'), JSON.stringify({
     vaultDir: 'managed/vault',
     modelsPath: modelsRel,
@@ -430,8 +442,14 @@ async function managedMain() {
 
   const inboxZip = path.join(inboxDir, 'session.zip');
   fs.copyFileSync(zipAbs, inboxZip); fs.chmodSync(inboxZip, 0o600);
+  const inboxOther = path.join(inboxDir, 'session-two.zip');
+  fs.copyFileSync(otherZipAbs, inboxOther); fs.chmodSync(inboxOther, 0o600);
   const zipBytes = fs.readFileSync(inboxZip), zipDigest = sha256(zipBytes);
-  const immutableBefore = { vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) };
+  const otherInboxBytes = fs.readFileSync(inboxOther);
+  assert(zipDigest === fixtureDigest && sha256(otherInboxBytes) === otherDigest && !zipBytes.equals(otherInboxBytes),
+    'installed recordings changed or collided');
+  const snap = () => ({ vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) });
+  const immutableBefore = snap();
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
   const findAgain = ed.getByRole('button', { name: 'Find recordings' });
@@ -446,25 +464,37 @@ async function managedMain() {
   const scan = await waitUntil(async () => {
     if (worker.exitCode !== null) throw fatal(`worker exited: ${worker.getLog()}`);
     const r = await api(ctx, rec);
-    return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 1 ? r.body : null;
-  }, 30000, 250, 'managed rescan did not find recording');
-  const candidate = scan.candidates[0], expectedIdentity = sha256('rec-model-lantern-check');
-  assert(candidate.digest === zipDigest, `candidate digest mismatch: ${candidate.digest} != ${zipDigest}`);
-  assert(candidate.identity === expectedIdentity, `candidate identity mismatch: ${candidate.identity}`);
-  assert(candidate.speakers?.length === 2 &&
-    candidate.speakers[0].label === 'GM' && candidate.speakers[0].suggestedId === '910000000000000001' &&
-    candidate.speakers[1].label === 'Player' && candidate.speakers[1].suggestedId === '910000000000000002',
-    `candidate speakers=${JSON.stringify(candidate.speakers)}`);
+    return r.status === 200 && r.body?.status === 'ready' && r.body?.candidates?.length === 2 ? r.body : null;
+  }, 30000, 250, 'managed rescan did not find both matching recordings');
+  const candidate = scan.candidates.find((item) => item.digest === zipDigest);
+  const otherCandidate = scan.candidates.find((item) => item.digest === otherDigest);
+  assert(candidate && otherCandidate && scan.candidates.length === 2, `candidates=${JSON.stringify(scan.candidates)}`);
+  for (const [label, item, digest, identity] of [
+    ['approved', candidate, zipDigest, fixtureIdentity],
+    ['other', otherCandidate, otherDigest, otherIdentity],
+  ]) {
+    assert(item.digest === digest, `${label} candidate digest mismatch: ${item.digest} != ${digest}`);
+    assert(item.identity === identity, `${label} candidate identity mismatch: ${item.identity}`);
+    assert(item.speakers?.length === 2 &&
+      item.speakers[0].label === 'GM' && item.speakers[0].suggestedId === '910000000000000001' &&
+      item.speakers[1].label === 'Player' && item.speakers[1].suggestedId === '910000000000000002',
+      `${label} candidate speakers=${JSON.stringify(item.speakers)}`);
+  }
   const spoolPath = path.join(cfg.sandbox, 'managed-spool', `${candidate.digest}.zip`);
-  const spool = fs.lstatSync(spoolPath);
-  assert(spool.isFile() && (spool.mode & 0o777) === 0o600 && spool.nlink === 1 && spool.size === zipBytes.length, 'managed spool metadata mismatch');
-  const spoolBytes = fs.readFileSync(spoolPath);
-  assert(sha256(spoolBytes) === candidate.digest && spoolBytes.equals(zipBytes), 'managed spool bytes mismatch');
-  pass('rescan found approved ZIP and snapshotted candidate into private spool');
+  for (const [label, item, bytes] of [['approved', candidate, zipBytes], ['other', otherCandidate, otherInboxBytes]]) {
+    const current = label === 'approved' ? spoolPath : path.join(cfg.sandbox, 'managed-spool', `${item.digest}.zip`);
+    const spool = fs.lstatSync(current);
+    assert(spool.isFile() && (spool.mode & 0o777) === 0o600 && spool.nlink === 1 && spool.size === bytes.length,
+      `${label} managed spool metadata mismatch`);
+    const spoolBytes = fs.readFileSync(current);
+    assert(sha256(spoolBytes) === item.digest && spoolBytes.equals(bytes), `${label} managed spool bytes mismatch`);
+  }
+  deepEqual(snap(), immutableBefore, 'recording search changed managed vault or inbox');
+  pass('rescan found both matching approved ZIPs and snapshotted each into its own private spool');
 
+  const mapping = { GM: '910000000000000001', Player: '910000000000000002' };
   const selectionBody = JSON.stringify({
-    digest: candidate.digest, identity: candidate.identity,
-    mapping: { GM: '910000000000000001', Player: '910000000000000002' },
+    digest: candidate.digest, identity: candidate.identity, mapping,
   });
   const badCsrfScan = await api(ctx, rec, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': 'stale-csrf', 'If-Match': '"1"' } });
   assert(badCsrfScan.status === 403 && badCsrfScan.body?.error === 'forbidden', `stale CSRF scan=${badCsrfScan.status} ${JSON.stringify(badCsrfScan.body)}`);
@@ -476,26 +506,110 @@ async function managedMain() {
   assert(badRevQueue.status === 409 && badRevQueue.body?.error === 'stale_revision', `stale revision queue=${badRevQueue.status} ${JSON.stringify(badRevQueue.body)}`);
   const noModeQueue = await api(ctx, eq, { method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json' }, body: selectionBody });
   assert(noModeQueue.status === 422 && noModeQueue.body?.error === 'invalid_request', `missing mode queue=${noModeQueue.status} ${JSON.stringify(noModeQueue.body)}`);
+  const queueHeaders = { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' };
+  for (const [label, identity] of [
+    ['absent candidate identity', '0'.repeat(64)],
+    ['crossed recording digest/identity', otherCandidate.identity],
+  ]) {
+    const rejectedPair = await api(ctx, eq, {
+      method: 'POST', headers: queueHeaders,
+      body: JSON.stringify({ digest: candidate.digest, identity, mapping }),
+    });
+    assert(rejectedPair.status === 409 && rejectedPair.body?.error === 'state_unavailable',
+      `${label}=${rejectedPair.status} ${JSON.stringify(rejectedPair.body)}`);
+  }
   const stillNone = await api(ctx, eq);
   assert(stillNone.status === 200 && stillNone.body?.status === 'none', `rejected requests queued a run: ${JSON.stringify(stillNone.body)}`);
-  pass('stale CSRF/revision and missing managed mode rejected without queueing');
+  assert(psql(`select (select count(*) from editorial_run) || '|' || (select count(*) from editorial_recording)`) === '0|0',
+    'rejected recording pairs created a run or recording claim');
+  deepEqual(snap(), immutableBefore, 'rejected recording pairs changed managed vault or inbox');
+  pass('stale CSRF/revision, missing mode, absent and crossed recording pairs rejected without queueing or input changes');
 
+  let queuePostsBeforeChoice = 0;
+  const trackQueueBeforeChoice = (request) => {
+    if (request.method() === 'POST' && request.url() === `${cfg.origin}${eq}`) queuePostsBeforeChoice += 1;
+  };
+  page.on('request', trackQueueBeforeChoice);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
   await ed.getByRole('heading', { name: 'Recording search' }).waitFor({ timeout: 10000 });
+  const recordingGroup = ed.locator('.editorial-intake fieldset.schedule-choice-group');
+  await waitUntil(async () => (await recordingGroup.getByRole('radio').count()) === 2, 10000, 100,
+    'both recordings were not offered in the browser');
+  const choicesText = await recordingGroup.textContent();
+  assert(choicesText.includes(`digest ending ${candidate.digest.slice(-8)}`) &&
+    choicesText.includes(`digest ending ${otherCandidate.digest.slice(-8)}`), `recording choices=${JSON.stringify(choicesText)}`);
   const speakerSelects = ed.locator('.editorial-speakers select');
-  await waitUntil(async () => (await speakerSelects.count()) === 2, 10000, 100, 'speaker mapping did not render');
+  const queueButton = ed.getByRole('button', { name: 'Queue private recap' });
+  const confirmBox = ed.locator('.editorial-intake input[type="checkbox"]');
+  const radios = recordingGroup.getByRole('radio');
+  const choicePrompt = "Choose the matching recording before matching speakers. If you cannot tell which digest belongs to the intended .zip, leave only the approved .zip in the worker's configured recording source (inbox or Drive), then choose Find recordings to run a fresh search.";
+  assert(!(await Promise.all((await radios.all()).map((radio) => radio.isChecked()))).some(Boolean),
+    'recording preselected before explicit choice');
+  assert(await recordingGroup.getByText(choicePrompt, { exact: true }).isVisible(),
+    'explicit recording choice prompt missing');
+  const freshSearch = ed.getByRole('button', { name: 'Find recordings' });
+  assert(await freshSearch.isVisible() && await freshSearch.isEnabled(),
+    'fresh recording search control missing from multiple-choice state');
+  assert((await ed.locator('.editorial-speakers, .editorial-intake select, .editorial-intake input[type="checkbox"]').count()) === 0,
+    'speaker mapping or confirmation shown before explicit recording choice');
+  assert(await queueButton.isDisabled(), 'queue enabled before deliberate recording choice');
+  assert(queuePostsBeforeChoice === 0, `queue POST before deliberate choice: ${queuePostsBeforeChoice}`);
+  page.off('request', trackQueueBeforeChoice);
+  assert(providerCallCount() === 0, 'recording choice called model provider');
+  assert(psql('select count(*) from editorial_run') === '0', 'recording choice created a run');
+  assert(psql('select count(*) from editorial_recording') === '0', 'recording choice created a recording claim');
+  pass('both matching recordings offered without preselection, speaker mapping, confirmation, queue, run, recording claim, or model call before explicit choice');
+
+  await page.setViewportSize({ width: 320, height: 900 });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+    'managed choice viewport 320 horizontal overflow');
+  assert(await recordingGroup.getByText(choicePrompt, { exact: true }).isVisible() &&
+    await freshSearch.isVisible() && await radios.first().isVisible(),
+    'managed choice viewport 320 prompt, search control, or choices hidden');
+  await screenshot(page, 'managed-intake-choice-phone.png');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await screenshot(page, 'managed-intake-choice-desktop.png');
+
+  const chosenRadio = recordingGroup.getByRole('radio', {
+    name: new RegExp(`digest ending ${candidate.digest.slice(-8)}$`),
+  });
+  const otherRadio = recordingGroup.getByRole('radio', {
+    name: new RegExp(`digest ending ${otherCandidate.digest.slice(-8)}$`),
+  });
+  assert((await chosenRadio.count()) === 1 && (await otherRadio.count()) === 1, 'recording radios missing');
+  await page.keyboard.press('Tab');
+  await chosenRadio.focus();
+  assert(await chosenRadio.evaluate((el) => el === document.activeElement && el.matches(':focus-visible') &&
+    getComputedStyle(el).outlineStyle !== 'none' && parseFloat(getComputedStyle(el).outlineWidth) > 0),
+    'recording radio lacked visible keyboard focus');
+  await page.keyboard.press('Space');
+  assert(await chosenRadio.isChecked() && !(await otherRadio.isChecked()), 'chosen recording was not selected via keyboard');
   await page.waitForFunction((ids) => {
     const selects = [...document.querySelectorAll('.editorial-speakers select')];
     return selects.length === 2 && selects[0].value === ids[0] && selects[1].value === ids[1];
   }, ['910000000000000001', '910000000000000002'], { timeout: 10000 });
   await speakerSelects.nth(0).selectOption('910000000000000001');
   await speakerSelects.nth(1).selectOption('910000000000000002');
-  const queueButton = ed.getByRole('button', { name: 'Queue private recap' });
+  assert(await confirmBox.isEnabled(), 'confirmation disabled after explicit choice and mapping');
   assert(await queueButton.isDisabled(), 'queue enabled before confirmation');
-  const confirmBox = ed.locator('.editorial-intake input[type="checkbox"]');
   await confirmBox.check();
-  await waitUntil(() => queueButton.isEnabled(), 5000, 50, 'queue did not enable after confirmation');
+  assert(providerCallCount() === 0, 'speaker mapping called model provider before queue');
+  deepEqual(snap(), immutableBefore, 'selecting and mapping recordings changed managed vault or inbox');
+  await waitUntil(() => queueButton.isEnabled(), 5000, 50, 'queue did not enable after choose and confirm');
+  await page.setViewportSize({ width: 320, height: 900 });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+    'managed mapped intake viewport 320 horizontal overflow');
+  await screenshot(page, 'managed-intake-mapped-phone.png');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await screenshot(page, 'managed-intake-mapped-desktop.png');
+  await otherRadio.check();
+  await waitUntil(() => queueButton.isDisabled(), 5000, 50, 'switching recording did not clear confirmation');
+  assert(!(await confirmBox.isChecked()), 'switching recording kept confirmation checked');
+  await chosenRadio.check();
+  assert(await queueButton.isDisabled(), 'queue enabled without renewed confirmation');
+  await confirmBox.check();
+  await waitUntil(() => queueButton.isEnabled(), 5000, 50, 'queue did not enable after renewed confirmation');
   const [queueResp] = await Promise.all([
     page.waitForResponse((r) => r.url() === `${cfg.origin}${eq}` && r.request().method() === 'POST'),
     queueButton.click(),
@@ -505,16 +619,24 @@ async function managedMain() {
   assert(queued.status === 'queued' && queued.mode === 'model' && queued.managed === true && /^[0-9a-f]{64}$/.test(queued.id || ''),
     `managed queue=${JSON.stringify(queued)}`);
   const runId = queued.id;
+  assert(psql(`select count(*) from editorial_run where campaign_id = ${q(campaignId)}`) === '1', 'run count mismatch after queue');
+  assert(psql(`select count(*) from editorial_recording where campaign_id = ${q(campaignId)}`) === '1', 'recording claim count mismatch after queue');
+  const durableClaim = psql(`select r.id || '|' || r.slot_id || '|' || (r.input->'recording'->>'digest') || '|' || (r.input->'recording'->>'identity') || '|' || ((r.input->'recording'->'mapping') = '{"GM":"910000000000000001","Player":"910000000000000002"}'::jsonb)::text || '|' || c.digest || '|' || c.identity from editorial_run r join editorial_recording c on c.run_id = r.id where r.campaign_id = ${q(campaignId)} and r.slot_id = ${q(slotId)}`);
+  assert(durableClaim === `${runId}|${slotId}|${candidate.digest}|${candidate.identity}|true|${candidate.digest}|${candidate.identity}`,
+    `durable claim=${durableClaim}`);
+  assert(psql(`select count(*) from editorial_recording where campaign_id = ${q(campaignId)} and slot_id = ${q(slotId)} and (digest = ${q(otherCandidate.digest)} or identity = ${q(otherCandidate.identity)})`) === '0',
+    'unselected recording was claimed');
+  deepEqual(snap(), immutableBefore, 'queueing changed managed vault or inbox');
   await ed.locator('.editorial-status').getByText('Queued', { exact: true }).waitFor({ timeout: 10000 });
-  const samePost = await api(ctx, eq, { method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' }, body: selectionBody });
+  const samePost = await api(ctx, eq, { method: 'POST', headers: queueHeaders, body: selectionBody });
   assert(samePost.status === 200 && samePost.body?.id === runId && ['queued', 'running', 'ready'].includes(samePost.body?.status),
     `idempotent queue=${samePost.status} ${JSON.stringify(samePost.body)}`);
   const conflictPost = await api(ctx, eq, {
-    method: 'POST', headers: { ...basePost, 'Content-Type': 'application/json', 'X-Ledger-Editorial-Mode': 'model' },
+    method: 'POST', headers: queueHeaders,
     body: JSON.stringify({ digest: candidate.digest, identity: candidate.identity, mapping: { GM: '910000000000000002', Player: '910000000000000001' } }),
   });
   assert(conflictPost.status === 409 && conflictPost.body?.error === 'conflict', `conflicting selection=${conflictPost.status} ${JSON.stringify(conflictPost.body)}`);
-  pass('browser confirmed speaker mapping and queued private recap; same POST idempotent; different selection conflict');
+  pass('browser deliberately selected one of two matching recordings, confirmed distinct speaker mapping, and queued one durable slot run/recording claim; both ZIPs unchanged; same POST idempotent; different selection conflict');
   const started = Date.now();
   let ready;
   try {
@@ -555,6 +677,12 @@ async function managedMain() {
   const edition = JSON.parse(first.text), kinds = ['full', 'dramatic', 'snarky', 'limerick', 'campaign so far', 'teaser'];
   assert(edition.documents?.length === 6 && kinds.every((k) => edition.documents.some((d) => d.kind === k)), 'managed preview did not have six documents');
   assert((await ed.locator('#editorial-draft-variant option').count()) === 6, 'managed variant selector did not list six documents');
+  await screenshot(page, 'managed-ready-preview-desktop.png');
+  await page.setViewportSize({ width: 320, height: 900 });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+    'managed ready preview viewport 320 horizontal overflow');
+  await screenshot(page, 'managed-ready-preview-phone.png');
+  await page.setViewportSize({ width: 1440, height: 900 });
   for (const kind of kinds) {
     const i = edition.documents.findIndex((d) => d.kind === kind);
     assert(i >= 0, `missing managed preview document ${kind}`);
@@ -726,9 +854,9 @@ async function managedMain() {
       api(playerCtx, rec, { method: 'POST', headers: { Origin: cfg.origin, 'X-CSRF-Token': playerMe.body.csrf, 'If-Match': '"1"' } }),
       api(playerCtx, `${eq}/preview`),
     ]);
-    for (const response of denied) assert(response.status === 403 && response.body?.error === 'forbidden', `managed player denial=${response.status} ${JSON.stringify(response.body)}`);
+    for (const response of denied) assert(response.status === 403 && response.body?.error === 'forbidden', `managed claimed player denial=${response.status} ${JSON.stringify(response.body)}`);
   } finally { await playerCtx.close(); }
-  pass('managed current player role denied candidate GET/POST and preview with 403');
+  pass('managed claimed player session denied candidate GET/POST and preview with 403');
 
   await stop(worker);
   const callCount = calls.length;
@@ -745,11 +873,11 @@ async function managedMain() {
   const previewLogStart = server.getLog().length;
   const previewNeedles = [...edition.documents.map((d) => d.draft), 'synthetic-loopback-secret', 'The lantern burned blue.', 'The lantern burns blue.', 'The player opens the iron door.', 'Beyond the Iron Door'];
   const containsNeedle = (text, needle) => text.includes(needle) || text.includes(JSON.stringify(needle).slice(1, -1));
-  const assertPreviewDenial = (resp, text, status, error, label) => {
+  const assertPreviewDenial = (resp, text, status, error, label, needles = previewNeedles) => {
     assert(resp.status() === status, `${label} status=${resp.status()}`);
     assert((resp.headers()['cache-control'] || '').toLowerCase().includes('no-store'), `${label} missing no-store`);
     assert(text.trim() === JSON.stringify({ error }), `${label} body mismatch`);
-    assert(!previewNeedles.some((needle) => containsNeedle(text, needle)), `${label} leaked private bytes`);
+    assert(!needles.some((needle) => containsNeedle(text, needle)), `${label} leaked private bytes`);
   };
   const previewWorkerAuth = { Authorization: `Bearer ${process.env.LEDGER_WORKER_TOKEN}`, 'X-Ledger-Environment': process.env.LEDGER_ENV || tc.source.environment };
   const mockPreview = async (apiContext, label, revoke) => {
@@ -825,7 +953,6 @@ async function managedMain() {
   assert(!previewNeedles.some((needle) => containsNeedle(previewLog, needle)), 'preview sequence leaked private draft or secret bytes to server log');
   pass('preview sequence server log contained no private draft or secret bytes');
 
-  const snap = () => ({ vault: snapshotTree(vaultDir), inbox: snapshotTree(inboxDir) });
   assert(JSON.stringify(snap()) === JSON.stringify(immutableBefore), 'managed vault/inbox changed before conflict checks');
 
   await page.bringToFront();
@@ -973,6 +1100,7 @@ async function managedMain() {
   assert(afterRestartCalls() === statusBaselineCalls, 'edit status restart replayed model calls');
   pass('after server and worker restart same-ID GET returned accepted from worker-only receipt with exact no-store, unknown ID 404 without replay, and preview/model calls unchanged');
 
+  fs.rmSync(inboxOther); // Later conflict scans scope the inbox to the primary ZIP.
   psql(`update slot set start_at = case id
     when ${q(slotTwo)} then '2026-01-02T18:50:00Z'::timestamptz
     when ${q(slotThree)} then '2026-01-02T19:10:00Z'::timestamptz
@@ -1264,13 +1392,11 @@ async function managedMain() {
   const compressorIndex = baselineCalls.findIndex((c) => c.version.startsWith('compressor'));
   assert(compressorIndex >= 0 && compressorIndex + 1 < baselineCalls.length, 'baseline missing compressor or suffix');
   const prefixCalls = baselineCalls.slice(0, compressorIndex + 1), suffixCalls = baselineCalls.slice(compressorIndex + 1);
-  const slotResume = 'managed-slot-resume', resumeZipAbs = path.join(fixtureDir, 'resume.zip');
+  const slotResume = 'managed-slot-resume';
   psql(`insert into slot (campaign_id, id, number, date, start_at, duration_minutes, m1_manual, timezone) values (${q(campaignId)}, ${q(slotResume)}, 5, '2026-01-06', '2026-01-06T19:00:00Z', 30, false, 'UTC');`);
-  const resumeRepack = 'import copy, sys, zipfile\nsrc, dst = sys.argv[1:3]\nwith zipfile.ZipFile(src) as reader, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as writer:\n    for orig in reader.infolist():\n        data = reader.read(orig.filename)\n        if orig.filename == "session/info.txt":\n            text = data.decode("utf-8")\n            old = text\n            text = text.replace("Recording ID: rec-model-lantern-check", "Recording ID: rec-model-lantern-resume")\n            text = text.replace("Start Time: 2026-01-02T19:00:00Z", "Start Time: 2026-01-06T19:00:00Z")\n            if text == old: raise SystemExit("fixture metadata missing")\n            data = text.encode("utf-8")\n        info = copy.copy(orig)\n        info.compress_type = zipfile.ZIP_STORED\n        writer.writestr(info, data)\n';
-  const resumeRepacked = spawnSync('python3', ['-c', resumeRepack, zipAbs, resumeZipAbs], { encoding: 'utf8' });
-  assert(resumeRepacked.status === 0, 'resume fixture repack failed');
+  const resumeZipAbs = rewriteFixture('resume.zip', 'rec-model-lantern-resume', '2026-01-06T19:00:00Z');
   const resumeZipBytes = fs.readFileSync(resumeZipAbs), resumeDigest = sha256(resumeZipBytes), resumeIdentity = sha256('rec-model-lantern-resume');
-  assert(resumeDigest !== fixtureDigest && resumeDigest !== repackedDigest && resumeDigest !== stopDigest && resumeIdentity !== sha256('rec-model-lantern-check') && resumeIdentity !== stopIdentity, 'safe resume fixture was not distinct');
+  assert(resumeDigest !== fixtureDigest && resumeDigest !== repackedDigest && resumeDigest !== stopDigest && resumeDigest !== otherDigest && resumeIdentity !== fixtureIdentity && resumeIdentity !== stopIdentity && resumeIdentity !== otherIdentity, 'safe resume fixture was not distinct');
   const releaseFile = path.join(cfg.sandbox, 'managed-safe-release');
   fs.rmSync(releaseFile, { force: true });
   await stop(provider);
@@ -1820,6 +1946,8 @@ async function managedMain() {
   );
   assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'missing CSRF model effort changed model config');
 
+  const recapEditRevision = Number(psql(`select revision from campaign where id = ${q(campaignId)}`));
+  assert(editPostBody && typeof editPostBody === 'object', 'valid private recap edit body unavailable for role denials');
   const assertModelDenied = async (deniedContext, deniedCsrf, label) => {
     const getDenied = await deniedContext.request.fetch(`${cfg.origin}${modelViewPath}`, { failOnStatusCode: false });
     const getDeniedBody = await getDenied.json();
@@ -1849,6 +1977,22 @@ async function managedMain() {
       (putDenied.headers()['cache-control'] || '').toLowerCase().includes('no-store'),
       `${label} model settings PUT missing no-store`,
     );
+    const recapCalls = providerCallCount();
+    const recapDenied = await deniedContext.request.fetch(previewUrl, { failOnStatusCode: false });
+    assertPreviewDenial(recapDenied, await recapDenied.text(), 403, 'forbidden', `${label} private recap GET`);
+    const editDenied = await deniedContext.request.fetch(`${cfg.origin}${eq}/edit`, {
+      method: 'POST',
+      failOnStatusCode: false,
+      headers: {
+        Origin: cfg.origin,
+        'X-CSRF-Token': deniedCsrf,
+        'Content-Type': 'application/json',
+        'If-Match': `"${recapEditRevision}"`,
+      },
+      data: JSON.stringify(editPostBody),
+    });
+    assertPreviewDenial(editDenied, await editDenied.text(), 403, 'forbidden', `${label} private recap edit POST`, editNeedles);
+    assert(providerCallCount() === recapCalls, `${label} private recap denial called model provider`);
   };
 
   const playerModelCtx = await loginPlayer();
@@ -1886,7 +2030,7 @@ async function managedMain() {
   }
   assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'denied model settings changed model config');
   assert(providerCallCount() === callsBeforeModel, 'denied model settings called model provider');
-  pass('stale old policy 409 conflict, missing CSRF 403, assigned GM and player GET/PUT 403 all no-store and unchanged without provider calls');
+  pass('stale old policy 409 conflict, missing CSRF 403, assigned GM and player GET/PUT/private recap GET/edit POST 403 all no-store and unchanged without provider calls');
 
   await stop(worker);
   psql(`update worker set last_seen = clock_timestamp() - interval '9 seconds' where id = 'fixture-worker'`);
@@ -1963,7 +2107,7 @@ async function managedMain() {
   );
   assert(fs.readFileSync(modelsPath).equals(modelsAfterRaw), 'acting GM model settings changed model config');
   assert(providerCallCount() === callsBeforeModel, 'acting GM model settings called model provider');
-  pass('acting assigned GM GET/PUT 403 no-store; stop restores operator without config or provider changes');
+  pass('acting assigned GM GET/PUT/private recap GET/edit POST 403 no-store; stop restores operator without config or provider changes');
   }
 }
 

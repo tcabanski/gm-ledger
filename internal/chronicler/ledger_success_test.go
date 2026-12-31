@@ -38,6 +38,8 @@ func ledgerOperation(t *testing.T, version, user string) string {
 	switch {
 	case strings.HasPrefix(version, analysisVersion):
 		return "analysis"
+	case strings.HasPrefix(version, researchSelectionVersion):
+		return "research selection"
 	case strings.HasPrefix(version, verifierVersion):
 		return "verification"
 	case strings.HasPrefix(version, outlineVersion):

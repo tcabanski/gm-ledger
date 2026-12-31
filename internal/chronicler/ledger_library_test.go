@@ -35,6 +35,7 @@ func ledgerLibraryFixture(t *testing.T, spec Spec) Spec {
 		{Path: ledgerLibraryFixtureFile(t, root, "history.md", "# 1: Old\n\nOLD_HISTORY_OK\n\n# 3: Future\n\nFUTURE_HISTORY_SECRET\n"), Role: "history", Scope: "previous", Number: 1},
 		{Path: ledgerLibraryFixtureFile(t, root, "corrections.md", "# Table Rules\n\nMANDATORY_CORRECTION_OK\n"), Role: "correction", Scope: "current", Number: 0},
 		{Path: ledgerLibraryFixtureFile(t, root, "restricted.md", "# Open\n\nOPEN_REFERENCE_OK\n\n# Secret Section\n\nRESTRICTED_SECRET_TEXT\n"), Role: "reference", Scope: "current", Restricted: "Secret Section", Number: 0},
+		{Path: ledgerLibraryFixtureFile(t, root, "unrelated.md", "# Weather\n\nUNRELATED_LIBRARY_MARKER\n"), Role: "reference", Scope: "current", Number: 0},
 		{Path: ledgerLibraryFixtureFile(t, root, "future.md", "# Future\n\nFUTURE_REFERENCE_SECRET\n"), Role: "reference", Scope: "future", Number: 0},
 		{Path: ledgerLibraryFixtureFile(t, root, "disabled.md", "# Disabled\n\nDISABLED_REFERENCE_SECRET\n"), Role: "reference", Scope: "disabled", Number: 0},
 		{Path: ledgerLibraryFixtureFile(t, root, "current-transcript.md", "# 3: Current\n\nAT_TARGET_TRANSCRIPT_SECRET\n"), Role: "transcript", Scope: "previous", Number: 3},
@@ -88,7 +89,7 @@ func TestLedgerLibraryIndexesEligibleSourcesAndFiltersHistory(t *testing.T) {
 	for _, source := range pin.Sources {
 		names[source.Name] = true
 	}
-	for _, want := range []string{"current.md", "history.md", "corrections.md", "restricted.md"} {
+	for _, want := range []string{"current.md", "history.md", "corrections.md", "restricted.md", "unrelated.md"} {
 		if !names[want] {
 			t.Fatalf("eligible source %q missing from pin: %+v", want, pin.Sources)
 		}
@@ -119,6 +120,9 @@ func TestLedgerLibraryIndexesEligibleSourcesAndFiltersHistory(t *testing.T) {
 	rankedText, _ := json.Marshal(ranked)
 	if !strings.Contains(string(rankedText), "CURRENT_LANTERN_OK") {
 		t.Fatalf("current reference not retrievable: %s", rankedText)
+	}
+	if strings.Contains(string(rankedText), "UNRELATED_LIBRARY_MARKER") {
+		t.Fatalf("unrelated library text retrieved for lantern query: %s", rankedText)
 	}
 	for _, source := range pin.Sources {
 		if source.Name != "restricted.md" {
@@ -227,9 +231,9 @@ func TestLedgerGenerateSendsOnlyEligibleLibraryContext(t *testing.T) {
 			t.Fatalf("eligible library text %q missing from model request", want)
 		}
 	}
-	for _, secret := range []string{"FUTURE_HISTORY_SECRET", "FUTURE_REFERENCE_SECRET", "DISABLED_REFERENCE_SECRET", "AT_TARGET_TRANSCRIPT_SECRET", "LATER_TRANSCRIPT_SECRET", "RESTRICTED_SECRET_TEXT"} {
+	for _, secret := range []string{"UNRELATED_LIBRARY_MARKER", "FUTURE_HISTORY_SECRET", "FUTURE_REFERENCE_SECRET", "DISABLED_REFERENCE_SECRET", "AT_TARGET_TRANSCRIPT_SECRET", "LATER_TRANSCRIPT_SECRET", "RESTRICTED_SECRET_TEXT"} {
 		if strings.Contains(text, secret) {
-			t.Fatalf("excluded library text %q entered model request", secret)
+			t.Fatalf("unrelated or excluded library text %q entered model request", secret)
 		}
 	}
 	for path, before := range originals {
@@ -237,5 +241,123 @@ func TestLedgerGenerateSendsOnlyEligibleLibraryContext(t *testing.T) {
 		if err != nil || string(after) != string(before) {
 			t.Fatalf("library original %q was modified", path)
 		}
+	}
+}
+
+func TestLedgerVerifierRejectsReferenceOnlyInventedEvent(t *testing.T) {
+	const invented = "REFERENCEONLYRELIC"
+	var mu sync.Mutex
+	var requests []ledgerObservedRequest
+	spec := ledgerLibraryFixture(t, ledgerTestSpec(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		observed, ok := ledgerObserveRequest(t, body)
+		if !ok {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, observed)
+		mu.Unlock()
+		switch {
+		case strings.HasPrefix(observed.version, researchSelectionVersion):
+			var in researchInput
+			if err := json.Unmarshal([]byte(observed.user), &in); err != nil {
+				t.Errorf("research input: %v", err)
+				http.Error(w, "bad research input", http.StatusInternalServerError)
+				return
+			}
+			selected := 0
+			for i, candidate := range in.Candidates {
+				if strings.Contains(candidate.Text, invented) {
+					selected = i + 1
+					break
+				}
+			}
+			if selected == 0 {
+				t.Errorf("reference-only invented event missing from research candidates: %s", observed.user)
+				http.Error(w, "missing reference", http.StatusInternalServerError)
+				return
+			}
+			decision, _ := json.Marshal(researchDecision{Select: []int{selected}, FollowUp: []string{}})
+			ledgerModelResponse(w, string(decision))
+		case strings.HasPrefix(observed.version, analysisVersion):
+			ledgerModelResponse(w, `{"facts":[{"fact":"The lantern burns blue.","citations":[{"cue":1}]},{"fact":"The bronze ferryman forged the `+invented+`.","citations":[{"cue":2}]}],"recap":[],"queries":["`+strings.ToLower(invented)+`"],"memory":[]}`)
+		case strings.HasPrefix(observed.version, verifierVersion):
+			ledgerModelResponse(w, `{"drop":[2],"replace":[],"add":[],"recap_add":[],"recap_remove":[],"memory":[]}`)
+		case strings.HasPrefix(observed.version, outlineVersion):
+			ledgerOutlineResponse(t, w, observed.user)
+		case strings.HasPrefix(observed.version, outlineReviewVersion):
+			ledgerModelResponse(w, ledgerCleanReview)
+		case strings.HasPrefix(observed.version, limerickCandidateVersion):
+			poem := ledgerLimerickWinner
+			if !strings.Contains(observed.system, "reversal") {
+				if strings.Contains(observed.system, "escalation") {
+					poem = ledgerLimerickOtherOne
+				} else {
+					poem = ledgerLimerickOtherTwo
+				}
+			}
+			ledgerModelResponse(w, poem)
+		case strings.HasPrefix(observed.version, limerickSelectionVersion):
+			ledgerModelResponse(w, `{"winner":1}`)
+		case strings.HasPrefix(observed.version, compressorVersion):
+			ledgerModelResponse(w, `{"edits":[]}`)
+		case strings.HasPrefix(observed.version, WriterPromptVersion):
+			ledgerWriterResponse(t, w, observed.user)
+		case strings.HasPrefix(observed.version, ReviewPromptVersion):
+			ledgerReviewResponse(t, w, observed.user)
+		default:
+			t.Errorf("unexpected model request version %q", observed.version)
+			http.Error(w, "unexpected request", http.StatusInternalServerError)
+		}
+	}))
+	root := filepath.Dir(spec.StateDir)
+	spec.Library = append(spec.Library, LedgerLibrarySource{
+		Path: ledgerLibraryFixtureFile(t, root, "invented.md", "# Relic\n\nThe bronze ferryman forged the "+invented+".\n"),
+		Role: "reference", Scope: "current", Number: 0,
+	})
+	result, err := Generate(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if result.Status != "review" || len(result.Documents) != 6 {
+		t.Fatalf("unexpected result status=%q documents=%d", result.Status, len(result.Documents))
+	}
+	if strings.Contains(string(result.Evidence), invented) {
+		t.Fatalf("reference-only invented event reached accepted evidence: %s", result.Evidence)
+	}
+	var evidence []Evidence
+	if err := json.Unmarshal(result.Evidence, &evidence); err != nil || len(evidence) != 1 || len(evidence[0].Facts) != 1 || evidence[0].Facts[0].Fact != "The lantern burns blue." {
+		t.Fatalf("unexpected verified evidence after verifier drop: %s err=%v", result.Evidence, err)
+	}
+	for _, document := range result.Documents {
+		if document.State != "accepted" || strings.Contains(document.Text, invented) {
+			t.Fatalf("invented event reached accepted document %q state=%q text=%q", document.Kind, document.State, document.Text)
+		}
+	}
+	mu.Lock()
+	recorded := append([]ledgerObservedRequest(nil), requests...)
+	mu.Unlock()
+	verified, drafts := false, 0
+	for _, request := range recorded {
+		if strings.HasPrefix(request.version, verifierVersion) {
+			verified = true
+			if !strings.Contains(request.user, invented) {
+				t.Fatalf("verifier did not receive analyst invented fact and reference: %s", request.user)
+			}
+			continue
+		}
+		if strings.HasPrefix(request.version, analysisVersion) || strings.HasPrefix(request.version, researchSelectionVersion) {
+			continue
+		}
+		if request.operation == "draft" || request.operation == "rewrite" {
+			drafts++
+		}
+		if strings.Contains(request.body, invented) {
+			t.Fatalf("invented reference-only event reached %s request: %s", request.operation, request.user)
+		}
+	}
+	if !verified || drafts == 0 {
+		t.Fatalf("expected verifier and draft calls, verified=%t drafts=%d", verified, drafts)
 	}
 }
