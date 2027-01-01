@@ -197,7 +197,7 @@ func (a App) actAs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setRotatedSessionCookie(w, token, expires)
+	setRotatedSessionCookie(w, token, expires, a.DiscordOAuth != nil)
 	send(w, http.StatusOK, meView(sessionInfo{
 		real:      realID,
 		realName:  realName,
@@ -298,7 +298,7 @@ func (a App) stopActing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setRotatedSessionCookie(w, token, expires)
+	setRotatedSessionCookie(w, token, expires, a.DiscordOAuth != nil)
 	send(w, http.StatusOK, meView(sessionInfo{
 		real:      realID,
 		realName:  realName,
@@ -312,7 +312,7 @@ func (a App) stopActing(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-func setRotatedSessionCookie(w http.ResponseWriter, token string, expires time.Time) {
+func setRotatedSessionCookie(w http.ResponseWriter, token string, expires time.Time, secure ...bool) {
 	maxAge := int(time.Until(expires).Seconds())
 	if maxAge < 1 {
 		maxAge = 1
@@ -324,6 +324,7 @@ func setRotatedSessionCookie(w http.ResponseWriter, token string, expires time.T
 		Expires:  expires.UTC(),
 		MaxAge:   maxAge,
 		HttpOnly: true,
+		Secure:   len(secure) > 0 && secure[0],
 		SameSite: http.SameSiteLaxMode,
 	})
 }

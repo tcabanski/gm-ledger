@@ -45,14 +45,17 @@ var migration006SQL string
 var migration007SQL string
 
 const (
-	databaseName     = "gm_ledger_test"
-	markerName       = ".gm-ledger-synthetic"
-	metadataTable    = "gm_ledger_meta"
-	migrationLockKey = int64(0x676d5f6c65646772)
-	connectTimeout   = 5 * time.Second
-	operationTimeout = 10 * time.Second
-	pgPort           = uint16(5432)
-	pgSocketName     = ".s.PGSQL.5432"
+	databaseName       = "gm_ledger_test"
+	hostedDatabaseName = "gm_ledger"
+	markerName         = ".gm-ledger-synthetic"
+	hostedMarkerName   = ".gm-ledger-hosted"
+	maxMarkerFileBytes = 1024
+	metadataTable      = "gm_ledger_meta"
+	migrationLockKey   = int64(0x676d5f6c65646772)
+	connectTimeout     = 5 * time.Second
+	operationTimeout   = 10 * time.Second
+	pgPort             = uint16(5432)
+	pgSocketName       = ".s.PGSQL.5432"
 
 	metadataOldColumns   = "singleton,environment,migration_checksum"
 	metadataMidColumns   = "singleton,environment,migration_checksum,migration_002_checksum"
@@ -69,31 +72,48 @@ const (
 )
 
 var (
-	environmentPattern = regexp.MustCompile(`^synthetic-[a-z0-9-]{1,40}$`)
-	rolePattern        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
+	environmentPattern       = regexp.MustCompile(`^synthetic-[a-z0-9-]{1,40}$`)
+	hostedEnvironmentPattern = regexp.MustCompile(`^hosted-[a-z0-9-]{1,40}$`)
+	rolePattern              = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 )
 
-// Store is the synthetic PostgreSQL ledger store.
+// Store is the synthetic or hosted PostgreSQL ledger store.
 type Store struct {
 	DB          *sql.DB
 	Environment string
+	Hosted      bool
 }
 
 // Open validates the synthetic scratch root and opens the fixed PostgreSQL
 // test database. With migrate true it bootstraps or upgrades the staged schema;
 // with migrate false it verifies exact final migration metadata and schema.
 func Open(ctx context.Context, root, environment, role string, migrate bool) (*Store, error) {
+	return openStore(ctx, root, environment, role, migrate, false)
+}
+
+// OpenHosted validates the dedicated hosted root/marker and opens the separate
+// fixed hosted database. It never accepts synthetic environments or fixture
+// grants; bootstrap removes the synthetic fixture account from the fresh DB.
+func OpenHosted(ctx context.Context, root, environment, role string, migrate bool) (*Store, error) {
+	return openStore(ctx, root, environment, role, migrate, true)
+}
+
+func openStore(ctx context.Context, root, environment, role string, migrate, hosted bool) (*Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !environmentPattern.MatchString(environment) {
+	if hosted {
+		if !hostedEnvironmentPattern.MatchString(environment) {
+			return nil, errors.New("ledger: invalid hosted environment")
+		}
+	} else if !environmentPattern.MatchString(environment) {
 		return nil, errors.New("ledger: invalid synthetic environment")
 	}
 	if !rolePattern.MatchString(role) {
 		return nil, errors.New("ledger: invalid database role")
 	}
 
-	root, err := validateRoot(root, environment)
+	root, err := validateRootFor(root, environment, hosted)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +122,11 @@ func Open(ctx context.Context, root, environment, role string, migrate bool) (*S
 		return nil, err
 	}
 
-	cfg, err := buildPGXConfig(socketPath, role)
+	dbName := databaseName
+	if hosted {
+		dbName = hostedDatabaseName
+	}
+	cfg, err := buildPGXConfigForDatabase(socketPath, role, dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +140,7 @@ func Open(ctx context.Context, root, environment, role string, migrate bool) (*S
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(time.Minute)
 
-	if err := verifyIdentity(ctx, db, role); err != nil {
+	if err := verifyIdentityForDatabase(ctx, db, role, dbName); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -129,7 +153,7 @@ func Open(ctx context.Context, root, environment, role string, migrate bool) (*S
 	checksum006 := sqlChecksum(migration006SQL)
 	checksum007 := sqlChecksum(migration007SQL)
 	if migrate {
-		if err := runMigration(ctx, db, environment, checksum001, checksum002, checksum003, checksum004, checksum005, checksum006, checksum007); err != nil {
+		if err := runMigrationFor(ctx, db, environment, hosted, checksum001, checksum002, checksum003, checksum004, checksum005, checksum006, checksum007); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
@@ -138,10 +162,14 @@ func Open(ctx context.Context, root, environment, role string, migrate bool) (*S
 		return nil, err
 	}
 
-	return &Store{DB: db, Environment: environment}, nil
+	return &Store{DB: db, Environment: environment, Hosted: hosted}, nil
 }
 
 func validateRoot(root, environment string) (string, error) {
+	return validateRootFor(root, environment, false)
+}
+
+func validateRootFor(root, environment string, hosted bool) (string, error) {
 	if root == "" || !filepath.IsAbs(root) || root == string(filepath.Separator) || filepath.Clean(root) != root {
 		return "", errors.New("ledger: scratch root must be absolute and canonical")
 	}
@@ -164,20 +192,37 @@ func validateRoot(root, environment string) (string, error) {
 		return "", err
 	}
 
-	markerPath := filepath.Join(root, markerName)
+	markerFile := markerName
+	markerLabel := "synthetic marker"
+	if hosted {
+		markerFile = hostedMarkerName
+		markerLabel = "hosted marker"
+	}
+	markerPath := filepath.Join(root, markerFile)
 	markerInfo, err := os.Lstat(markerPath)
 	if err != nil {
-		return "", fmt.Errorf("ledger: inspect synthetic marker: %w", err)
+		return "", fmt.Errorf("ledger: inspect %s: %w", markerLabel, err)
 	}
 	if markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
-		return "", errors.New("ledger: synthetic marker must be a regular file")
+		return "", fmt.Errorf("ledger: %s must be a regular file", markerLabel)
+	}
+	if hosted {
+		if err := requireOwnerOnlyFile(markerInfo, markerLabel); err != nil {
+			return "", err
+		}
+		if markerInfo.Size() <= 0 || markerInfo.Size() > maxMarkerFileBytes {
+			return "", fmt.Errorf("ledger: %s has invalid size", markerLabel)
+		}
 	}
 	marker, err := os.ReadFile(markerPath)
 	if err != nil {
-		return "", fmt.Errorf("ledger: read synthetic marker: %w", err)
+		return "", fmt.Errorf("ledger: read %s: %w", markerLabel, err)
+	}
+	if hosted && (len(marker) == 0 || len(marker) > maxMarkerFileBytes) {
+		return "", fmt.Errorf("ledger: %s has invalid size", markerLabel)
 	}
 	if strings.TrimRight(string(marker), "\r\n") != environment {
-		return "", errors.New("ledger: synthetic marker does not match environment")
+		return "", fmt.Errorf("ledger: %s does not match environment", markerLabel)
 	}
 	return root, nil
 }
@@ -224,7 +269,22 @@ func requireOwnerOnly(info os.FileInfo, label string) error {
 	return nil
 }
 
+func requireOwnerOnlyFile(info os.FileInfo, label string) error {
+	if info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("ledger: %s must be owner-only (0600)", label)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		return fmt.Errorf("ledger: %s must be owned by the current user", label)
+	}
+	return nil
+}
+
 func buildPGXConfig(socket, role string) (*pgx.ConnConfig, error) {
+	return buildPGXConfigForDatabase(socket, role, databaseName)
+}
+
+func buildPGXConfigForDatabase(socket, role, database string) (*pgx.ConnConfig, error) {
 	if os.Getenv("PGSERVICE") != "" {
 		return nil, errors.New("ledger: PGSERVICE is not allowed")
 	}
@@ -233,7 +293,7 @@ func buildPGXConfig(socket, role string) (*pgx.ConnConfig, error) {
 		Scheme: "postgres",
 		Host:   "localhost",
 		User:   url.User(role),
-		Path:   "/" + databaseName,
+		Path:   "/" + database,
 	}
 	q := url.Values{}
 	q.Set("host", socketDir)
@@ -252,7 +312,7 @@ func buildPGXConfig(socket, role string) (*pgx.ConnConfig, error) {
 
 	cfg.Host = socketDir
 	cfg.Port = pgPort
-	cfg.Database = databaseName
+	cfg.Database = database
 	cfg.User = role
 	cfg.Password = ""
 	cfg.TLSConfig = nil
@@ -279,6 +339,10 @@ func sqlChecksum(script string) string {
 }
 
 func verifyIdentity(ctx context.Context, db *sql.DB, role string) error {
+	return verifyIdentityForDatabase(ctx, db, role, databaseName)
+}
+
+func verifyIdentityForDatabase(ctx context.Context, db *sql.DB, role, expectedDatabase string) error {
 	var database, currentUser string
 	var socketOnly bool
 	err := db.QueryRowContext(ctx,
@@ -287,7 +351,10 @@ func verifyIdentity(ctx context.Context, db *sql.DB, role string) error {
 	if err != nil {
 		return fmt.Errorf("ledger: verify PostgreSQL connection: %w", err)
 	}
-	if database != databaseName || currentUser != role || !socketOnly {
+	if database != expectedDatabase || currentUser != role || !socketOnly {
+		if expectedDatabase == hostedDatabaseName {
+			return errors.New("ledger: PostgreSQL connection identity does not match hosted database")
+		}
 		return errors.New("ledger: PostgreSQL connection identity does not match synthetic test database")
 	}
 	return nil
@@ -622,6 +689,10 @@ func addAndApplyMigration007(ctx context.Context, tx *sql.Tx, checksum007 string
 }
 
 func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, checksum002, checksum003, checksum004, checksum005, checksum006, checksum007 string) error {
+	return runMigrationFor(ctx, db, environment, false, checksum001, checksum002, checksum003, checksum004, checksum005, checksum006, checksum007)
+}
+
+func runMigrationFor(ctx context.Context, db *sql.DB, environment string, hosted bool, checksum001, checksum002, checksum003, checksum004, checksum005, checksum006, checksum007 string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("ledger: begin migration transaction: %w", err)
@@ -825,10 +896,14 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 		return errors.New("ledger: public schema is not empty")
 	}
 
+	environmentConstraint := `environment ~ '^synthetic-[a-z0-9-]{1,40}$'`
+	if hosted {
+		environmentConstraint = `environment ~ '^hosted-[a-z0-9-]{1,40}$'`
+	}
 	if _, err := tx.ExecContext(ctx, `
 		create table public.`+metadataTable+` (
 			singleton boolean primary key default true check (singleton),
-			environment text not null check (environment ~ '^synthetic-[a-z0-9-]{1,40}$'),
+			environment text not null check (`+environmentConstraint+`),
 			migration_checksum text not null check (migration_checksum ~ '^[0-9a-f]{64}$')
 		)`); err != nil {
 		return fmt.Errorf("ledger: create migration metadata: %w", err)
@@ -841,6 +916,14 @@ func runMigration(ctx context.Context, db *sql.DB, environment, checksum001, che
 	}
 	if _, err := tx.ExecContext(ctx, migration001SQL); err != nil {
 		return fmt.Errorf("ledger: apply migration 001: %w", err)
+	}
+	if hosted {
+		if _, err := tx.ExecContext(ctx, `delete from public.operator_grant where account_id = 'fixture-operator'`); err != nil {
+			return fmt.Errorf("ledger: remove synthetic fixture grant: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `delete from public.account where id = 'fixture-operator'`); err != nil {
+			return fmt.Errorf("ledger: remove synthetic fixture account: %w", err)
+		}
 	}
 	if err := checkSchema(ctx, tx, 1); err != nil {
 		return err

@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,6 +31,9 @@ const (
 	maxHeaderBytes                    = 64 << 10
 	schedulerTickInterval             = time.Hour
 	schedulerNotificationTickInterval = time.Minute
+	discordClientIDFileEnv            = "LEDGER_DISCORD_CLIENT_ID_FILE"
+	discordClientSecretFileEnv        = "LEDGER_DISCORD_CLIENT_SECRET_FILE"
+	maxOAuthCredentialFileBytes       = 1024
 )
 
 type fatalError struct {
@@ -69,7 +74,319 @@ func loopbackAddr(raw string) (string, bool) {
 	return host + ":" + port, true
 }
 
+func hostedListenAddr(raw string) (string, bool) {
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil || host != "127.0.0.1" {
+		return "", false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		return "", false
+	}
+	if raw != host+":"+port {
+		return "", false
+	}
+	return raw, true
+}
+
+func loadOwnerOnlyCredentialFile(path, label string) (string, error) {
+	if path == "" || !filepath.IsAbs(path) || path == string(filepath.Separator) || filepath.Clean(path) != path {
+		return "", fail("config", label+" path must be absolute and canonical")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != path {
+		return "", fail("config", label+" must not contain symlinks")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fail("config", label+" must be a regular file")
+	}
+	if err := checkOwnerOnlyFile(info, label); err != nil {
+		return "", err
+	}
+	if info.Size() <= 0 || info.Size() > maxOAuthCredentialFileBytes {
+		return "", fail("config", label+" has invalid size")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fail("config", label+" is unavailable")
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", fail("config", label+" changed while opening")
+	}
+	if err := checkOwnerOnlyFile(opened, label); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxOAuthCredentialFileBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxOAuthCredentialFileBytes {
+		return "", fail("config", label+" has invalid size")
+	}
+	value := strings.TrimRight(string(data), "\r\n")
+	if strings.TrimSpace(value) == "" {
+		return "", fail("config", label+" is blank")
+	}
+	if len(value) > maxOAuthCredentialFileBytes {
+		return "", fail("config", label+" has invalid size")
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] == 0x7f {
+			return "", fail("config", label+" is invalid")
+		}
+	}
+	return value, nil
+}
+
+func checkOwnerOnlyFile(info os.FileInfo, label string) error {
+	if info.Mode().Perm() != 0o600 {
+		return fail("config", label+" must be owner-only (0600)")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		return fail("config", label+" must be owned by the current user")
+	}
+	return nil
+}
+
+func hostedEditorialOptIn() (bool, error) {
+	if os.Getenv("LEDGER_SYNTHETIC_EDITORIAL") != "" {
+		return false, fail("config", "LEDGER_SYNTHETIC_EDITORIAL is not supported with LEDGER_RUNTIME=hosted")
+	}
+	model := os.Getenv("LEDGER_MODEL_EDITORIAL")
+	managed := os.Getenv("LEDGER_MANAGED_EDITORIAL")
+	if model == "" && managed == "" {
+		return false, nil
+	}
+	if model != "1" {
+		return false, fail("config", "LEDGER_MODEL_EDITORIAL must be 1 with LEDGER_MANAGED_EDITORIAL=1 in hosted runtime")
+	}
+	if managed != "1" {
+		return false, fail("config", "LEDGER_MANAGED_EDITORIAL must be 1 with LEDGER_MODEL_EDITORIAL=1 in hosted runtime")
+	}
+	return true, nil
+}
+
+func runHosted(ctx context.Context, cmd string, args ...string) error {
+	root, err := requireEnv("LEDGER_SANDBOX")
+	if err != nil {
+		return err
+	}
+	environment, err := requireEnv("LEDGER_ENV")
+	if err != nil {
+		return err
+	}
+	role, err := requireEnv("LEDGER_DB_USER")
+	if err != nil {
+		return err
+	}
+	managedEditorial, err := hostedEditorialOptIn()
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{"LEDGER_PROVIDER_ORIGIN", "LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY", "LEDGER_DISCORD_SYNTHETIC_APP_ID", "LEDGER_EDITORIAL_DRIVE_TEST_ORIGIN", "LEDGER_EDITORIAL_DRIVE_TEST_TOKEN_ORIGIN"} {
+		if os.Getenv(name) != "" {
+			return fail("config", name+" is not allowed with LEDGER_RUNTIME=hosted")
+		}
+	}
+	workerFolderID := os.Getenv("LEDGER_WORKER_FOLDER_ID")
+	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
+		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	}
+	if managedEditorial && workerFolderID == "" {
+		return fail("config", "LEDGER_WORKER_FOLDER_ID is required with hosted managed editorial")
+	}
+
+	switch cmd {
+	case "migrate":
+		store, err := ledger.OpenHosted(ctx, root, environment, role, true)
+		if err != nil {
+			return fail("database", fmt.Sprintf("hosted migrate failed: %v; verify the hosted marker/0700 root, environment, database role and PostgreSQL socket", err))
+		}
+		if err := store.DB.Close(); err != nil {
+			return fail("database", "hosted database close failed")
+		}
+		return nil
+	case "register-worker":
+		tokenHash, err := requireEnv("LEDGER_WORKER_TOKEN_HASH")
+		if err != nil {
+			return err
+		}
+		if !ledger.ValidDigest(tokenHash) {
+			return fail("config", "LEDGER_WORKER_TOKEN_HASH must be 64 lowercase hex")
+		}
+		store, err := ledger.OpenHosted(ctx, root, environment, role, false)
+		if err != nil {
+			return fail("database", fmt.Sprintf("hosted open failed: %v; verify the hosted marker/0700 root, environment, database role, PostgreSQL socket and prior hosted migrate", err))
+		}
+		defer func() { _ = store.DB.Close() }()
+		if err := ledger.RegisterWorker(ctx, store, tokenHash); err != nil {
+			return fail("database", fmt.Sprintf("worker registration failed: %v", err))
+		}
+		return nil
+	case "grant-operator":
+		if len(args) != 1 {
+			return fail("config", "usage: server grant-operator <DiscordID>")
+		}
+		if !ledger.ValidDiscordID(args[0]) {
+			return fail("config", "DiscordID must be a canonical positive snowflake")
+		}
+		store, err := ledger.OpenHosted(ctx, root, environment, role, false)
+		if err != nil {
+			return fail("database", fmt.Sprintf("hosted open failed: %v; verify the hosted marker/0700 root, environment, database role, PostgreSQL socket and prior hosted migrate", err))
+		}
+		defer func() { _ = store.DB.Close() }()
+		if err := ledger.GrantOperator(ctx, store, args[0]); err != nil {
+			return fail("database", fmt.Sprintf("operator grant failed: %v", err))
+		}
+		return nil
+	case "serve":
+		if len(args) != 0 {
+			return fail("config", "usage: server serve")
+		}
+		return runHostedServe(ctx, root, environment, role)
+	default:
+		return fail("config", "unsupported hosted command")
+	}
+}
+
+func runHostedServe(ctx context.Context, root, environment, role string) error {
+	origin, err := requireEnv("LEDGER_ORIGIN")
+	if err != nil {
+		return err
+	}
+	if _, err := ledger.ValidateHostedOrigin(origin); err != nil {
+		return fail("config", "LEDGER_ORIGIN must be a canonical https DNS origin")
+	}
+	listenRaw, err := requireEnv("LEDGER_LISTEN")
+	if err != nil {
+		return err
+	}
+	listenAddr, ok := hostedListenAddr(listenRaw)
+	if !ok {
+		return fail("config", "LEDGER_LISTEN must be a canonical 127.0.0.1:<port> listen address")
+	}
+	clientIDPath, err := requireEnv(discordClientIDFileEnv)
+	if err != nil {
+		return err
+	}
+	clientSecretPath, err := requireEnv(discordClientSecretFileEnv)
+	if err != nil {
+		return err
+	}
+	clientID, err := loadOwnerOnlyCredentialFile(clientIDPath, "Discord client ID file")
+	if err != nil {
+		return err
+	}
+	clientSecret, err := loadOwnerOnlyCredentialFile(clientSecretPath, "Discord client secret file")
+	if err != nil {
+		return err
+	}
+	workerFolderID := os.Getenv("LEDGER_WORKER_FOLDER_ID")
+	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
+		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	}
+	managedEditorial, err := hostedEditorialOptIn()
+	if err != nil {
+		return err
+	}
+	if managedEditorial && workerFolderID == "" {
+		return fail("config", "LEDGER_WORKER_FOLDER_ID is required with hosted managed editorial")
+	}
+
+	store, err := ledger.OpenHosted(ctx, root, environment, role, false)
+	if err != nil {
+		return fail("database", fmt.Sprintf("hosted open failed: %v; verify the hosted marker/0700 root, environment, database role, PostgreSQL socket and prior hosted migrate", err))
+	}
+	defer func() { _ = store.DB.Close() }()
+	assets, err := web.Assets()
+	if err != nil {
+		return fail("application", "web assets are missing; build the web client before starting the server")
+	}
+	app := &ledger.App{
+		Store:            store,
+		Origin:           origin,
+		WorkerFolderID:   workerFolderID,
+		Assets:           assets,
+		DiscordOAuth:     &ledger.DiscordOAuthConfig{ClientID: clientID, ClientSecret: clientSecret},
+		EditorialModel:   managedEditorial,
+		ManagedEditorial: managedEditorial,
+	}
+	handler, err := app.Handler()
+	if err != nil {
+		return fail("application", "hosted handler setup failed; check LEDGER_ORIGIN and Discord OAuth credential files")
+	}
+
+	if err := app.RunSchedulerTick(ctx, time.Now().UTC()); err != nil {
+		log.Printf("server: scheduler tick: %v", err)
+	}
+	tickCtx, stopScheduler := context.WithCancel(ctx)
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		schedulerTicker := time.NewTicker(schedulerTickInterval)
+		defer schedulerTicker.Stop()
+		for {
+			select {
+			case <-tickCtx.Done():
+				return
+			case <-schedulerTicker.C:
+				if err := app.RunSchedulerTick(tickCtx, time.Now().UTC()); err != nil {
+					log.Printf("server: scheduler tick: %v", err)
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopScheduler()
+		<-tickDone
+	}()
+
+	listener, err := net.Listen("tcp4", listenAddr)
+	if err != nil {
+		return fail("serve", "cannot listen on LEDGER_LISTEN")
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+			return fail("shutdown", "graceful shutdown timed out; connections were closed")
+		}
+		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fail("serve", "HTTP server stopped unexpectedly")
+		}
+		return nil
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fail("serve", "HTTP server stopped unexpectedly")
+		}
+		return nil
+	}
+}
+
 func run(ctx context.Context, cmd string, args ...string) error {
+	runtime := os.Getenv("LEDGER_RUNTIME")
+	if runtime == "hosted" {
+		return runHosted(ctx, cmd, args...)
+	}
+	if runtime != "" {
+		return fail("config", "LEDGER_RUNTIME must be hosted when set")
+	}
+	if cmd == "grant-operator" {
+		return fail("config", "grant-operator requires LEDGER_RUNTIME=hosted")
+	}
 	root, err := requireEnv("LEDGER_SANDBOX")
 	if err != nil {
 		return err
@@ -280,9 +597,9 @@ func run(ctx context.Context, cmd string, args ...string) error {
 func main() {
 	args := os.Args[1:]
 	valid := len(args) == 1 && (args[0] == "migrate" || args[0] == "register-worker" || args[0] == "serve") ||
-		len(args) == 2 && args[0] == "rehearse-release"
+		len(args) == 2 && (args[0] == "rehearse-release" || args[0] == "grant-operator")
 	if !valid {
-		fmt.Fprintln(os.Stderr, "usage: server <migrate|register-worker|serve> | server rehearse-release <manifest>")
+		fmt.Fprintln(os.Stderr, "usage: server <migrate|register-worker|serve> | server grant-operator <DiscordID> | server rehearse-release <manifest>")
 		os.Exit(2)
 	}
 

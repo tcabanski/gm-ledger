@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,14 @@ const (
 	stateTTL        = 10 * time.Minute
 	sessionTTL      = 12 * time.Hour
 	providerTimeout = 5 * time.Second
+
+	discordAuthorizeEndpoint = "https://discord.com/oauth2/authorize"
+	discordTokenEndpoint     = "https://discord.com/api/oauth2/token"
+	discordUserEndpoint      = "https://discord.com/api/users/@me"
+
+	maxOAuthStateField    = 256
+	maxOAuthCodeField     = 4096
+	maxOAuthCallbackQuery = 8 << 10
 )
 
 var (
@@ -55,7 +64,41 @@ type sessionInfo struct {
 	expires   time.Time
 }
 
+func validateDiscordOAuthConfig(c *DiscordOAuthConfig) error {
+	if c == nil || !validOAuthCredential(c.ClientID) || !validOAuthCredential(c.ClientSecret) {
+		return errors.New("ledger: Discord OAuth client credentials are required")
+	}
+	return nil
+}
+
+func validOAuthCredential(raw string) bool {
+	if raw == "" || len(raw) > 1024 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (a App) authConfig() (redirectURI, providerBase string, err error) {
+	if a.DiscordOAuth != nil {
+		if err := validateDiscordOAuthConfig(a.DiscordOAuth); err != nil {
+			return "", "", err
+		}
+		if _, err := ValidateHostedOrigin(a.Origin); err != nil {
+			return "", "", err
+		}
+		if a.Provider != "" {
+			return "", "", errors.New("ledger: hosted OAuth must not configure a synthetic provider")
+		}
+		if a.DiscordPublicKey != "" || a.DiscordAppID != "" {
+			return "", "", errors.New("ledger: hosted OAuth must not configure Discord interactions")
+		}
+		return a.Origin + "/auth/callback", "", nil
+	}
 	if _, err := validateOrigin(a.Origin); err != nil {
 		return "", "", err
 	}
@@ -76,6 +119,7 @@ func (a App) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
+	hosted := a.DiscordOAuth != nil
 
 	q := r.URL.Query()
 	playerMode := false
@@ -112,14 +156,22 @@ func (a App) login(w http.ResponseWriter, r *http.Request) {
 		Expires:  expires,
 		MaxAge:   int(stateTTL.Seconds()),
 		HttpOnly: true,
+		Secure:   hosted,
 		SameSite: http.SameSiteLaxMode,
 	})
 	authorizeQuery := url.Values{}
 	authorizeQuery.Set("response_type", "code")
-	authorizeQuery.Set("client_id", oauthClientID)
 	authorizeQuery.Set("redirect_uri", redirectURI)
 	authorizeQuery.Set("state", state)
-	http.Redirect(w, r, providerBase+"/authorize?"+authorizeQuery.Encode(), http.StatusFound)
+	authorizeURL := providerBase + "/authorize?"
+	if hosted {
+		authorizeQuery.Set("client_id", a.DiscordOAuth.ClientID)
+		authorizeQuery.Set("scope", "identify")
+		authorizeURL = discordAuthorizeEndpoint + "?"
+	} else {
+		authorizeQuery.Set("client_id", oauthClientID)
+	}
+	http.Redirect(w, r, authorizeURL+authorizeQuery.Encode(), http.StatusFound)
 }
 
 func (a App) callback(w http.ResponseWriter, r *http.Request) {
@@ -128,14 +180,21 @@ func (a App) callback(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
+	hosted := a.DiscordOAuth != nil
+	if len(r.URL.RawQuery) > maxOAuthCallbackQuery {
+		fail(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
 
 	q := r.URL.Query()
 	states, codes := q["state"], q["code"]
 
 	cookie, cookieErr := r.Cookie(stateCookieName)
-	http.SetCookie(w, expiredCookie(stateCookieName, "/auth/callback"))
+	http.SetCookie(w, expiredCookie(stateCookieName, "/auth/callback", hosted))
 	if cookieErr != nil || len(states) != 1 || len(codes) != 1 ||
 		states[0] == "" || codes[0] == "" ||
+		len(states[0]) > maxOAuthStateField || len(codes[0]) > maxOAuthCodeField ||
+		len(cookie.Value) > maxOAuthStateField ||
 		subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(states[0])) != 1 {
 		fail(w, http.StatusBadRequest, "invalid_request")
 		return
@@ -158,19 +217,37 @@ func (a App) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessToken, err := exchangeCode(ctx, providerBase, codes[0], redirectURI)
-	if err != nil {
-		fail(w, http.StatusBadGateway, "oauth_failed")
-		return
-	}
-	accountID, name, err := fetchUser(ctx, providerBase, accessToken)
-	if err != nil {
-		fail(w, http.StatusBadGateway, "oauth_failed")
-		return
-	}
-	if accountID != "fixture-operator" && accountID != "fixture-outsider" {
-		fail(w, http.StatusForbidden, "forbidden")
-		return
+	var accountID, name string
+	if hosted {
+		accessToken, err := exchangeDiscordCode(ctx, a.DiscordOAuth, codes[0], redirectURI)
+		if err != nil {
+			fail(w, http.StatusBadGateway, "oauth_failed")
+			return
+		}
+		accountID, name, err = fetchDiscordUser(ctx, accessToken)
+		if err != nil {
+			fail(w, http.StatusBadGateway, "oauth_failed")
+			return
+		}
+		if !validDiscordSnowflake(accountID) {
+			fail(w, http.StatusBadGateway, "oauth_failed")
+			return
+		}
+	} else {
+		accessToken, err := exchangeCode(ctx, providerBase, codes[0], redirectURI)
+		if err != nil {
+			fail(w, http.StatusBadGateway, "oauth_failed")
+			return
+		}
+		accountID, name, err = fetchUser(ctx, providerBase, accessToken)
+		if err != nil {
+			fail(w, http.StatusBadGateway, "oauth_failed")
+			return
+		}
+		if accountID != "fixture-operator" && accountID != "fixture-outsider" {
+			fail(w, http.StatusForbidden, "forbidden")
+			return
+		}
 	}
 	if name == "" || len([]rune(name)) > 200 {
 		fail(w, http.StatusBadGateway, "oauth_failed")
@@ -226,6 +303,7 @@ func (a App) callback(w http.ResponseWriter, r *http.Request) {
 		Expires:  expires,
 		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
+		Secure:   hosted,
 		SameSite: http.SameSiteLaxMode,
 	})
 	http.Redirect(w, r, a.Origin+"/", http.StatusSeeOther)
@@ -249,7 +327,7 @@ func (a App) logout(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	http.SetCookie(w, expiredCookie(sessionCookie, "/"))
+	http.SetCookie(w, expiredCookie(sessionCookie, "/", a.DiscordOAuth != nil))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -337,7 +415,7 @@ func secureEqual(got, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(digest(got)), []byte(digest(want))) == 1
 }
 
-func expiredCookie(name, path string) *http.Cookie {
+func expiredCookie(name, path string, secure ...bool) *http.Cookie {
 	return &http.Cookie{
 		Name:     name,
 		Value:    "",
@@ -345,8 +423,87 @@ func expiredCookie(name, path string) *http.Cookie {
 		Expires:  time.Unix(1, 0).UTC(),
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   len(secure) > 0 && secure[0],
 		SameSite: http.SameSiteLaxMode,
 	}
+}
+
+func validDiscordSnowflake(raw string) bool {
+	n, err := strconv.ParseUint(raw, 10, 64)
+	return err == nil && n > 0 && strconv.FormatUint(n, 10) == raw
+}
+
+func exchangeDiscordCode(ctx context.Context, cfg *DiscordOAuthConfig, code, redirectURI string) (string, error) {
+	if err := validateDiscordOAuthConfig(cfg); err != nil {
+		return "", err
+	}
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", redirectURI)
+	form.Set("client_id", cfg.ClientID)
+	form.Set("client_secret", cfg.ClientSecret)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		discordTokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", errors.New("ledger: Discord token request invalid")
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := oauthHTTP.Do(req)
+	if err != nil {
+		return "", errors.New("ledger: Discord token exchange failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", errors.New("ledger: Discord token exchange failed")
+	}
+	var body struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := decodeBounded(resp.Body, &body); err != nil {
+		return "", errors.New("ledger: Discord token response invalid")
+	}
+	if body.AccessToken == "" {
+		return "", errors.New("ledger: Discord token response invalid")
+	}
+	return body.AccessToken, nil
+}
+
+func fetchDiscordUser(ctx context.Context, token string) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discordUserEndpoint, nil)
+	if err != nil {
+		return "", "", errors.New("ledger: Discord user request invalid")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	resp, err := oauthHTTP.Do(req)
+	if err != nil {
+		return "", "", errors.New("ledger: Discord user request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", errors.New("ledger: Discord user request failed")
+	}
+	var body struct {
+		ID         string `json:"id"`
+		Username   string `json:"username"`
+		GlobalName string `json:"global_name"`
+	}
+	if err := decodeBounded(resp.Body, &body); err != nil {
+		return "", "", errors.New("ledger: Discord user response invalid")
+	}
+	if !validDiscordSnowflake(body.ID) {
+		return "", "", errors.New("ledger: Discord user response invalid")
+	}
+	name := body.GlobalName
+	if name == "" {
+		name = body.Username
+	}
+	if name == "" || len([]rune(name)) > 200 {
+		return "", "", errors.New("ledger: Discord user response invalid")
+	}
+	return body.ID, name, nil
 }
 
 func exchangeCode(ctx context.Context, providerBase, code, redirectURI string) (string, error) {

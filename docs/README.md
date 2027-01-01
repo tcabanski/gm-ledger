@@ -16,5 +16,6 @@ Start here when working on GM Ledger.
 | [Acceptance matrix](acceptance.md) | Required evidence and regression checks per milestone |
 | [Parity inventory](parity-inventory.json) | Machine-readable pinned reference behavior inventory |
 | [Development guide](development.md) | Local builds, automated checks, advanced editorial and import commands |
+| [Hosting runbook](hosting.md) | Hosted server/worker deployment boundaries, permissions, environment files, TLS, health, backup and rollback |
 | [Implementation handoff](../HANDOFF.md) | Current milestone state, recorded evidence and remaining gaps |
 | [License](../LICENSE) | GNU GPL v3 text and project licensing scope |

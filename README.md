@@ -2,7 +2,7 @@
 
 GM Ledger is a tabletop campaign ledger for game masters, players, and helpers: schedule sessions, keep the cast and attendance straight, and optionally review private recaps before sharing them. One campaign, one cast, one session history; a player checking a date never waits for recording processing.
 
-**Early development, not production.** The local demo uses a fake sign-in provider and synthetic data, with no live sign-in, no real Discord connection or delivery, and no publication workflow.
+**Early development, not production.** The local demo uses a fake sign-in provider and synthetic data, with no live sign-in, no real Discord connection or delivery, and no publication workflow. Hosted operation is a separate, explicitly configured mode documented in the [hosting runbook](docs/hosting.md): no fake provider, synthetic editorial switches, automatic publication or message delivery.
 
 ## What works in the demo
 

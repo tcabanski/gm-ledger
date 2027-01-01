@@ -22,11 +22,17 @@ import (
 
 const maxJSONBytes = 16 << 10
 
+type DiscordOAuthConfig struct {
+	ClientID     string
+	ClientSecret string
+}
+
 type App struct {
 	Store                    *Store
 	Origin, Provider         string
 	WorkerFolderID           string
 	Assets                   fs.FS
+	DiscordOAuth             *DiscordOAuthConfig
 	DiscordPublicKey         string
 	DiscordAppID             string
 	Notify                   NotificationSender
@@ -58,20 +64,38 @@ func (a *App) Handler() (http.Handler, error) {
 	if err != nil || info.IsDir() {
 		return nil, errors.New("ledger: web assets are missing index.html")
 	}
-	host, err := validateOrigin(a.Origin)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := validateOrigin(a.Provider); err != nil {
-		return nil, err
-	}
-	if a.Origin == a.Provider {
-		return nil, errors.New("ledger: Origin and Provider must differ")
+	hosted := a.DiscordOAuth != nil
+	var host string
+	if hosted {
+		if err := validateDiscordOAuthConfig(a.DiscordOAuth); err != nil {
+			return nil, err
+		}
+		host, err = ValidateHostedOrigin(a.Origin)
+		if err != nil {
+			return nil, err
+		}
+		if a.Provider != "" {
+			return nil, errors.New("ledger: hosted OAuth must not configure a synthetic provider")
+		}
+		if a.DiscordPublicKey != "" || a.DiscordAppID != "" {
+			return nil, errors.New("ledger: hosted OAuth must not configure Discord interactions")
+		}
+	} else {
+		host, err = validateOrigin(a.Origin)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := validateOrigin(a.Provider); err != nil {
+			return nil, err
+		}
+		if a.Origin == a.Provider {
+			return nil, errors.New("ledger: Origin and Provider must differ")
+		}
 	}
 	if a.WorkerFolderID != "" && !ValidDigest(a.WorkerFolderID) {
 		return nil, errors.New("ledger: worker folder ID must be 64 lowercase hex")
 	}
-	if a.DiscordPublicKey != "" {
+	if !hosted && a.DiscordPublicKey != "" {
 		if _, err := parseDiscordPublicKey(a.DiscordPublicKey); err != nil {
 			return nil, err
 		}
@@ -131,7 +155,7 @@ func (a *App) Handler() (http.Handler, error) {
 		mux.HandleFunc("POST /api/worker/v1/editorial/preview/claim", app.claimEditorialPreview)
 		mux.HandleFunc("POST /api/worker/v1/editorial/preview/{request}", app.settleEditorialPreview)
 	}
-	if app.DiscordPublicKey != "" {
+	if !hosted && app.DiscordPublicKey != "" {
 		mux.HandleFunc("POST /api/discord/interactions", app.discordInteraction)
 	}
 	mux.HandleFunc("GET /api/campaigns/{id}/inspection", app.getInspection)
@@ -143,7 +167,7 @@ func (a *App) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /api/worker/v1/jobs/{id}/renew", app.renewWorkerJob)
 	mux.HandleFunc("POST /api/worker/v1/jobs/{id}/events", app.postWorkerEvent)
 	mux.HandleFunc("POST /api/worker/v1/jobs/{id}/settle", app.settleWorkerJob)
-	return guard(mux, host), nil
+	return guard(mux, host, hosted), nil
 }
 
 func (a *App) index(w http.ResponseWriter, r *http.Request) {
@@ -201,10 +225,81 @@ func validateOrigin(raw string) (string, error) {
 	return host + ":" + port, nil
 }
 
-func guard(next http.Handler, host string) http.Handler {
+func ValidateHostedOrigin(raw string) (string, error) {
+	const prefix = "https://"
+	const invalid = "ledger: origin must be a canonical https DNS origin"
+	if !strings.HasPrefix(raw, prefix) {
+		return "", errors.New(invalid)
+	}
+	rest := strings.TrimPrefix(raw, prefix)
+	if rest == "" || len(rest) > 260 {
+		return "", errors.New(invalid)
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':') {
+			return "", errors.New(invalid)
+		}
+	}
+	host, port := rest, ""
+	if strings.Contains(rest, ":") {
+		if strings.Count(rest, ":") != 1 {
+			return "", errors.New(invalid)
+		}
+		host, port, _ = strings.Cut(rest, ":")
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port || n == 443 {
+			return "", errors.New("ledger: hosted origin port must be canonical nondefault 1-65535")
+		}
+	}
+	if err := validateHostedDNSHost(host); err != nil {
+		return "", err
+	}
+	if port != "" {
+		return host + ":" + port, nil
+	}
+	return host, nil
+}
+
+func validateHostedDNSHost(host string) error {
+	const invalid = "ledger: origin must be a canonical https DNS origin"
+	if host == "" || len(host) > 253 || net.ParseIP(host) != nil {
+		return errors.New(invalid)
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return errors.New(invalid)
+	}
+	lastLetter := false
+	for i, label := range labels {
+		if len(label) < 1 || len(label) > 63 ||
+			label[0] == '-' || label[len(label)-1] == '-' {
+			return errors.New(invalid)
+		}
+		for j := 0; j < len(label); j++ {
+			c := label[j]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return errors.New(invalid)
+			}
+			if i == len(labels)-1 && c >= 'a' && c <= 'z' {
+				lastLetter = true
+			}
+		}
+	}
+	if !lastLetter {
+		return errors.New(invalid)
+	}
+	return nil
+}
+
+func guard(next http.Handler, host string, hosted ...bool) http.Handler {
+	isHosted := len(hosted) > 0 && hosted[0]
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'; script-src 'self'")
+		if isHosted {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		p := r.URL.Path
 		if p == "/api" || strings.HasPrefix(p, "/api/") ||
 			p == "/auth" || strings.HasPrefix(p, "/auth/") {

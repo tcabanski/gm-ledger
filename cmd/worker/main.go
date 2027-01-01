@@ -30,20 +30,27 @@ import (
 	"unicode/utf8"
 
 	"gm-ledger/internal/editorial"
+	"gm-ledger/internal/ledger"
 )
 
 const (
-	markerName      = ".gm-ledger-synthetic"
-	heartbeatPeriod = time.Second
-	pollPeriod      = 250 * time.Millisecond
-	requestTimeout  = 4 * time.Second
-	dialTimeout     = time.Second
-	retryAttempts   = 3
-	maxJSONBody     = 64 << 10
-	maxMarkerBytes  = 1 << 10
+	markerName             = ".gm-ledger-synthetic"
+	hostedMarkerName       = ".gm-ledger-hosted"
+	workerTokenFileEnv     = "LEDGER_WORKER_TOKEN_FILE"
+	maxWorkerTokenFileSize = 1 << 10
+	heartbeatPeriod        = time.Second
+	pollPeriod             = 250 * time.Millisecond
+	requestTimeout         = 4 * time.Second
+	dialTimeout            = time.Second
+	retryAttempts          = 3
+	maxJSONBody            = 64 << 10
+	maxMarkerBytes         = 1 << 10
 )
 
-var environmentPattern = regexp.MustCompile(`^synthetic-[a-z0-9-]{1,40}$`)
+var (
+	environmentPattern       = regexp.MustCompile(`^synthetic-[a-z0-9-]{1,40}$`)
+	hostedEnvironmentPattern = regexp.MustCompile(`^hosted-[a-z0-9-]{1,40}$`)
+)
 
 type workerHeartbeat struct {
 	FolderID string `json:"folderId"`
@@ -163,7 +170,21 @@ func requireOwnerOnly(info os.FileInfo, label string) error {
 	return nil
 }
 
+func requireOwnerOnlyFile(info os.FileInfo, label string) error {
+	if info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("%s must be owner-only (0600)", label)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s must be owned by the current user", label)
+	}
+	return nil
+}
+
 func validateRoot(raw, environment string) (string, error) {
+	if hostedEnvironmentPattern.MatchString(environment) {
+		return validateHostedRoot(raw, environment)
+	}
 	if raw == "" || !filepath.IsAbs(raw) || raw == string(filepath.Separator) || filepath.Clean(raw) != raw {
 		return "", fail("config", "LEDGER_SANDBOX must be absolute and canonical")
 	}
@@ -194,6 +215,84 @@ func validateRoot(raw, environment string) (string, error) {
 		return "", fail("config", "synthetic marker does not match LEDGER_ENV")
 	}
 	return raw, nil
+}
+
+func validateHostedRoot(raw, environment string) (string, error) {
+	if raw == "" || !filepath.IsAbs(raw) || raw == string(filepath.Separator) || filepath.Clean(raw) != raw {
+		return "", fail("config", "LEDGER_SANDBOX must be absolute and canonical")
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil || resolved != raw {
+		return "", fail("config", "LEDGER_SANDBOX must not contain symlinks")
+	}
+	info, err := os.Lstat(raw)
+	if err != nil {
+		return "", fail("config", "cannot inspect LEDGER_SANDBOX")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fail("config", "LEDGER_SANDBOX must be a directory, not a symlink")
+	}
+	if err := requireOwnerOnly(info, "sandbox root"); err != nil {
+		return "", fail("config", err.Error())
+	}
+	markerPath := filepath.Join(raw, hostedMarkerName)
+	markerInfo, err := os.Lstat(markerPath)
+	if err != nil {
+		return "", fail("config", "hosted marker is missing")
+	}
+	if markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
+		return "", fail("config", "hosted marker must be a regular file")
+	}
+	if err := requireOwnerOnlyFile(markerInfo, "hosted marker"); err != nil {
+		return "", fail("config", err.Error())
+	}
+	marker, err := os.ReadFile(markerPath)
+	if err != nil || len(marker) == 0 || len(marker) > maxMarkerBytes || strings.TrimRight(string(marker), "\r\n") != environment {
+		return "", fail("config", "hosted marker does not match LEDGER_ENV")
+	}
+	return raw, nil
+}
+
+func loadHostedWorkerTokenFile(path string) (string, error) {
+	const label = "worker token file"
+	if path == "" || !filepath.IsAbs(path) || path == string(filepath.Separator) || filepath.Clean(path) != path {
+		return "", fail("config", label+" path must be absolute and canonical")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != path {
+		return "", fail("config", label+" must not contain symlinks")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fail("config", label+" must be a regular file")
+	}
+	if err := requireOwnerOnlyFile(info, label); err != nil {
+		return "", fail("config", err.Error())
+	}
+	if info.Size() <= 0 || info.Size() > maxWorkerTokenFileSize {
+		return "", fail("config", label+" has invalid size")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fail("config", label+" is unavailable")
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", fail("config", label+" changed while opening")
+	}
+	if err := requireOwnerOnlyFile(opened, label); err != nil {
+		return "", fail("config", err.Error())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkerTokenFileSize+1))
+	if err != nil || len(data) == 0 || len(data) > maxWorkerTokenFileSize {
+		return "", fail("config", label+" has invalid size")
+	}
+	token := strings.TrimRight(string(data), "\r\n")
+	if !ledger.ValidDigest(token) {
+		return "", fail("config", label+" must contain 64 lowercase hex")
+	}
+	return token, nil
 }
 
 func validateFolder(root *os.Root, label string) error {
@@ -485,6 +584,17 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func run(ctx context.Context) error {
+	runtime := os.Getenv("LEDGER_RUNTIME")
+	if runtime == "hosted" {
+		return runHosted(ctx)
+	}
+	if runtime != "" {
+		return fail("config", "LEDGER_RUNTIME must be hosted when set")
+	}
+	return runSynthetic(ctx)
+}
+
+func runSynthetic(ctx context.Context) error {
 	editorialActive, err := syntheticEditorialEnabled()
 	if err != nil {
 		return err
@@ -583,6 +693,10 @@ func run(ctx context.Context) error {
 		client:   client,
 		logger:   log.New(os.Stderr, "worker: ", log.LstdFlags|log.LUTC),
 	}
+	return w.runLoop(ctx, editorialActive, modelEditorial, managedEditorial)
+}
+
+func (w *worker) runLoop(ctx context.Context, editorialActive, modelEditorial, managedEditorial bool) error {
 	if editorialActive || modelEditorial {
 		if err := w.initEditorialState(); err != nil {
 			return fail("config", "editorial state must be an owner-only directory without links")
@@ -591,6 +705,7 @@ func run(ctx context.Context) error {
 	var modelSetup *editorialModelSetup
 	var managedSetup *managedEditorialSetup
 	if modelEditorial {
+		var err error
 		if managedEditorial {
 			managedSetup, err = w.loadManagedEditorialSetup()
 			if err != nil {
@@ -749,28 +864,186 @@ func run(ctx context.Context) error {
 	}
 }
 
+func hostedManagedOptIn() (bool, error) {
+	model := os.Getenv(modelEditorialFlagEnv)
+	managed := os.Getenv(managedEditorialFlagEnv)
+	if model == "" && managed == "" {
+		return false, nil
+	}
+	if model != "1" {
+		return false, fail("config", "LEDGER_MODEL_EDITORIAL must be 1 with LEDGER_MANAGED_EDITORIAL=1 in hosted runtime")
+	}
+	if managed != "1" {
+		return false, fail("config", "LEDGER_MANAGED_EDITORIAL must be 1 with LEDGER_MODEL_EDITORIAL=1 in hosted runtime")
+	}
+	return true, nil
+}
+
+func rejectHostedSyntheticEnv() error {
+	for _, name := range []string{
+		"LEDGER_SYNTHETIC_EDITORIAL",
+		"LEDGER_EDITORIAL_MODEL_SETTINGS",
+		"LEDGER_EDITORIAL_PREFLIGHT",
+		"LEDGER_EDITORIAL_DRIVE_TEST_ORIGIN",
+		"LEDGER_EDITORIAL_DRIVE_TEST_TOKEN_ORIGIN",
+		"LEDGER_WORKER_TOKEN",
+		"LEDGER_M4_REHEARSAL",
+		"LEDGER_M4_REHEARSAL_ENV",
+		"LEDGER_PROVIDER_ORIGIN",
+		"LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY",
+		"LEDGER_DISCORD_SYNTHETIC_APP_ID",
+	} {
+		if os.Getenv(name) != "" {
+			return fail("config", name+" is not supported with LEDGER_RUNTIME=hosted")
+		}
+	}
+	if os.Getenv(modelEditorialFlagEnv) != "1" || os.Getenv(managedEditorialFlagEnv) != "1" {
+		for _, name := range []string{modelEditorialEndpointEnv, modelEditorialCredentialEnv} {
+			if os.Getenv(name) != "" {
+				return fail("config", name+" is not supported with LEDGER_RUNTIME=hosted")
+			}
+		}
+	}
+	return nil
+}
+
+func hostedWorkerDialAddr(target string) string {
+	if strings.Contains(target, ":") {
+		return target
+	}
+	return target + ":443"
+}
+
+func newHostedWorkerTransport(dialAddr string) *http.Transport {
+	return &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if (network != "tcp" && network != "tcp4" && network != "tcp6") || address != dialAddr {
+				return nil, errors.New("unexpected dial target")
+			}
+			dialer := net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+			return dialer.DialContext(ctx, network, dialAddr)
+		},
+		TLSHandshakeTimeout:   requestTimeout,
+		ResponseHeaderTimeout: requestTimeout,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          2,
+		MaxIdleConnsPerHost:   2,
+	}
+}
+
+func newHostedWorkerClient(target string) (*http.Client, func()) {
+	transport := newHostedWorkerTransport(hostedWorkerDialAddr(target))
+	client := &http.Client{
+		Timeout:   requestTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client, transport.CloseIdleConnections
+}
+
+func runHosted(ctx context.Context, args ...string) error {
+	if len(args) > 0 {
+		return fail("config", "hosted worker supports no subcommands")
+	}
+	managedEditorial, err := hostedManagedOptIn()
+	if err != nil {
+		return err
+	}
+	if err := rejectHostedSyntheticEnv(); err != nil {
+		return err
+	}
+	rootPath, err := requireEnv("LEDGER_SANDBOX")
+	if err != nil {
+		return err
+	}
+	environment, err := requireEnv("LEDGER_ENV")
+	if err != nil {
+		return err
+	}
+	if !hostedEnvironmentPattern.MatchString(environment) {
+		return fail("config", "LEDGER_ENV must be hosted-<lowercase>")
+	}
+	label, err := requireEnv("LEDGER_FOLDER_LABEL")
+	if err != nil {
+		return err
+	}
+	if !validLabel(label) {
+		return fail("config", "LEDGER_FOLDER_LABEL must be a single safe path component")
+	}
+	origin, err := requireEnv("LEDGER_ORIGIN")
+	if err != nil {
+		return err
+	}
+	target, err := ledger.ValidateHostedOrigin(origin)
+	if err != nil {
+		return fail("config", "LEDGER_ORIGIN must be a canonical https DNS origin")
+	}
+	tokenPath, err := requireEnv(workerTokenFileEnv)
+	if err != nil {
+		return err
+	}
+	token, err := loadHostedWorkerTokenFile(tokenPath)
+	if err != nil {
+		return err
+	}
+	if _, err := validateHostedRoot(rootPath, environment); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return fail("config", "cannot open sandbox root")
+	}
+	defer func() { _ = root.Close() }()
+	if err := validateFolder(root, label); err != nil {
+		return err
+	}
+
+	client, closeIdle := newHostedWorkerClient(target)
+	defer closeIdle()
+	w := &worker{
+		base:     origin,
+		token:    token,
+		env:      environment,
+		label:    label,
+		folderID: digest(environment + "\n" + label),
+		rootPath: rootPath,
+		root:     root,
+		client:   client,
+		logger:   log.New(os.Stderr, "worker: ", log.LstdFlags|log.LUTC),
+	}
+
+	return w.runLoop(ctx, false, managedEditorial, managedEditorial)
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
 	args := os.Args[1:]
 	var err error
-	switch {
-	case len(args) == 0:
-		err = run(ctx)
-	case len(args) == 2 && args[0] == "editorial":
-		err = runEditorial(ctx, args[1])
-	case len(args) == 2 && args[0] == "release-preview":
-		err = runReleasePreview(args[1])
-	case (len(args) == 3 || len(args) == 4) && args[0] == "release-apply":
-		edition := ""
-		if len(args) == 4 {
-			edition = args[3]
+	if os.Getenv("LEDGER_RUNTIME") == "hosted" && len(args) > 0 {
+		err = fail("config", "hosted worker supports no subcommands")
+	} else {
+		switch {
+		case len(args) == 0:
+			err = run(ctx)
+		case len(args) == 2 && args[0] == "editorial":
+			err = runEditorial(ctx, args[1])
+		case len(args) == 2 && args[0] == "release-preview":
+			err = runReleasePreview(args[1])
+		case (len(args) == 3 || len(args) == 4) && args[0] == "release-apply":
+			edition := ""
+			if len(args) == 4 {
+				edition = args[3]
+			}
+			err = runReleaseApply(args[1], args[2], edition)
+		default:
+			fmt.Fprintln(os.Stderr, "worker: usage: worker [editorial <absolute-manifest.json>] [release-preview <absolute-manifest.json>] [release-apply <absolute-manifest.json> <preview-hash> [edition]]")
+			os.Exit(2)
 		}
-		err = runReleaseApply(args[1], args[2], edition)
-	default:
-		fmt.Fprintln(os.Stderr, "worker: usage: worker [editorial <absolute-manifest.json>] [release-preview <absolute-manifest.json>] [release-apply <absolute-manifest.json> <preview-hash> [edition]]")
-		os.Exit(2)
 	}
 	if err != nil {
 		var fatal *fatalError
