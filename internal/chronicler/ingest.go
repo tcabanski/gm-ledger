@@ -24,6 +24,7 @@ type CampaignSettings struct {
 	FoundryPosting      bool   `json:"foundryPosting"`
 	UpdateNextTitle     bool   `json:"updateNextTitle"`
 	UpdateNextTeaser    bool   `json:"updateNextTeaser"`
+	GenerateTeaser      *bool  `json:"generateTeaser,omitempty"`
 	FixedTeaser         string `json:"fixedTeaser"`
 	NotesDelivery       bool   `json:"notesDelivery"`
 	PrepDelivery        bool   `json:"prepDelivery"`

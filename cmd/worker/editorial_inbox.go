@@ -458,6 +458,9 @@ func (w *worker) loadManagedEditorialSetup() (*managedEditorialSetup, error) {
 			!validEditorialModelLabel(campaign.Folder, 240) || !editorialCampaignFolder(campaign.Folder) {
 			return nil, fail("config", "editorial managed configuration rejected")
 		}
+		if _, ok := w.folderForLabel(campaign.Folder); !ok {
+			return nil, fail("config", "editorial managed configuration rejected")
+		}
 		if _, duplicate := bindings[campaign.CampaignID]; duplicate || folders[campaign.Folder] {
 			return nil, fail("config", "editorial managed configuration rejected")
 		}
@@ -866,6 +869,14 @@ func (w *worker) publishManagedSpool(ctx context.Context, rootPath, tempRel, fin
 	return true, nil
 }
 
+func (w *worker) managedFolderMatches(binding managedEditorialBinding, in editorial.Input) bool {
+	if !validEditorialModelLabel(binding.Folder, 240) || !editorialCampaignFolder(binding.Folder) {
+		return false
+	}
+	folder, ok := w.claimedFolder(in.FolderID, binding.Folder)
+	return ok && folder.label == binding.Folder
+}
+
 func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEditorialSetup, in editorial.Input) editorial.ScanResult {
 	stateUnavailable := editorial.ScanResult{Reason: "state_unavailable"}
 	if ctx == nil {
@@ -875,8 +886,7 @@ func (w *worker) discoverManagedRecordings(ctx context.Context, cfg *managedEdit
 		return stateUnavailable
 	}
 	binding, ok := cfg.bindings[in.CampaignID]
-	if !ok || binding.CampaignID != in.CampaignID || !validEditorialModelLabel(binding.Folder, 240) ||
-		!editorialCampaignFolder(binding.Folder) ||
+	if !ok || binding.CampaignID != in.CampaignID || !w.managedFolderMatches(binding, in) ||
 		(binding.InboxDir == "" && binding.Drive == nil) ||
 		(binding.Drive != nil && !binding.Drive.validConfig()) ||
 		cfg.VaultDir == "" || cfg.ModelsPath == "" {
@@ -1148,8 +1158,7 @@ func (w *worker) prepareManagedEditorialClaim(ctx context.Context, cfg *managedE
 		return nil, stateUnavailable
 	}
 	binding, ok := cfg.bindings[in.CampaignID]
-	if !ok || binding.CampaignID != in.CampaignID || !validEditorialModelLabel(binding.Folder, 240) ||
-		!editorialCampaignFolder(binding.Folder) ||
+	if !ok || binding.CampaignID != in.CampaignID || !w.managedFolderMatches(binding, in) ||
 		(binding.InboxDir == "" && binding.Drive == nil && !claim.Resume) ||
 		(binding.Drive != nil && !binding.Drive.validConfig()) ||
 		cfg.VaultDir == "" || cfg.ModelsPath == "" || cfg.ModelEndpoint == "" || cfg.CredentialEnv == "" {

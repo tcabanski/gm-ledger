@@ -3,9 +3,55 @@
 package ledger
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestHostedCastRosterReadiness(t *testing.T) {
+	if !hostedCastRosterReady(2, 1, 1, 0, true) {
+		t.Fatal("valid roster rejected")
+	}
+	for _, tc := range []struct {
+		name                                 string
+		active, gmSeats, players, invalidIDs int
+		gmAligned                            bool
+	}{
+		{"empty", 0, 0, 0, 0, false},
+		{"missing GM", 1, 0, 1, 0, false},
+		{"missing player", 1, 1, 0, 0, true},
+		{"non-numeric Discord ID", 2, 1, 1, 1, true},
+		{"unaligned GM", 2, 1, 1, 0, false},
+	} {
+		if hostedCastRosterReady(tc.active, tc.gmSeats, tc.players, tc.invalidIDs, tc.gmAligned) {
+			t.Fatalf("%s roster accepted", tc.name)
+		}
+	}
+	if !editorialCastNumericID("123456789012345678") || editorialCastNumericID("player-1") ||
+		editorialCastNumericID("") {
+		t.Fatal("cast numeric ID helper mismatch with editorial queue")
+	}
+}
+
+func TestPublicScheduleViewOmitsPrivateSettings(t *testing.T) {
+	campaign := scheduleCampaign{
+		ID: "campaign-public", Name: "Public", ShortName: "Pub", System: "Synthetic",
+		Status: "active", Revision: 3,
+	}
+	raw, err := json.Marshal(campaign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{
+		"settings", "guildId", "schedulingChannelId", "notesChannelId",
+		"recordingChannelId", "documentFolder", "calendarId", "fixedTeaser",
+	} {
+		if strings.Contains(string(raw), `"`+private+`"`) {
+			t.Fatalf("public campaign view exposed %s: %s", private, raw)
+		}
+	}
+}
 
 func TestScheduleCampaignControlHelpers(t *testing.T) {
 	if scheduleModeKind("read") != scheduleModeRead || scheduleModeKind("write") != scheduleModeWrite {

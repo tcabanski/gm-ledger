@@ -69,6 +69,10 @@ func (w *worker) claimManagedScanJob(ctx context.Context, setup *managedEditoria
 	if err := strictEditorialJSON(body, &claim); err != nil || !validManagedScanClaim(&claim) {
 		return nil, errors.New("editorial scan claim invalid")
 	}
+	binding, ok := setup.bindings[claim.CampaignID]
+	if !ok || binding.CampaignID != claim.CampaignID || !w.managedFolderMatches(binding, claim.Input) {
+		return nil, errors.New("editorial scan claim invalid")
+	}
 	return &claim, nil
 }
 
@@ -98,6 +102,11 @@ func (w *worker) postManagedScanSettlement(ctx context.Context, claim *editorial
 
 func (w *worker) processManagedScanClaim(ctx context.Context, setup *managedEditorialSetup, claim *editorial.ScanRequest) {
 	if setup == nil || !validManagedScanClaim(claim) {
+		w.logger.Printf("editorial scan rejected")
+		return
+	}
+	binding, ok := setup.bindings[claim.CampaignID]
+	if !ok || binding.CampaignID != claim.CampaignID || !w.managedFolderMatches(binding, claim.Input) {
 		w.logger.Printf("editorial scan rejected")
 		return
 	}
@@ -163,8 +172,7 @@ func (w *worker) claimManagedEditorialModelJob(ctx context.Context, setup *manag
 		return nil, errors.New("editorial claim invalid")
 	}
 	binding, ok := setup.bindings[in.CampaignID]
-	if !ok || binding.CampaignID != in.CampaignID || !validEditorialModelLabel(binding.Folder, 240) ||
-		!editorialCampaignFolder(binding.Folder) ||
+	if !ok || binding.CampaignID != in.CampaignID || !w.managedFolderMatches(binding, in) ||
 		(binding.InboxDir == "" && binding.Drive == nil) ||
 		(binding.Drive != nil && !binding.Drive.validConfig()) {
 		return nil, errors.New("editorial claim invalid")

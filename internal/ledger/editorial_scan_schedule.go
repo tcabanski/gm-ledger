@@ -322,8 +322,8 @@ func (a App) enqueueEligibleManagedScan(ctx context.Context, tx *sql.Tx, campaig
 	if err != nil {
 		return managedScanRunResult{}, err
 	}
-	if status != "active" || mode != "full" ||
-		a.WorkerFolderID == "" || workerID != campaignWorkerID || folderID != a.WorkerFolderID {
+	if status != "active" || mode != "full" || !a.hasWorkerFolder() ||
+		workerID != campaignWorkerID || !a.workerFolderAllowed(folderID) {
 		return managedScanRunResult{}, nil
 	}
 	granted, err := editorialFolderGranted(ctx, tx, campaignWorkerID, folderID, a.Store.Environment)
@@ -357,7 +357,7 @@ func (a App) enqueueEligibleManagedScan(ctx context.Context, tx *sql.Tx, campaig
 	if err != nil {
 		return managedScanRunResult{}, err
 	}
-	if _, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.WorkerFolderID, a.Store.Environment, true); err != nil {
+	if _, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.workerFolderIDs(), a.Store.Environment, true); err != nil {
 		var ae *apiError
 		if errors.As(err, &ae) {
 			return managedScanRunResult{}, nil
@@ -560,7 +560,7 @@ func (a App) runManagedScanTickCampaign(ctx context.Context, campaignID string, 
 		return err
 	}
 	if status != "active" || mode != "full" ||
-		a.WorkerFolderID == "" || workerID != campaignWorkerID || folderID != a.WorkerFolderID {
+		!a.hasWorkerFolder() || workerID != campaignWorkerID || !a.workerFolderAllowed(folderID) {
 		return nil
 	}
 	granted, err := editorialFolderGranted(txCtx, tx, campaignWorkerID, folderID, a.Store.Environment)

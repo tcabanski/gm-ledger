@@ -383,10 +383,17 @@ func (w *worker) loadEditorialEdition(runID string) (*editorial.Edition, error) 
 }
 
 func (w *worker) readEditorialSource() ([]byte, error) {
-	if err := validateFolder(w.root, w.label); err != nil {
+	return w.readEditorialSourceForLabel(w.label)
+}
+
+func (w *worker) readEditorialSourceForLabel(label string) ([]byte, error) {
+	if !validLabel(label) {
+		return nil, errors.New("invalid folder label")
+	}
+	if err := validateFolder(w.root, label); err != nil {
 		return nil, err
 	}
-	rel := path.Join("source", w.label, editorialFixtureName)
+	rel := path.Join("source", label, editorialFixtureName)
 	info, err := w.root.Lstat(rel)
 	if err != nil {
 		return nil, err
@@ -537,7 +544,13 @@ func (w *worker) processEditorialClaim(ctx context.Context, claim *editorial.Cla
 		_ = w.postEditorialSettlement(ctx, claim.ID, editorial.Settlement{Attempt: claim.Attempt, Status: "held", Reason: "state_unavailable"})
 		return
 	}
-	data, err := w.readEditorialSource()
+	folder, ok := w.claimedFolder(claim.Input.FolderID, "")
+	if !ok {
+		w.logger.Printf("editorial source rejected")
+		_ = w.postEditorialSettlement(ctx, claim.ID, editorial.Settlement{Attempt: claim.Attempt, Status: "held", Reason: "source_rejected"})
+		return
+	}
+	data, err := w.readEditorialSourceForLabel(folder.label)
 	if err != nil {
 		w.logger.Printf("editorial source rejected")
 		_ = w.postEditorialSettlement(ctx, claim.ID, editorial.Settlement{Attempt: claim.Attempt, Status: "held", Reason: "source_rejected"})

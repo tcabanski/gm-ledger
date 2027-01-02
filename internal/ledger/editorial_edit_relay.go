@@ -447,37 +447,44 @@ func (a App) getEditorialEdit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *editorialEditPending) (editorial.EditClaim, error) {
-	var runID, status, mode, inputRaw string
+	var runID, status, mode, inputRaw, folderID, folderLabel string
 	var revisionMatch, designated, folderScoped, actorSession, actorAdmin bool
 	err := tx.QueryRowContext(ctx, `
 		select r.id, r.status,
 			case when r.input->>'mode' = 'model' then 'model' else '' end,
 			r.input::text,
 			r.revision = c.revision,
-			r.worker_id = $4 and c.worker_id = $4 and coalesce(c.folder_id, '') = $5,
+			r.worker_id = $4 and c.worker_id = $4 and coalesce(c.folder_id, '') = ANY($10::text[]),
 			exists (
 				select 1
 				from worker_folder f
 				join worker w on w.id = f.worker_id
-				where f.worker_id = $4 and f.id = $5 and w.environment = $6
+				where f.worker_id = $4 and f.id = c.folder_id and w.environment = $5
 			),
 			exists (
 				select 1
 				from login_session s
-				where s.token_hash = $7 and s.expires_at > now()
-					and s.account_id = $8 and s.mode = 'normal' and s.mode = $9
-					and coalesce(s.acting_account_id, s.account_id) = $10
+				where s.token_hash = $6 and s.expires_at > now()
+					and s.account_id = $7 and s.mode = 'normal' and s.mode = $8
+					and coalesce(s.acting_account_id, s.account_id) = $9
 			),
-			exists (select 1 from operator_grant g where g.account_id = $8)
+			exists (select 1 from operator_grant g where g.account_id = $7),
+			coalesce(c.folder_id, ''),
+			coalesce((
+				select f.label
+				from worker_folder f
+				where f.worker_id = $4 and f.id = c.folder_id
+			), '')
 		from editorial_run r
 		join campaign c on c.id = r.campaign_id
 		join slot s on s.campaign_id = r.campaign_id and s.id = r.slot_id
 		where r.campaign_id = $1 and r.slot_id = $2 and r.id = $3`,
 		pending.CampaignID, pending.SlotID, pending.RunID,
-		campaignWorkerID, a.WorkerFolderID, a.Store.Environment,
+		campaignWorkerID, a.Store.Environment,
 		pending.Actor.sessionHash, pending.Actor.real, pending.Actor.mode, pending.Actor.effective,
+		a.workerFolderIDs(),
 	).Scan(&runID, &status, &mode, &inputRaw, &revisionMatch, &designated,
-		&folderScoped, &actorSession, &actorAdmin)
+		&folderScoped, &actorSession, &actorAdmin, &folderID, &folderLabel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return editorial.EditClaim{}, editorialUnavailable()
 	}
@@ -490,7 +497,9 @@ func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *ed
 	if !revisionMatch {
 		return editorial.EditClaim{}, scheduleConflict("stale_revision")
 	}
-	if !designated || !folderScoped || mode != "model" {
+	if !designated || !folderScoped || mode != "model" ||
+		!workerFolderIn(a.workerFolderIDs(), folderID) ||
+		!workerFolderMatchesDigest(a.Store.Environment, folderID, folderLabel) {
 		return editorial.EditClaim{}, scheduleForbidden()
 	}
 	if pending.Actor.mode != "normal" || pending.Actor.effective == "" ||
@@ -501,6 +510,7 @@ func (a App) loadEditorialEditClaim(ctx context.Context, tx *sql.Tx, pending *ed
 	if err := json.Unmarshal([]byte(inputRaw), &input); err != nil {
 		return editorial.EditClaim{}, err
 	}
+	input.FolderID = folderID
 	return editorial.EditClaim{
 		ID:          pending.ID,
 		RunID:       runID,

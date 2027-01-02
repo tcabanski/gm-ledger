@@ -254,36 +254,46 @@ func (a App) checkEditorialModelView(r *http.Request, campaignID, slotID string,
 	if !editorialPreviewAccess(actor, campaign) {
 		return scheduleForbidden()
 	}
-	if a.WorkerFolderID == "" {
+	folderIDs := a.workerFolderIDs()
+	if len(folderIDs) == 0 {
 		return modelViewUnavailable()
 	}
 	var designated, slotExists, workerReady bool
+	var folderID, folderLabel string
 	err = tx.QueryRowContext(ctx, `
 		select
-			coalesce(c.worker_id, '') = $2 and coalesce(c.folder_id, '') = $3,
+			coalesce(c.worker_id, '') = $2 and coalesce(c.folder_id, '') = ANY($5::text[]),
 			exists (
 				select 1 from slot s
-				where s.campaign_id = c.id and s.id = $4
+				where s.campaign_id = c.id and s.id = $3
 			),
 			exists (
 				select 1
 				from worker w
-				join worker_folder f on f.worker_id = w.id and f.id = $3
+				join worker_folder f on f.worker_id = w.id and f.id = c.folder_id
 				where w.id = $2
-					and w.environment = $5
+					and w.environment = $4
 					and w.last_seen > now() - interval '8 seconds'
-			)
+			),
+			coalesce(c.folder_id, ''),
+			coalesce((
+				select f.label
+				from worker_folder f
+				where f.worker_id = $2 and f.id = c.folder_id
+			), '')
 		from campaign c
 		where c.id = $1`,
-		campaignID, campaignWorkerID, a.WorkerFolderID, slotID, a.Store.Environment,
-	).Scan(&designated, &slotExists, &workerReady)
+		campaignID, campaignWorkerID, slotID, a.Store.Environment, folderIDs,
+	).Scan(&designated, &slotExists, &workerReady, &folderID, &folderLabel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return modelViewUnavailable()
 	}
 	if err != nil {
 		return err
 	}
-	if !slotExists || !designated || !workerReady {
+	if !slotExists || !designated || !workerReady ||
+		!workerFolderIn(folderIDs, folderID) ||
+		!workerFolderMatchesDigest(a.Store.Environment, folderID, folderLabel) {
 		return modelViewUnavailable()
 	}
 	if err := tx.Commit(); err != nil {
@@ -300,7 +310,8 @@ func (a App) checkEditorialModelViewPending(r *http.Request, pending editorialMo
 		pending.Actor.effective == "" {
 		return scheduleForbidden()
 	}
-	if a.WorkerFolderID == "" {
+	folderIDs := a.workerFolderIDs()
+	if len(folderIDs) == 0 {
 		return modelViewUnavailable()
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), operationTimeout)
@@ -311,6 +322,7 @@ func (a App) checkEditorialModelViewPending(r *http.Request, pending editorialMo
 	}
 	defer func() { _ = tx.Rollback() }()
 	var sessionOK, operatorOK, designated, slotExists, workerReady bool
+	var folderID, folderLabel string
 	err = tx.QueryRowContext(ctx, `
 		select
 			exists (
@@ -327,24 +339,30 @@ func (a App) checkEditorialModelViewPending(r *http.Request, pending editorialMo
 				select 1 from operator_grant g
 				where g.account_id = $2
 			),
-			coalesce(c.worker_id, '') = $5 and coalesce(c.folder_id, '') = $6,
+			coalesce(c.worker_id, '') = $5 and coalesce(c.folder_id, '') = ANY($9::text[]),
 			exists (
 				select 1 from slot s
-				where s.campaign_id = c.id and s.id = $7
+				where s.campaign_id = c.id and s.id = $6
 			),
 			exists (
 				select 1
 				from worker w
-				join worker_folder f on f.worker_id = w.id and f.id = $6
+				join worker_folder f on f.worker_id = w.id and f.id = c.folder_id
 				where w.id = $5
-					and w.environment = $9
+					and w.environment = $8
 					and w.last_seen > now() - interval '8 seconds'
-			)
+			),
+			coalesce(c.folder_id, ''),
+			coalesce((
+				select f.label
+				from worker_folder f
+				where f.worker_id = $5 and f.id = c.folder_id
+			), '')
 		from campaign c
-		where c.id = $8`,
+		where c.id = $7`,
 		pending.Actor.sessionHash, pending.Actor.real, pending.Actor.mode, pending.Actor.effective,
-		campaignWorkerID, a.WorkerFolderID, pending.SlotID, pending.CampaignID, a.Store.Environment,
-	).Scan(&sessionOK, &operatorOK, &designated, &slotExists, &workerReady)
+		campaignWorkerID, pending.SlotID, pending.CampaignID, a.Store.Environment, folderIDs,
+	).Scan(&sessionOK, &operatorOK, &designated, &slotExists, &workerReady, &folderID, &folderLabel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return modelViewUnavailable()
 	}
@@ -354,7 +372,9 @@ func (a App) checkEditorialModelViewPending(r *http.Request, pending editorialMo
 	if !sessionOK || !operatorOK {
 		return scheduleForbidden()
 	}
-	if !slotExists || !designated || !workerReady {
+	if !slotExists || !designated || !workerReady ||
+		!workerFolderIn(folderIDs, folderID) ||
+		!workerFolderMatchesDigest(a.Store.Environment, folderID, folderLabel) {
 		return modelViewUnavailable()
 	}
 	if err := tx.Commit(); err != nil {

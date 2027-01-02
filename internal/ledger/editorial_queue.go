@@ -201,15 +201,20 @@ func editorialFolderGranted(ctx context.Context, tx *sql.Tx, workerID, folderID,
 	if workerID == "" || folderID == "" {
 		return false, nil
 	}
-	var granted bool
+	var label string
 	err := tx.QueryRowContext(ctx, `
-		select exists (
-			select 1
-			from worker_folder f
-			join worker w on w.id = f.worker_id
-			where f.worker_id = $1 and f.id = $2 and w.environment = $3
-		)`, workerID, folderID, environment).Scan(&granted)
-	return granted, err
+		select f.label
+		from worker_folder f
+		join worker w on w.id = f.worker_id
+		where f.worker_id = $1 and f.id = $2 and w.environment = $3`,
+		workerID, folderID, environment).Scan(&label)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return workerFolderMatchesDigest(environment, folderID, label), nil
 }
 
 func editorialCastNumericID(value string) bool {
@@ -224,23 +229,44 @@ func editorialCastNumericID(value string) bool {
 	return true
 }
 
-func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, workerFolderID, environment string, modelMode ...bool) (editorial.Input, error) {
+func editorialInputTimezone(slotTimezone, campaignTimezone string) string {
+	if timezone := strings.TrimSpace(slotTimezone); timezone != "" {
+		return timezone
+	}
+	if timezone := strings.TrimSpace(campaignTimezone); timezone != "" {
+		return timezone
+	}
+	return "UTC"
+}
+
+func editorialTeaserPolicy(settings scheduleSettings, document map[string]json.RawMessage) (bool, string) {
+	generate := true
+	if _, ok := document["generateTeaser"]; ok {
+		generate = settings.GenerateTeaser
+	}
+	return generate, strings.TrimSpace(settings.FixedTeaser)
+}
+
+func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID string, workerFolderIDs []string, environment string, modelMode ...bool) (editorial.Input, error) {
 	var workerID, folderID, gmID, mode, rawGuildID, rawRecordingChannelID string
-	var actualCampaignID, campaignName, campaignTimezone string
+	var actualCampaignID, campaignName, campaignTimezone, status string
 	err := tx.QueryRowContext(ctx, `
-		select id, name, coalesce(worker_id, ''), coalesce(folder_id, ''),
+		select id, name, status, coalesce(worker_id, ''), coalesce(folder_id, ''),
 			coalesce(gm_id, ''), coalesce(settings->>'mode', ''),
 			coalesce(settings->>'guildId', ''),
 			coalesce(settings->>'recordingChannelId', ''),
 			coalesce(settings->>'timezone', '')
 		from campaign
 		where id = $1`, campaignID,
-	).Scan(&actualCampaignID, &campaignName, &workerID, &folderID, &gmID, &mode, &rawGuildID, &rawRecordingChannelID, &campaignTimezone)
+	).Scan(&actualCampaignID, &campaignName, &status, &workerID, &folderID, &gmID, &mode, &rawGuildID, &rawRecordingChannelID, &campaignTimezone)
 	if err != nil {
 		return editorial.Input{}, err
 	}
+	if status != "active" {
+		return editorial.Input{}, editorialUnavailable()
+	}
 
-	if workerFolderID == "" || workerID != campaignWorkerID || folderID != workerFolderID {
+	if workerID != campaignWorkerID || !workerFolderIn(workerFolderIDs, folderID) {
 		return editorial.Input{}, editorialInvalidFolder()
 	}
 	granted, err := editorialFolderGranted(ctx, tx, campaignWorkerID, folderID, environment)
@@ -264,10 +290,10 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 
 	var start time.Time
 	var duration int
-	var actualSlotID string
+	var actualSlotID, slotTimezone string
 	var number int
 	err = tx.QueryRowContext(ctx, `
-		select id, start_at, duration_minutes, number
+		select id, start_at, duration_minutes, number, coalesce(timezone, '')
 		from slot
 		where campaign_id = $1 and id = $2
 			and number is not null
@@ -275,7 +301,7 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 			and not cancelled
 			and start_at + duration_minutes * interval '1 minute' < clock_timestamp()`,
 		campaignID, slotID,
-	).Scan(&actualSlotID, &start, &duration, &number)
+	).Scan(&actualSlotID, &start, &duration, &number, &slotTimezone)
 	if errors.Is(err, sql.ErrNoRows) {
 		return editorial.Input{}, calendarConflict()
 	}
@@ -332,6 +358,11 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 		return editorial.Input{}, editorialUnavailable()
 	}
 
+	settings, document, err := loadScheduleSettingsDocument(ctx, tx, campaignID)
+	if err != nil {
+		return editorial.Input{}, err
+	}
+	generateTeaser, fixedTeaser := editorialTeaserPolicy(settings, document)
 	cast := make([]editorial.CastMember, 0, 1+len(players))
 	cast = append(cast, gmMember)
 	cast = append(cast, players...)
@@ -339,20 +370,19 @@ func loadEditorialInput(ctx context.Context, tx *sql.Tx, campaignID, slotID, wor
 		GMID:               gmID,
 		GuildID:            guildID,
 		RecordingChannelID: recordingChannelID,
+		FolderID:           folderID,
 		Start:              start.UTC(),
 		DurationMinutes:    duration,
 		Cast:               cast,
+		GenerateTeaser:     &generateTeaser,
+		FixedTeaser:        fixedTeaser,
 	}
 	if len(modelMode) > 0 && modelMode[0] {
-		timezone := strings.TrimSpace(campaignTimezone)
-		if timezone == "" {
-			timezone = "UTC"
-		}
 		input.Mode = "model"
 		input.CampaignID = actualCampaignID
 		input.Campaign = campaignName
 		input.SlotID = actualSlotID
-		input.Timezone = timezone
+		input.Timezone = editorialInputTimezone(slotTimezone, campaignTimezone)
 		input.Number = number
 	}
 	return input, nil
@@ -458,7 +488,7 @@ func (a App) enqueueEditorial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	input, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.WorkerFolderID, a.Store.Environment, a.editorialModelMode())
+	input, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.workerFolderIDs(), a.Store.Environment, a.editorialModelMode())
 	if err != nil {
 		failSchedule(w, err)
 		return
@@ -623,9 +653,13 @@ func editorialHoldStaleQueued(ctx context.Context, tx *sql.Tx) error {
 	}
 }
 
-func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID, mode, targetCampaignID, targetSlotID string, managedFlag ...bool) (*editorial.Claim, error) {
+func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment string, folderIDs []string, mode, targetCampaignID, targetSlotID string, managedFlag ...bool) (*editorial.Claim, error) {
 	managed := len(managedFlag) > 0 && managedFlag[0]
-	if folderID == "" {
+	folderIDs, err := validWorkerFolders(ctx, tx, environment, folderIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(folderIDs) == 0 {
 		return nil, nil
 	}
 	if managed && targetCampaignID != "" {
@@ -640,7 +674,7 @@ func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID
 			join worker w on w.id = c.worker_id
 			where r.worker_id = $1 and r.status = 'queued'
 				and not coalesce(r.stop_requested, false)
-				and c.worker_id = $1 and c.folder_id = $2
+				and c.worker_id = $1 and c.folder_id = ANY($2::text[])
 				and w.environment = $3 and r.revision = c.revision
 				and coalesce(r.input->>'mode', '') = $4
 				and (r.input ? 'recording') = $7
@@ -653,11 +687,11 @@ func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID
 					where f.worker_id = c.worker_id and f.id = c.folder_id
 				)
 			order by r.created_at, r.id
-			limit 1`, campaignWorkerID, folderID, environment, mode, targetCampaignID, targetSlotID, managed,
+			limit 1`, campaignWorkerID, folderIDs, environment, mode, targetCampaignID, targetSlotID, managed,
 		).Scan(&runID, &campaignID)
 		if errors.Is(err, sql.ErrNoRows) {
 			if managed {
-				return editorialClaimResumed(ctx, tx, environment, folderID, mode)
+				return editorialClaimResumed(ctx, tx, environment, folderIDs, mode)
 			}
 			return nil, nil
 		}
@@ -700,7 +734,7 @@ func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID
 			}
 			continue
 		}
-		if campaignWorker != campaignWorkerID || campaignFolder != folderID {
+		if campaignWorker != campaignWorkerID || !workerFolderIn(folderIDs, campaignFolder) {
 			continue
 		}
 		granted, err := editorialFolderGranted(ctx, tx, campaignWorker, campaignFolder, environment)
@@ -732,11 +766,19 @@ func editorialClaimQueued(ctx context.Context, tx *sql.Tx, environment, folderID
 		if err := json.Unmarshal([]byte(input), &claim.Input); err != nil {
 			return nil, err
 		}
+		claim.Input.FolderID = campaignFolder
 		return claim, nil
 	}
 }
 
-func editorialClaimResumed(ctx context.Context, tx *sql.Tx, environment, folderID, mode string) (*editorial.Claim, error) {
+func editorialClaimResumed(ctx context.Context, tx *sql.Tx, environment string, folderIDs []string, mode string) (*editorial.Claim, error) {
+	folderIDs, err := validWorkerFolders(ctx, tx, environment, folderIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(folderIDs) == 0 {
+		return nil, nil
+	}
 	for {
 		var runID, campaignID string
 		err := tx.QueryRowContext(ctx, `
@@ -751,14 +793,14 @@ func editorialClaimResumed(ctx context.Context, tx *sql.Tx, environment, folderI
 				and r.input->>'resumeCheckpoint' = 'true'
 				and coalesce(r.input->>'mode', '') = $4
 				and (r.input ? 'recording')
-				and c.worker_id = $1 and c.folder_id = $2
+				and c.worker_id = $1 and c.folder_id = ANY($2::text[])
 				and w.environment = $3 and r.revision = c.revision
 				and exists (
 					select 1 from worker_folder f
 					where f.worker_id = c.worker_id and f.id = c.folder_id
 				)
 			order by r.created_at, r.id
-			limit 1`, campaignWorkerID, folderID, environment, mode,
+			limit 1`, campaignWorkerID, folderIDs, environment, mode,
 		).Scan(&runID, &campaignID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -791,7 +833,7 @@ func editorialClaimResumed(ctx context.Context, tx *sql.Tx, environment, folderI
 		}
 		if status != "held" || workerID != campaignWorkerID || reason != "stopped" ||
 			!resumeRequested || !stopRequested || runRevision != revision ||
-			campaignWorker != campaignWorkerID || campaignFolder != folderID {
+			campaignWorker != campaignWorkerID || !workerFolderIn(folderIDs, campaignFolder) {
 			continue
 		}
 		granted, err := editorialFolderGranted(ctx, tx, campaignWorker, campaignFolder, environment)
@@ -828,6 +870,7 @@ func editorialClaimResumed(ctx context.Context, tx *sql.Tx, environment, folderI
 		if err := json.Unmarshal([]byte(input), &claim.Input); err != nil {
 			return nil, err
 		}
+		claim.Input.FolderID = campaignFolder
 		return claim, nil
 	}
 }
@@ -876,7 +919,7 @@ func (a App) claimEditorial(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	claim, err := editorialClaimQueued(ctx, tx, a.Store.Environment, a.WorkerFolderID, claimMode, targetCampaignID, targetSlotID, managed)
+	claim, err := editorialClaimQueued(ctx, tx, a.Store.Environment, a.workerFolderIDs(), claimMode, targetCampaignID, targetSlotID, managed)
 	if err != nil {
 		failSchedule(w, err)
 		return
@@ -1003,7 +1046,7 @@ func (a App) settleEditorialRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "stale_revision")
 		return
 	}
-	if a.WorkerFolderID == "" || campaignFolder != a.WorkerFolderID {
+	if !a.workerFolderAllowed(campaignFolder) {
 		fail(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -1184,7 +1227,7 @@ func (a App) renewEditorialRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "stale_revision")
 		return
 	}
-	if a.WorkerFolderID == "" || campaignFolder != a.WorkerFolderID {
+	if !a.workerFolderAllowed(campaignFolder) {
 		fail(w, http.StatusForbidden, "forbidden")
 		return
 	}

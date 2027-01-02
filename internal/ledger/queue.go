@@ -77,7 +77,7 @@ func safeInspectionResult(raw string) *inspectionResult {
 	}
 }
 
-func loadInspection(ctx context.Context, tx *sql.Tx, campaignID, ownerID, environment string) (inspectionView, error) {
+func loadInspection(ctx context.Context, tx *sql.Tx, campaignID, ownerID, environment string, folderIDs []string) (inspectionView, error) {
 	var revision int64
 	var slotID, workerID, folderID string
 	err := tx.QueryRowContext(ctx, `
@@ -92,21 +92,28 @@ func loadInspection(ctx context.Context, tx *sql.Tx, campaignID, ownerID, enviro
 	}
 
 	var out inspectionView
+	var label string
 	err = tx.QueryRowContext(ctx, `
 		select w.last_seen > now() - interval '8 seconds'
 			and exists (
 				select 1
 				from worker_folder f
+				where f.worker_id = w.id and f.id = $3 and f.id = ANY($4::text[])
+			),
+			coalesce((
+				select f.label
+				from worker_folder f
 				where f.worker_id = w.id and f.id = $3
-			)
+			), '')
 		from worker w
 		where w.id = $1 and w.environment = $2`,
-		workerID, environment, folderID,
-	).Scan(&out.WorkerOnline)
+		workerID, environment, folderID, folderIDs,
+	).Scan(&out.WorkerOnline, &label)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return inspectionView{}, err
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || !workerFolderIn(folderIDs, folderID) ||
+		!workerFolderMatchesDigest(environment, folderID, label) {
 		out.WorkerOnline = false
 	}
 
@@ -180,7 +187,7 @@ func (a App) getInspection(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	out, err := loadInspection(ctx, tx, r.PathValue("id"), actor, a.Store.Environment)
+	out, err := loadInspection(ctx, tx, r.PathValue("id"), actor, a.Store.Environment, a.workerFolderIDs())
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, http.StatusNotFound, "not_found")
 		return
@@ -247,6 +254,19 @@ func (a App) enqueueInspection(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
+	if workerID != campaignWorkerID || !a.workerFolderAllowed(c.FolderID) {
+		failSchedule(w, editorialInvalidFolder())
+		return
+	}
+	granted, err := editorialFolderGranted(ctx, tx, workerID, c.FolderID, a.Store.Environment)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if !granted {
+		failSchedule(w, editorialInvalidFolder())
+		return
+	}
 	input, err := json.Marshal(c)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
@@ -285,7 +305,7 @@ func (a App) enqueueInspection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	out, err := loadInspection(ctx, tx, campaignID, actor, a.Store.Environment)
+	out, err := loadInspection(ctx, tx, campaignID, actor, a.Store.Environment, a.workerFolderIDs())
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")
 		return

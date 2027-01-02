@@ -246,7 +246,42 @@ function ScheduleRows({ rows, view, viewerTz, slotActions }) {
   );
 }
 
-export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = null, csrf = '' }) {
+function SetupNextSteps({ campaign }) {
+  return (
+    <section className="schedule-action setup-next-steps" aria-labelledby="setup-next-steps-heading">
+      <h3 id="setup-next-steps-heading">Next steps to activate {campaign.name}</h3>
+      <p className="hint">This campaign is in Setup. Nothing is published or processed yet.</p>
+      <ol className="setup-step-list">
+        <li>
+          <strong>Add cast:</strong> add the GM seat alignment and at least one player under
+          Configure cast.
+        </li>
+        <li>
+          <strong>Configure settings:</strong> choose an exact document folder, set the Discord
+          server, recording voice, scheduling, and session recap channels (recording voice must
+          differ from both text channels; scheduling and session recap may share one), and save
+          Campaign settings. Campaigns always use full processing and notes delivery.
+        </li>
+        <li>
+          <strong>Add dates:</strong> save a recurrence rule or add a future one-off session.
+        </li>
+        <li>
+          <strong>Activate:</strong> use Campaign lifecycle → Launch campaign. If something is
+          missing, the error under Campaign lifecycle names the next step.
+        </li>
+      </ol>
+    </section>
+  );
+}
+
+export function SchedulePage({
+  campaignId = null,
+  Link,
+  onUnauthorized,
+  me = null,
+  csrf = '',
+  heading = 'Schedule campaigns',
+}) {
   const initialQuery = useMemo(() => initialScheduleParams(), []);
   const [campaignsState, setCampaignsState] = useState({
     loading: true,
@@ -422,8 +457,8 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
     <div className="schedule">
       <section aria-labelledby="schedule-campaigns-heading" className="schedule-panel">
         <div className="section-head">
-          <h2 id="schedule-campaigns-heading">Schedule campaigns</h2>
-          {isAdmin && <Link to="/schedule/new">New schedule campaign</Link>}
+          <h2 id="schedule-campaigns-heading">{heading}</h2>
+          {isAdmin && <Link to="/schedule/new">New campaign</Link>}
         </div>
 
         {!campaignsState.loading &&
@@ -592,6 +627,19 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
 
               {canEditSelected && (
                 <>
+                  {isAdmin && selected.status === 'setup' && (
+                    <SetupNextSteps campaign={selected} />
+                  )}
+                  <ScheduleConfigure
+                    key={`configure-${selected.id}`}
+                    campaign={selected}
+                    me={me}
+                    csrf={csrf}
+                    onUnauthorized={onUnauthorized}
+                    onCampaignPatch={patchCampaign}
+                    onRevision={updateRevision}
+                    onReloadLatest={reloadSelected}
+                  />
                   <ScheduleManagement
                     key={selected.id}
                     campaign={selected}
@@ -602,16 +650,6 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
                     onCampaignPatch={patchCampaign}
                     onRevision={updateRevision}
                     onSlotsRefresh={refreshSlots}
-                    onReloadLatest={reloadSelected}
-                  />
-                  <ScheduleConfigure
-                    key={`configure-${selected.id}`}
-                    campaign={selected}
-                    me={me}
-                    csrf={csrf}
-                    onUnauthorized={onUnauthorized}
-                    onCampaignPatch={patchCampaign}
-                    onRevision={updateRevision}
                     onReloadLatest={reloadSelected}
                   />
                 </>
@@ -675,7 +713,7 @@ export function SchedulePage({ campaignId = null, Link, onUnauthorized, me = nul
                           onReloadLatest={reloadSelected}
                         />
                       )}
-                      {isAdmin && completedRecapSlot(slot) && (
+                      {isAdmin && me?.managedEditorial === true && completedRecapSlot(slot) && (
                         <>
                           <button
                             type="button"

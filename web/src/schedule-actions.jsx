@@ -56,9 +56,25 @@ export function actionErrorMessage(err) {
     invalid_transition: 'That action is not allowed for the campaign’s current status.',
     cast_conflict: 'That cast change conflicts with an active cast member. Character, Discord ID, and Discord name must be unique among active cast.',
     gm_reserved: 'The GM seat follows the campaign GM assignment and cannot be edited here.',
-    settings_conflict: 'That settings change conflicts with another campaign routing change.',
+    settings_conflict: 'That settings change conflicts with another campaign routing change. Check the Discord channels and document folder, then try again.',
     start_number_locked: 'Start number cannot be changed after sessions exist.',
-    rule_required: 'Add a recurrence rule before launching the campaign.',
+    rule_required: 'Add and save a recurrence rule in Recurrence rule before launching the campaign.',
+    workflow_required: 'Save Campaign settings before activating: full processing and notes delivery are required.',
+    notes_delivery_required: 'Save Campaign settings with notes delivery enabled before activating again.',
+    guild_required: 'Add the Discord server (guild) ID in Campaign settings, save settings, then activate again.',
+    voice_route_required: 'Add the recording voice channel ID in Campaign settings, save settings, then activate again.',
+    text_route_required: 'Add the scheduling channel ID in Campaign settings, save settings, then activate again.',
+    notes_route_required: 'Add the session recap (notes) channel ID in Campaign settings, save settings, then activate again.',
+    route_conflict: 'The recording voice channel ID must be different from the scheduling and session recap channel IDs. Update Campaign settings, save, then try again.',
+    gm_required: 'Assign a valid GM account under Campaign metadata, save metadata, then try again.',
+    cast_required: 'Add the GM seat and at least one player under Configure cast, then try again.',
+    schedule_required: 'Add a recurrence rule or a future one-off session date before activating.',
+    folder_required: 'Choose an available document folder under Campaign settings, save, then try again.',
+    folder_unavailable: 'That document folder is not available to the worker. Refresh folders, choose an available folder under Campaign settings, save, then try again.',
+    worker_offline: 'The document worker is offline. Reconnect the worker, refresh folders, save Campaign settings, then activate again.',
+    invalid_folder: 'Choose an exact available folder from the document folder list, then save Campaign settings again. Your draft is still here.',
+    folder_conflict: 'That document folder is already assigned to another campaign. Choose a different folder under Campaign settings. Your draft is still here.',
+    calendar_binding_required: 'Calendar posting needs both a calendar ID and a calendar series ID. Fill both under Campaign settings or turn calendar posting off.',
     invalid_request: 'Check the form values and try again.',
     forbidden: 'Access denied. You do not have permission to do that.',
     unauthorized: 'Your session has ended. Sign in again to continue.',
@@ -1320,9 +1336,9 @@ export function NewScheduleCampaign({ me, csrf, Link, onUnauthorized, onCreated 
   if (!isAdmin) {
     return (
       <section className="schedule-panel" aria-labelledby="new-schedule-heading">
-        <h2 id="new-schedule-heading">New schedule campaign</h2>
+        <h2 id="new-schedule-heading">New campaign</h2>
         <p role="alert" className="error">
-          Administrator access is required to create a schedule campaign.
+          Administrator access is required to create a campaign.
         </p>
         <p>
           <Link to="/schedule">Back to schedule</Link>
@@ -1334,10 +1350,14 @@ export function NewScheduleCampaign({ me, csrf, Link, onUnauthorized, onCreated 
   return (
     <section className="schedule-panel" aria-labelledby="new-schedule-heading">
       <div className="section-head">
-        <h2 id="new-schedule-heading">New schedule campaign</h2>
-        <Link to="/schedule">All schedules</Link>
+        <h2 id="new-schedule-heading">New campaign</h2>
+        <Link to="/">All campaigns</Link>
       </div>
-      <form onSubmit={handleSubmit} aria-label="New schedule campaign form">
+      <p className="hint">
+        This creates the campaign in Setup with no played session. Next you will add cast,
+        configure settings, add dates, and activate it.
+      </p>
+      <form onSubmit={handleSubmit} aria-label="New campaign form">
         <div className="field">
           <label htmlFor="schedule-name">Name</label>
           <input
@@ -1420,9 +1440,9 @@ export function NewScheduleCampaign({ me, csrf, Link, onUnauthorized, onCreated 
         )}
         <div className="actions">
           <button type="submit" disabled={saving}>
-            {saving ? 'Creating…' : 'Create schedule campaign'}
+            {saving ? 'Creating…' : 'Create campaign'}
           </button>
-          <Link to="/schedule">Cancel</Link>
+          <Link to="/">Cancel</Link>
         </div>
       </form>
     </section>

@@ -309,6 +309,10 @@ func classifyNotificationRedactionSend(receipt, targetMessageID string, err erro
 		}
 		return "sent", ""
 	}
+	var held interface{ HeldCode() string }
+	if errors.As(err, &held) {
+		return "held", notificationFailureCode(held.HeldCode())
+	}
 	var failure *NotificationFailure
 	if errors.As(err, &failure) || errors.Is(err, ErrNotificationDefiniteFailure) {
 		code := "rejected"

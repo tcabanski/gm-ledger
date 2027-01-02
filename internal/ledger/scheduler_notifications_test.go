@@ -205,6 +205,52 @@ func TestPlanNotificationsUpcomingDueAndRouteScope(t *testing.T) {
 	}
 }
 
+func TestPlanNotificationsIDsStableAcrossRenderedContent(t *testing.T) {
+	now := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC)
+	number := 2
+	slot := CalendarSlot{ID: "slot-1", Date: "2026-01-10", Start: now.Add(50 * time.Minute), Number: &number}
+	input := notificationPlanInput{
+		Campaigns: []notificationPlanCampaign{{
+			ID: "campaign-1", Name: "First Name", Status: "active",
+			GuildID: "111111111111111111", SchedulingChannelID: "222222222222222222",
+			Slots: []CalendarSlot{slot},
+		}},
+	}
+	first, err := PlanNotifications(now, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Upcoming) != 1 {
+		t.Fatalf("upcoming = %+v", first.Upcoming)
+	}
+	input.Campaigns[0].Name = "Changed Name"
+	changed, err := PlanNotifications(now, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changed.Upcoming) != 1 || changed.Upcoming[0].IdempotencyID != first.Upcoming[0].IdempotencyID {
+		t.Fatalf("changed campaign name changed id: %+v vs %+v", first.Upcoming[0], changed.Upcoming)
+	}
+	changedNumber := 3
+	slot.Number = &changedNumber
+	input.Campaigns[0].Name = "First Name"
+	input.Campaigns[0].Slots = []CalendarSlot{slot}
+	renumbered, err := PlanNotifications(now, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(renumbered.Upcoming) != 1 || renumbered.Upcoming[0].IdempotencyID != first.Upcoming[0].IdempotencyID {
+		t.Fatalf("changed session number changed id: %+v vs %+v", first.Upcoming[0], renumbered.Upcoming)
+	}
+
+	route := notificationRoute{GuildID: "111111111111111111", ChannelID: "222222222222222222", Timezone: "UTC", Hour: 9}
+	windowStart := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
+	windowEnd := time.Date(2026, 1, 12, 9, 0, 0, 0, time.UTC)
+	if weeklyDigestNotificationID(route, windowStart, windowEnd) != weeklyDigestNotificationID(route, windowStart, windowEnd) {
+		t.Fatal("weekly digest id not stable")
+	}
+}
+
 func TestPlanWeeklyDigestMondayLocalHourWindow(t *testing.T) {
 	loc, err := time.LoadLocation("America/Chicago")
 	if err != nil {

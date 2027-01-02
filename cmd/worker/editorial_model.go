@@ -161,6 +161,9 @@ func (w *worker) loadEditorialModelSetup() (*editorialModelSetup, error) {
 		!validEditorialModelDigest(cfg.ArchiveSHA256) || len(cfg.Mapping) == 0 {
 		return nil, fail("config", "editorial model configuration rejected")
 	}
+	if _, ok := w.folderForLabel(cfg.Folder); !ok {
+		return nil, fail("config", "editorial model configuration rejected")
+	}
 	for voice, id := range cfg.Mapping {
 		if !validEditorialModelLabel(voice, 200) || !validEditorialModelLabel(id, 64) {
 			return nil, fail("config", "editorial model configuration rejected")
@@ -373,7 +376,8 @@ func buildModelEditorialSpec(rootPath string, setup *editorialModelSetup, claim 
 		Timezone: claim.Input.Timezone, ArchivePath: setup.ArchivePath, ArchiveSHA256: setup.ArchiveSHA256,
 		StateDir: stateDir, VaultDir: setup.VaultDir, ModelsPath: setup.ModelsPath,
 		ModelEndpoint: setup.ModelEndpoint, CredentialEnv: setup.CredentialEnv,
-		Cast: seats, Mapping: mapping, StrictHistory: claim.Input.Recording != nil, Library: library,
+		Cast: seats, Mapping: mapping, StrictHistory: claim.Input.Recording != nil,
+		GenerateTeaser: claim.Input.GenerateTeaser, FixedTeaser: claim.Input.FixedTeaser, Library: library,
 	}, nil
 }
 
@@ -700,7 +704,8 @@ func (w *worker) processModelEditorialClaim(ctx context.Context, setup *editoria
 }
 
 func validModelEditorialEdition(edition *editorial.Edition) bool {
-	if edition == nil || len(edition.Documents) != 6 || !editorial.ValidPreviewEdition(edition) {
+	if edition == nil || (len(edition.Documents) != 5 && len(edition.Documents) != 6) ||
+		!editorial.ValidPreviewEdition(edition) {
 		return false
 	}
 	data, err := json.Marshal(editorial.PreviewResult{Edition: edition})
@@ -833,7 +838,8 @@ func projectModelEvidence(raw json.RawMessage) (*editorial.PreviewEvidence, bool
 }
 
 func projectModelEditorialEdition(runID string, result chronicler.Result, includeEvidence bool) (editorial.Edition, bool) {
-	if result.RunID != runID || result.ModelRevision == "" || len(result.Documents) != 6 ||
+	if result.RunID != runID || result.ModelRevision == "" ||
+		(len(result.Documents) != 5 && len(result.Documents) != 6) ||
 		(result.Status != "review" && result.Status != "held") {
 		return editorial.Edition{}, false
 	}

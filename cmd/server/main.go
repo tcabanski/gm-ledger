@@ -33,6 +33,12 @@ const (
 	schedulerNotificationTickInterval = time.Minute
 	discordClientIDFileEnv            = "LEDGER_DISCORD_CLIENT_ID_FILE"
 	discordClientSecretFileEnv        = "LEDGER_DISCORD_CLIENT_SECRET_FILE"
+	discordBotTokenFileEnv            = "LEDGER_DISCORD_BOT_TOKEN_FILE"
+	hostedNotificationsEnv            = "LEDGER_HOSTED_NOTIFICATIONS"
+	hostedPublishEnv                  = "LEDGER_HOSTED_PUBLISH"
+	calendarTokenFileEnv              = "LEDGER_CALENDAR_TOKEN_FILE"
+	foundryTokenFileEnv               = "LEDGER_FOUNDRY_TOKEN_FILE"
+	foundryBaseEnv                    = "LEDGER_FOUNDRY_BASE"
 	maxOAuthCredentialFileBytes       = 1024
 )
 
@@ -53,6 +59,27 @@ func requireEnv(name string) (string, error) {
 		return "", fail("config", "missing "+name)
 	}
 	return v, nil
+}
+
+func workerFolderConfig() (string, []string, error) {
+	primary := os.Getenv("LEDGER_WORKER_FOLDER_ID")
+	if primary != "" && !ledger.ValidDigest(primary) {
+		return "", nil, fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	}
+	raw := os.Getenv("LEDGER_WORKER_FOLDER_IDS")
+	if raw == "" {
+		return primary, nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	ids := make([]string, 0, len(parts))
+	for _, part := range parts {
+		id := strings.TrimSpace(part)
+		if !ledger.ValidDigest(id) {
+			return "", nil, fail("config", "LEDGER_WORKER_FOLDER_IDS must be comma-separated 64 lowercase hex IDs")
+		}
+		ids = append(ids, id)
+	}
+	return primary, ids, nil
 }
 
 func loopbackAddr(raw string) (string, bool) {
@@ -149,6 +176,20 @@ func checkOwnerOnlyFile(info os.FileInfo, label string) error {
 	return nil
 }
 
+func editorialScanZone() (string, error) {
+	scanZone := os.Getenv("LEDGER_EDITORIAL_SCAN_TZ")
+	if scanZone == "" {
+		scanZone = "UTC"
+	}
+	if scanZone == "Local" {
+		return "", fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
+	}
+	if _, err := time.LoadLocation(scanZone); err != nil {
+		return "", fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
+	}
+	return scanZone, nil
+}
+
 func hostedEditorialOptIn() (bool, error) {
 	if os.Getenv("LEDGER_SYNTHETIC_EDITORIAL") != "" {
 		return false, fail("config", "LEDGER_SYNTHETIC_EDITORIAL is not supported with LEDGER_RUNTIME=hosted")
@@ -165,6 +206,74 @@ func hostedEditorialOptIn() (bool, error) {
 		return false, fail("config", "LEDGER_MANAGED_EDITORIAL must be 1 with LEDGER_MODEL_EDITORIAL=1 in hosted runtime")
 	}
 	return true, nil
+}
+
+func hostedNotificationConfig() (string, error) {
+	enabled := os.Getenv(hostedNotificationsEnv)
+	tokenPath := os.Getenv(discordBotTokenFileEnv)
+	if enabled == "" && tokenPath == "" {
+		return "", nil
+	}
+	if enabled == "" {
+		if os.Getenv(hostedPublishEnv) == "1" {
+			return tokenPath, nil
+		}
+		return "", fail("config", discordBotTokenFileEnv+" requires "+hostedNotificationsEnv+"=1 in hosted runtime")
+	}
+	if enabled != "1" {
+		return "", fail("config", hostedNotificationsEnv+" must be 1 in hosted runtime")
+	}
+	if tokenPath == "" {
+		return "", fail("config", "missing "+discordBotTokenFileEnv)
+	}
+	return tokenPath, nil
+}
+
+func hostedPublishConfig(managedEditorial bool) (*ledger.HostedPublishConfig, error) {
+	enabled := os.Getenv(hostedPublishEnv)
+	calendarPath := os.Getenv(calendarTokenFileEnv)
+	foundryPath := os.Getenv(foundryTokenFileEnv)
+	foundryBase := os.Getenv(foundryBaseEnv)
+	if enabled == "" && calendarPath == "" && foundryPath == "" && foundryBase == "" {
+		return nil, nil
+	}
+	if enabled != "1" {
+		return nil, fail("config", hostedPublishEnv+" must be 1 in hosted runtime")
+	}
+	if !managedEditorial {
+		return nil, fail("config", hostedPublishEnv+"=1 requires hosted managed editorial")
+	}
+	discordPath := os.Getenv(discordBotTokenFileEnv)
+	if discordPath == "" {
+		return nil, fail("config", "missing "+discordBotTokenFileEnv)
+	}
+	discordToken, err := loadOwnerOnlyCredentialFile(discordPath, "Discord bot token file")
+	if err != nil {
+		return nil, err
+	}
+	cfg := &ledger.HostedPublishConfig{DiscordToken: discordToken}
+	if calendarPath != "" {
+		calendarToken, err := loadOwnerOnlyCredentialFile(calendarPath, "Calendar token file")
+		if err != nil {
+			return nil, err
+		}
+		cfg.CalendarToken = calendarToken
+	}
+	if (foundryPath == "") != (foundryBase == "") {
+		return nil, fail("config", foundryBaseEnv+" and "+foundryTokenFileEnv+" must be configured together")
+	}
+	if foundryPath != "" {
+		foundryToken, err := loadOwnerOnlyCredentialFile(foundryPath, "Foundry token file")
+		if err != nil {
+			return nil, err
+		}
+		cfg.FoundryToken = foundryToken
+		cfg.FoundryBase = foundryBase
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fail("config", "hosted publish configuration is invalid")
+	}
+	return cfg, nil
 }
 
 func runHosted(ctx context.Context, cmd string, args ...string) error {
@@ -184,16 +293,25 @@ func runHosted(ctx context.Context, cmd string, args ...string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := editorialScanZone(); err != nil {
+		return err
+	}
+	if _, err := hostedNotificationConfig(); err != nil {
+		return err
+	}
+	if _, err := hostedPublishConfig(managedEditorial); err != nil {
+		return err
+	}
 	for _, name := range []string{"LEDGER_PROVIDER_ORIGIN", "LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY", "LEDGER_DISCORD_SYNTHETIC_APP_ID", "LEDGER_EDITORIAL_DRIVE_TEST_ORIGIN", "LEDGER_EDITORIAL_DRIVE_TEST_TOKEN_ORIGIN"} {
 		if os.Getenv(name) != "" {
 			return fail("config", name+" is not allowed with LEDGER_RUNTIME=hosted")
 		}
 	}
-	workerFolderID := os.Getenv("LEDGER_WORKER_FOLDER_ID")
-	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
-		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	workerFolderID, workerFolderIDs, err := workerFolderConfig()
+	if err != nil {
+		return err
 	}
-	if managedEditorial && workerFolderID == "" {
+	if managedEditorial && workerFolderID == "" && len(workerFolderIDs) == 0 {
 		return fail("config", "LEDGER_WORKER_FOLDER_ID is required with hosted managed editorial")
 	}
 
@@ -282,16 +400,40 @@ func runHostedServe(ctx context.Context, root, environment, role string) error {
 	if err != nil {
 		return err
 	}
-	workerFolderID := os.Getenv("LEDGER_WORKER_FOLDER_ID")
-	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
-		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	notificationTokenPath, err := hostedNotificationConfig()
+	if err != nil {
+		return err
+	}
+	var notify ledger.NotificationSender
+	notificationsEnabled := os.Getenv(hostedNotificationsEnv) == "1"
+	if notificationsEnabled {
+		token, err := loadOwnerOnlyCredentialFile(notificationTokenPath, "Discord bot token file")
+		if err != nil {
+			return err
+		}
+		notify, err = ledger.NewDiscordNotificationSender(token)
+		if err != nil {
+			return fail("config", "Discord bot token file is invalid")
+		}
+	}
+	workerFolderID, workerFolderIDs, err := workerFolderConfig()
+	if err != nil {
+		return err
 	}
 	managedEditorial, err := hostedEditorialOptIn()
 	if err != nil {
 		return err
 	}
-	if managedEditorial && workerFolderID == "" {
+	if managedEditorial && workerFolderID == "" && len(workerFolderIDs) == 0 {
 		return fail("config", "LEDGER_WORKER_FOLDER_ID is required with hosted managed editorial")
+	}
+	publishConfig, err := hostedPublishConfig(managedEditorial)
+	if err != nil {
+		return err
+	}
+	scanZone, err := editorialScanZone()
+	if err != nil {
+		return err
 	}
 
 	store, err := ledger.OpenHosted(ctx, root, environment, role, false)
@@ -307,10 +449,13 @@ func runHostedServe(ctx context.Context, root, environment, role string) error {
 		Store:            store,
 		Origin:           origin,
 		WorkerFolderID:   workerFolderID,
+		WorkerFolderIDs:  workerFolderIDs,
 		Assets:           assets,
 		DiscordOAuth:     &ledger.DiscordOAuthConfig{ClientID: clientID, ClientSecret: clientSecret},
+		Notify:           notify,
 		EditorialModel:   managedEditorial,
 		ManagedEditorial: managedEditorial,
+		HostedPublish:    publishConfig,
 	}
 	handler, err := app.Handler()
 	if err != nil {
@@ -320,12 +465,29 @@ func runHostedServe(ctx context.Context, root, environment, role string) error {
 	if err := app.RunSchedulerTick(ctx, time.Now().UTC()); err != nil {
 		log.Printf("server: scheduler tick: %v", err)
 	}
+	if managedEditorial {
+		if err := app.RunManagedEditorialScanTick(ctx, time.Now().UTC(), scanZone); err != nil {
+			log.Printf("server: managed editorial scan tick: %v", err)
+		}
+	}
+	if notificationsEnabled {
+		if err := app.RunSchedulerNotificationTick(ctx, time.Now().UTC()); err != nil {
+			log.Printf("server: scheduler notification tick failed")
+		}
+	}
 	tickCtx, stopScheduler := context.WithCancel(ctx)
 	tickDone := make(chan struct{})
 	go func() {
 		defer close(tickDone)
 		schedulerTicker := time.NewTicker(schedulerTickInterval)
 		defer schedulerTicker.Stop()
+		var notificationTicker *time.Ticker
+		var notificationTick <-chan time.Time
+		if notificationsEnabled {
+			notificationTicker = time.NewTicker(schedulerNotificationTickInterval)
+			defer notificationTicker.Stop()
+			notificationTick = notificationTicker.C
+		}
 		for {
 			select {
 			case <-tickCtx.Done():
@@ -333,6 +495,15 @@ func runHostedServe(ctx context.Context, root, environment, role string) error {
 			case <-schedulerTicker.C:
 				if err := app.RunSchedulerTick(tickCtx, time.Now().UTC()); err != nil {
 					log.Printf("server: scheduler tick: %v", err)
+				}
+				if managedEditorial {
+					if err := app.RunManagedEditorialScanTick(tickCtx, time.Now().UTC(), scanZone); err != nil {
+						log.Printf("server: managed editorial scan tick: %v", err)
+					}
+				}
+			case <-notificationTick:
+				if err := app.RunSchedulerNotificationTick(tickCtx, time.Now().UTC()); err != nil {
+					log.Printf("server: scheduler notification tick failed")
 				}
 			}
 		}
@@ -417,15 +588,9 @@ func run(ctx context.Context, cmd string, args ...string) error {
 	if managedEditorialSetting == "1" && modelEditorialSetting != "1" {
 		return fail("config", "LEDGER_MANAGED_EDITORIAL requires LEDGER_MODEL_EDITORIAL=1")
 	}
-	scanZone := os.Getenv("LEDGER_EDITORIAL_SCAN_TZ")
-	if scanZone == "" {
-		scanZone = "UTC"
-	}
-	if scanZone == "Local" {
-		return fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
-	}
-	if _, err := time.LoadLocation(scanZone); err != nil {
-		return fail("config", "LEDGER_EDITORIAL_SCAN_TZ must be an IANA timezone")
+	scanZone, err := editorialScanZone()
+	if err != nil {
+		return err
 	}
 
 	if cmd == "rehearse-release" {
@@ -481,11 +646,11 @@ func run(ctx context.Context, cmd string, args ...string) error {
 	if origin == provider {
 		return fail("config", "LEDGER_ORIGIN and LEDGER_PROVIDER_ORIGIN must differ")
 	}
-	workerFolderID := os.Getenv("LEDGER_WORKER_FOLDER_ID")
-	if workerFolderID != "" && !ledger.ValidDigest(workerFolderID) {
-		return fail("config", "LEDGER_WORKER_FOLDER_ID must be 64 lowercase hex")
+	workerFolderID, workerFolderIDs, err := workerFolderConfig()
+	if err != nil {
+		return err
 	}
-	if managedEditorialSetting == "1" && workerFolderID == "" {
+	if managedEditorialSetting == "1" && workerFolderID == "" && len(workerFolderIDs) == 0 {
 		return fail("config", "LEDGER_WORKER_FOLDER_ID is required with LEDGER_MANAGED_EDITORIAL")
 	}
 
@@ -500,7 +665,7 @@ func run(ctx context.Context, cmd string, args ...string) error {
 		return fail("application", "web assets are missing; build the web client before starting the server")
 	}
 	app := &ledger.App{
-		Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, Assets: assets,
+		Store: store, Origin: origin, Provider: provider, WorkerFolderID: workerFolderID, WorkerFolderIDs: workerFolderIDs, Assets: assets,
 		Editorial:        editorialSetting == "1" || modelEditorialSetting == "1",
 		EditorialModel:   modelEditorialSetting == "1",
 		ManagedEditorial: managedEditorialSetting == "1",

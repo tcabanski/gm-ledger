@@ -107,6 +107,10 @@ func (a App) resumeEditorial(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "conflict")
 		return
 	}
+	if !a.workerFolderAllowed(campaignFolder) {
+		fail(w, http.StatusConflict, "conflict")
+		return
+	}
 	granted, err := editorialFolderGranted(ctx, tx, campaignWorker, campaignFolder, a.Store.Environment)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")

@@ -110,7 +110,7 @@ async function loginOutsider() {
   await page.close(); return ctx;
 }
 async function openCampaign(page, campaignId, name) {
-  await page.goto(`${cfg.origin}/?campaign=${encodeURIComponent(campaignId)}`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${cfg.origin}/campaigns/local`, { waitUntil: 'domcontentloaded' });
   await page.getByRole('link', { name }).click(); await page.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
   await page.getByRole('heading', { name: 'Campaign summary' }).waitFor({ timeout: 10000 });
 }

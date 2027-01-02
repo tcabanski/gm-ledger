@@ -247,7 +247,7 @@ func (a App) requestManagedRecordings(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	if _, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.WorkerFolderID, a.Store.Environment, true); err != nil {
+	if _, err := loadEditorialInput(ctx, tx, campaignID, slotID, a.workerFolderIDs(), a.Store.Environment, true); err != nil {
 		failSchedule(w, err)
 		return
 	}
@@ -348,8 +348,12 @@ func readManagedScanResult(ctx context.Context, tx *sql.Tx, campaignID, slotID s
 	return decodeManagedScanResult(raw)
 }
 
-func managedScanClaim(ctx context.Context, tx *sql.Tx, environment, folderID string) (*editorial.ScanRequest, error) {
-	if folderID == "" {
+func managedScanClaim(ctx context.Context, tx *sql.Tx, environment string, folderIDs []string) (*editorial.ScanRequest, error) {
+	folderIDs, err := validWorkerFolders(ctx, tx, environment, folderIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(folderIDs) == 0 {
 		return nil, nil
 	}
 	for {
@@ -361,7 +365,7 @@ func managedScanClaim(ctx context.Context, tx *sql.Tx, environment, folderID str
 			join worker w on w.id = c.worker_id
 			where s.worker_id = $1
 				and c.worker_id = $1
-				and c.folder_id = $2
+				and c.folder_id = ANY($2::text[])
 				and w.environment = $3
 				and s.revision = c.revision
 				and (
@@ -377,7 +381,7 @@ func managedScanClaim(ctx context.Context, tx *sql.Tx, environment, folderID str
 					where r.campaign_id = s.campaign_id and r.slot_id = s.slot_id
 				)
 			order by s.created_at, s.id
-			limit 1`, campaignWorkerID, folderID, environment,
+			limit 1`, campaignWorkerID, folderIDs, environment,
 		).Scan(&scanID, &campaignID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -414,7 +418,7 @@ func managedScanClaim(ctx context.Context, tx *sql.Tx, environment, folderID str
 			continue
 		}
 		if workerID != campaignWorkerID || campaignWorker != campaignWorkerID ||
-			campaignFolder != folderID {
+			!workerFolderIn(folderIDs, campaignFolder) {
 			continue
 		}
 		if scanRevision != revision {
@@ -427,7 +431,7 @@ func managedScanClaim(ctx context.Context, tx *sql.Tx, environment, folderID str
 		if !granted {
 			continue
 		}
-		input, err := loadEditorialInput(ctx, tx, campaignID, slotID, folderID, environment, true)
+		input, err := loadEditorialInput(ctx, tx, campaignID, slotID, folderIDs, environment, true)
 		if err != nil {
 			return nil, err
 		}
@@ -485,7 +489,7 @@ func (a App) claimManagedScan(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	claim, err := managedScanClaim(ctx, tx, a.Store.Environment, a.WorkerFolderID)
+	claim, err := managedScanClaim(ctx, tx, a.Store.Environment, a.workerFolderIDs())
 	if err != nil {
 		failSchedule(w, err)
 		return
@@ -577,7 +581,7 @@ func (a App) settleManagedScan(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "stale_revision")
 		return
 	}
-	if a.WorkerFolderID == "" || campaignFolder != a.WorkerFolderID {
+	if !a.workerFolderAllowed(campaignFolder) {
 		fail(w, http.StatusForbidden, "forbidden")
 		return
 	}

@@ -176,6 +176,7 @@ type upcomingNotification struct {
 	Kind          string    `json:"kind"`
 	RouteScope    string    `json:"routeScope"`
 	CampaignID    string    `json:"campaignId"`
+	CampaignName  string    `json:"campaignName,omitempty"`
 	SlotID        string    `json:"slotId"`
 	GuildID       string    `json:"guildId"`
 	ChannelID     string    `json:"channelId"`
@@ -186,10 +187,11 @@ type upcomingNotification struct {
 }
 
 type digestSlot struct {
-	SlotID string    `json:"slotId"`
-	Date   string    `json:"date"`
-	Start  time.Time `json:"start"`
-	Number *int      `json:"number,omitempty"`
+	SlotID       string    `json:"slotId"`
+	CampaignName string    `json:"campaignName,omitempty"`
+	Date         string    `json:"date"`
+	Start        time.Time `json:"start"`
+	Number       *int      `json:"number,omitempty"`
 }
 
 type weeklyDigestNotification struct {
@@ -210,6 +212,30 @@ type weeklyDigestNotification struct {
 type notificationPlan struct {
 	Upcoming []upcomingNotification     `json:"upcoming"`
 	Digests  []weeklyDigestNotification `json:"digests"`
+}
+
+func upcomingNotificationID(n upcomingNotification) string {
+	return notificationIdempotencyID(
+		n.Kind,
+		n.CampaignID,
+		n.SlotID,
+		n.Start.UTC().Format(time.RFC3339Nano),
+		n.RouteScope,
+		n.GuildID,
+		n.ChannelID,
+	)
+}
+
+func weeklyDigestNotificationID(route notificationRoute, windowStart, windowEnd time.Time) string {
+	return notificationIdempotencyID(
+		notificationKindWeeklyDigest,
+		route.GuildID,
+		route.ChannelID,
+		route.Timezone,
+		strconv.Itoa(route.Hour),
+		windowStart.Format(time.RFC3339Nano),
+		windowEnd.Format(time.RFC3339Nano),
+	)
 }
 
 type scopedNotificationRoute struct {
@@ -387,6 +413,10 @@ func PlanNotifications(now time.Time, input notificationPlanInput) (notification
 			continue
 		}
 		gmID := normalizeNotificationValue(campaign.GMID)
+		campaignName := normalizeNotificationValue(campaign.Name)
+		if campaignName == "" {
+			campaignName = normalizeNotificationValue(campaign.ShortName)
+		}
 		slots := append([]CalendarSlot(nil), campaign.Slots...)
 		sort.SliceStable(slots, func(i, j int) bool {
 			if !slots[i].Start.Equal(slots[j].Start) {
@@ -406,27 +436,21 @@ func PlanNotifications(now time.Time, input notificationPlanInput) (notification
 			start := slot.Start.UTC()
 			for _, kind := range notificationKindsDue(start, now) {
 				for _, route := range upcomingRoutes {
-					plan.Upcoming = append(plan.Upcoming, upcomingNotification{
-						IdempotencyID: notificationIdempotencyID(
-							kind,
-							campaign.ID,
-							slot.ID,
-							start.Format(time.RFC3339Nano),
-							route.scope,
-							route.route.GuildID,
-							route.route.ChannelID,
-						),
-						Kind:       kind,
-						RouteScope: route.scope,
-						CampaignID: campaign.ID,
-						SlotID:     slot.ID,
-						GuildID:    route.route.GuildID,
-						ChannelID:  route.route.ChannelID,
-						GMID:       gmID,
-						Date:       slot.Date,
-						Start:      start,
-						Number:     slot.Number,
-					})
+					entry := upcomingNotification{
+						Kind:         kind,
+						RouteScope:   route.scope,
+						CampaignID:   campaign.ID,
+						CampaignName: campaignName,
+						SlotID:       slot.ID,
+						GuildID:      route.route.GuildID,
+						ChannelID:    route.route.ChannelID,
+						GMID:         gmID,
+						Date:         slot.Date,
+						Start:        start,
+						Number:       slot.Number,
+					}
+					entry.IdempotencyID = upcomingNotificationID(entry)
+					plan.Upcoming = append(plan.Upcoming, entry)
 				}
 			}
 		}
@@ -459,6 +483,10 @@ func PlanNotifications(now time.Time, input notificationPlanInput) (notification
 			if normalizeNotificationValue(campaign.SchedulingChannelID) == route.ChannelID {
 				continue
 			}
+			campaignName := normalizeNotificationValue(campaign.Name)
+			if campaignName == "" {
+				campaignName = normalizeNotificationValue(campaign.ShortName)
+			}
 			slots := append([]CalendarSlot(nil), campaign.Slots...)
 			sort.SliceStable(slots, func(i, j int) bool {
 				if !slots[i].Start.Equal(slots[j].Start) {
@@ -476,10 +504,11 @@ func PlanNotifications(now time.Time, input notificationPlanInput) (notification
 					continue
 				}
 				sets = append(sets, digestSlot{
-					SlotID: slot.ID,
-					Date:   slot.Date,
-					Start:  start,
-					Number: slot.Number,
+					SlotID:       slot.ID,
+					CampaignName: campaignName,
+					Date:         slot.Date,
+					Start:        start,
+					Number:       slot.Number,
 				})
 				added = true
 			}
@@ -506,27 +535,20 @@ func PlanNotifications(now time.Time, input notificationPlanInput) (notification
 		if len(campaignIDs) == 1 {
 			campaignID = campaignIDs[0]
 		}
+		skips := make([]digestSlot, 0)
 		plan.Digests = append(plan.Digests, weeklyDigestNotification{
-			IdempotencyID: notificationIdempotencyID(
-				notificationKindWeeklyDigest,
-				route.GuildID,
-				route.ChannelID,
-				route.Timezone,
-				strconv.Itoa(route.Hour),
-				windowStart.Format(time.RFC3339Nano),
-				windowEnd.Format(time.RFC3339Nano),
-			),
-			Kind:        notificationKindWeeklyDigest,
-			RouteScope:  notificationRouteGlobal,
-			CampaignID:  campaignID,
-			GuildID:     route.GuildID,
-			ChannelID:   route.ChannelID,
-			GMID:        gmID,
-			Timezone:    route.Timezone,
-			WindowStart: windowStart.In(loc).Format(dateLayout),
-			WindowEnd:   windowEnd.In(loc).Format(dateLayout),
-			Sets:        append([]digestSlot(nil), sets...),
-			Skips:       make([]digestSlot, 0),
+			IdempotencyID: weeklyDigestNotificationID(route, windowStart, windowEnd),
+			Kind:          notificationKindWeeklyDigest,
+			RouteScope:    notificationRouteGlobal,
+			CampaignID:    campaignID,
+			GuildID:       route.GuildID,
+			ChannelID:     route.ChannelID,
+			GMID:          gmID,
+			Timezone:      route.Timezone,
+			WindowStart:   windowStart.In(loc).Format(dateLayout),
+			WindowEnd:     windowEnd.In(loc).Format(dateLayout),
+			Sets:          append([]digestSlot(nil), sets...),
+			Skips:         skips,
 		})
 	}
 

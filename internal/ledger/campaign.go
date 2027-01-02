@@ -145,17 +145,18 @@ func normalizeCampaign(c *Campaign, now time.Time) error {
 	return nil
 }
 
-func checkFolder(ctx context.Context, tx *sql.Tx, environment, folderID, campaignID string) error {
+func checkFolder(ctx context.Context, tx *sql.Tx, environment, folderID, campaignID string, allowed []string) error {
 	var label string
 	err := tx.QueryRowContext(ctx, `
 		select f.label
 		from worker_folder f
 		join worker w on w.id = f.worker_id
 		where f.worker_id = $1 and f.id = $2 and w.environment = $3
+			and f.id = ANY($4::text[])
 		for update of f`,
-		campaignWorkerID, folderID, environment,
+		campaignWorkerID, folderID, environment, allowed,
 	).Scan(&label)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !workerFolderMatchesDigest(environment, folderID, label)) {
 		return &apiError{status: http.StatusUnprocessableEntity, code: "invalid_folder"}
 	}
 	if err != nil {
@@ -375,6 +376,10 @@ func (a App) createCampaign(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if a.hostedMode() {
+		fail(w, http.StatusForbidden, "manual_campaign_disabled")
+		return
+	}
 	var in Campaign
 	if err := readJSON(w, r, &in); err != nil {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
@@ -394,7 +399,7 @@ func (a App) createCampaign(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback() }()
 
 	campaignID := id()
-	if err := checkFolder(ctx, tx, a.Store.Environment, in.FolderID, campaignID); err != nil {
+	if err := checkFolder(ctx, tx, a.Store.Environment, in.FolderID, campaignID, a.workerFolderIDs()); err != nil {
 		failSave(w, err)
 		return
 	}
@@ -457,6 +462,10 @@ func (a App) updateCampaign(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if a.hostedMode() {
+		fail(w, http.StatusForbidden, "manual_campaign_disabled")
+		return
+	}
 	var in Campaign
 	if err := readJSON(w, r, &in); err != nil {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
@@ -504,7 +513,7 @@ func (a App) updateCampaign(w http.ResponseWriter, r *http.Request) {
 		failSave(w, err)
 		return
 	}
-	if err := checkFolder(ctx, tx, a.Store.Environment, in.FolderID, campaignID); err != nil {
+	if err := checkFolder(ctx, tx, a.Store.Environment, in.FolderID, campaignID, a.workerFolderIDs()); err != nil {
 		failSave(w, err)
 		return
 	}
@@ -680,8 +689,9 @@ func (a App) listFolders(w http.ResponseWriter, r *http.Request) {
 			from worker_folder f
 			join worker w on w.id = f.worker_id
 			where f.worker_id = $1 and w.environment = $2
+				and f.id = ANY($3::text[])
 			order by f.label, f.id`,
-			campaignWorkerID, a.Store.Environment,
+			campaignWorkerID, a.Store.Environment, a.workerFolderIDs(),
 		)
 		if err != nil {
 			fail(w, http.StatusInternalServerError, "internal_error")
@@ -694,6 +704,9 @@ func (a App) listFolders(w http.ResponseWriter, r *http.Request) {
 				fail(w, http.StatusInternalServerError, "internal_error")
 				return
 			}
+			if !a.workerFolderAllowed(f.ID) || !workerFolderMatchesDigest(a.Store.Environment, f.ID, f.Label) {
+				continue
+			}
 			out.Folders = append(out.Folders, f)
 		}
 		if err := rows.Err(); err != nil {
@@ -702,6 +715,9 @@ func (a App) listFolders(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = rows.Close()
+		if len(out.Folders) == 0 {
+			worker.Online = false
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error")

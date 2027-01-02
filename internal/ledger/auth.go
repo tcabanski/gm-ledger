@@ -332,11 +332,28 @@ func (a App) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a App) me(w http.ResponseWriter, r *http.Request) {
-	s, ok := a.liveRole(w, r, false)
-	if !ok {
+	s, err := a.loadSession(r)
+	if errors.Is(err, errNoSession) {
+		send(w, http.StatusUnauthorized, map[string]any{
+			"error":  "unauthorized",
+			"hosted": a.hostedMode(),
+		})
 		return
 	}
-	send(w, http.StatusOK, meView(s))
+	if errors.Is(err, errRoleForbidden) {
+		send(w, http.StatusForbidden, map[string]any{
+			"error":  "forbidden",
+			"hosted": a.hostedMode(),
+		})
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	view := meView(s)
+	a.addMeView(view, s)
+	send(w, http.StatusOK, view)
 }
 
 func (a App) authorize(w http.ResponseWriter, r *http.Request, operator, mutation bool) (string, bool) {

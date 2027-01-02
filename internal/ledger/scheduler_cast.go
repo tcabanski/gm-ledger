@@ -670,6 +670,10 @@ func (a App) createScheduleCast(w http.ResponseWriter, r *http.Request) {
 		failCast(w, err)
 		return
 	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
+		failCast(w, err)
+		return
+	}
 	if err := recordScheduleAudit(st.ctx, st.tx, st.campaign.ID, actor, "cast.created"); err != nil {
 		failCast(w, err)
 		return
@@ -838,6 +842,10 @@ func (a App) patchScheduleCast(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := bumpScheduleCampaignRevision(st)
 	if err != nil {
+		failCast(w, err)
+		return
+	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
 		failCast(w, err)
 		return
 	}

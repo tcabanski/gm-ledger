@@ -52,6 +52,20 @@ fs.accessSync(cfg.serverBin, fs.constants.X_OK);
 assert(cfg.sourceRoot && fs.existsSync(cfg.sourceRoot), 'source fixture is missing');
 assert(cfg.manifest && fs.existsSync(cfg.manifest), 'source manifest is missing');
 
+const layoutProbePath = process.env.LEDGER_LAYOUT_PROBE;
+const layoutProbeSource = layoutProbePath ? fs.readFileSync(layoutProbePath, 'utf8') : '';
+function layoutProbeExpression(source) {
+  const trimmed = source.trim();
+  const expression = trimmed.replace(/;\s*$/, '');
+  const invoke = `(async () => { const value = await (${expression}); return typeof value === 'function' ? await value(window.innerWidth) : value; })()`;
+  try {
+    new Function(`return (${expression});`);
+    return invoke;
+  } catch {
+    return `(async () => {\n${trimmed}\n})()`;
+  }
+}
+
 const discordKeys = crypto.generateKeyPairSync('ed25519');
 const discordAppId = '1234567890123456789';
 const discordPublicKey = discordKeys.publicKey
@@ -1655,6 +1669,174 @@ async function main() {
   } finally {
     await playerCtx.close();
   }
+
+  // Campaigns home and Schedule share scheduler records; one New campaign creates Setup with next steps.
+  const uxCampaignName = 'M2 UX Regression';
+  const uxFolderId = sha256(`${cfg.environment}\n${cfg.label}`);
+  await psql(`insert into worker_folder (worker_id, id, label, seen_at)
+    values ('fixture-worker', ${q(uxFolderId)}, ${q(cfg.label)}, now())
+    on conflict (worker_id, id) do update set label = excluded.label, seen_at = now()`);
+  const apiCampaigns = await ctxReq(opCtx, '/api/scheduler/campaigns');
+  assert(apiCampaigns.status === 200 && Array.isArray(apiCampaigns.body), `ux campaigns api status=${apiCampaigns.status} ${apiCampaigns.text}`);
+  for (const [route, heading] of [['/', 'Campaigns'], ['/schedule', 'Schedule campaigns']]) {
+    await opPage.goto(`${cfg.origin}${route}`, { waitUntil: 'domcontentloaded' });
+    await opPage.getByRole('heading', { name: heading }).waitFor({ timeout: 10000 });
+    await opPage.getByRole('link', { name: /M2 Synthetic Chicago/ }).waitFor({ timeout: 10000 });
+    const cardCount = await opPage.locator('.schedule-card').count();
+    assert(cardCount === apiCampaigns.body.length, `ux home/schedule record count ${route}: ${cardCount} vs ${apiCampaigns.body.length}`);
+    assert(
+      (await opPage.getByRole('link', { name: 'New campaign' }).count()) === 1 &&
+        (await opPage.getByRole('link', { name: 'New schedule campaign' }).count()) === 0,
+      `ux duplicate or missing New campaign on ${route}`,
+    );
+  }
+  await opPage.goto(`${cfg.origin}/`, { waitUntil: 'domcontentloaded' });
+  await opPage.getByRole('heading', { name: 'Campaigns' }).waitFor({ timeout: 10000 });
+  await opPage.getByRole('link', { name: 'New campaign' }).click();
+  await opPage.waitForURL(/\/schedule\/new$/, { timeout: 10000 });
+  await opPage.getByRole('heading', { name: 'New campaign' }).waitFor({ timeout: 10000 });
+  assert((await opPage.getByText(/Completed session/i).count()) === 0, 'normal New campaign asks for a completed session');
+  const newCampaignForm = opPage.getByRole('form', { name: 'New campaign form' });
+  await newCampaignForm.getByLabel('Name', { exact: true }).fill(uxCampaignName);
+  await opPage.getByRole('button', { name: 'Create campaign', exact: true }).click();
+  await opPage.waitForURL(
+    (url) => /^\/schedule\/[^/]+$/.test(url.pathname) && url.pathname !== '/schedule/new',
+    { timeout: 10000 },
+  );
+  const uxCampaignId = new URL(opPage.url()).pathname.split('/').pop();
+  assert(uxCampaignId && uxCampaignId !== 'new', `ux campaign URL resolved to ${opPage.url()}`);
+  await opPage.getByRole('heading', { name: `${uxCampaignName} sessions` }).waitFor({ timeout: 10000 });
+  await opPage.getByRole('heading', { name: `Next steps to activate ${uxCampaignName}` }).waitFor({ timeout: 10000 });
+  const settingsForm = opPage.getByRole('form', { name: 'Campaign settings' });
+  await settingsForm.waitFor({ timeout: 10000 });
+  const folderSelect = settingsForm.getByLabel('Document folder', { exact: true });
+  assert(
+    (await folderSelect.evaluate((el) => el.tagName)) === 'SELECT',
+    'Document folder is not an exact-label selector',
+  );
+  const folderOptions = await ctxReq(opCtx, '/api/folders');
+  assert(
+    folderOptions.status === 200 && Array.isArray(folderOptions.body?.folders),
+    `folders API status=${folderOptions.status} ${folderOptions.text}`,
+  );
+  const labels = folderOptions.body.folders.map((folder) => folder.label);
+  assert(labels.includes(cfg.label), `folders API missing ${cfg.label}: ${folderOptions.text}`);
+  await opPage.waitForFunction(
+    (expected) => {
+      const select = document.querySelector('select[id$="-document-folder"]');
+      if (!select) return false;
+      const values = Array.from(select.options).map((option) => option.value);
+      return expected.every((label) => values.includes(label));
+    },
+    labels,
+    { timeout: 10000 },
+  );
+  const titlePrefixInput = settingsForm.getByLabel('Title prefix', { exact: true });
+  const fixedTeaserInput = settingsForm.getByLabel('Fixed teaser', { exact: true });
+  const calendarPosting = settingsForm.getByRole('checkbox', { name: 'Calendar posting', exact: true });
+  const saveSettings = settingsForm.getByRole('button', { name: 'Save settings', exact: true });
+  await folderSelect.selectOption({ label: cfg.label });
+  await titlePrefixInput.fill('Draft kept');
+  await fixedTeaserInput.fill('Fixed teaser draft');
+  await calendarPosting.check();
+  await saveSettings.click();
+  await opPage
+    .getByRole('alert')
+    .filter({ hasText: 'Calendar posting needs both a calendar ID and a calendar series ID' })
+    .first()
+    .waitFor({ timeout: 10000 });
+  assert((await titlePrefixInput.inputValue()) === 'Draft kept', 'settings title prefix draft lost on validation error');
+  assert((await fixedTeaserInput.inputValue()) === 'Fixed teaser draft', 'settings fixed teaser draft lost on validation error');
+  assert((await folderSelect.inputValue()) === cfg.label, 'settings document folder draft lost on validation error');
+  await calendarPosting.uncheck();
+  await saveSettings.click();
+  await opPage
+    .getByRole('status')
+    .filter({ hasText: 'Campaign settings saved.' })
+    .first()
+    .waitFor({ timeout: 10000 });
+  assert((await folderSelect.inputValue()) === cfg.label, 'settings document folder did not save');
+  assert((await titlePrefixInput.inputValue()) === 'Draft kept', 'settings title prefix did not save');
+  assert((await fixedTeaserInput.inputValue()) === 'Fixed teaser draft', 'settings fixed teaser did not save');
+  await opPage.goto(`${cfg.origin}/schedule`, { waitUntil: 'domcontentloaded' });
+  await opPage.getByRole('heading', { name: 'Schedule campaigns' }).waitFor({ timeout: 10000 });
+  const setupToggle = opPage.getByRole('checkbox', { name: 'Show setup campaigns', exact: true });
+  assert(await setupToggle.isChecked(), 'setup campaigns are hidden by default');
+  await setupToggle.uncheck();
+  assert(
+    (await opPage.getByRole('link', { name: new RegExp(uxCampaignName) }).count()) === 0,
+    'setup campaign remained visible after hiding setup campaigns',
+  );
+  await setupToggle.check();
+  await opPage.getByRole('link', { name: new RegExp(uxCampaignName) }).click();
+  await opPage.waitForURL(new RegExp(`/schedule/${uxCampaignId}(?:\\?|$)`), { timeout: 10000 });
+  await opPage.getByRole('heading', { name: `${uxCampaignName} sessions` }).waitFor({ timeout: 10000 });
+  await opPage.getByRole('heading', { name: `Next steps to activate ${uxCampaignName}` }).waitFor({ timeout: 10000 });
+  await settingsForm.waitFor({ timeout: 10000 });
+  assert((await folderSelect.inputValue()) === cfg.label, 'saved document folder lost on reload');
+  assert((await titlePrefixInput.inputValue()) === 'Draft kept', 'saved title prefix lost on reload');
+  assert((await fixedTeaserInput.inputValue()) === 'Fixed teaser draft', 'saved fixed teaser lost on reload');
+  await opPage.getByRole('button', { name: 'Launch campaign', exact: true }).click();
+  await opPage
+    .getByRole('group', { name: 'Confirm Launch campaign', exact: true })
+    .getByRole('button', { name: 'Confirm launch', exact: true })
+    .click();
+  await opPage
+    .getByRole('alert')
+    .filter({ hasText: 'Add and save a recurrence rule' })
+    .first()
+    .waitFor({ timeout: 10000 });
+  assert((await titlePrefixInput.inputValue()) === 'Draft kept', 'settings draft lost on activation error');
+  assert((await fixedTeaserInput.inputValue()) === 'Fixed teaser draft', 'settings fixed teaser lost on activation error');
+  assert((await folderSelect.inputValue()) === cfg.label, 'settings folder lost on activation error');
+  for (const width of [320, 390, 768, 1440]) {
+    await opPage.setViewportSize({ width, height: 900 });
+    await opPage.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    if (layoutProbeSource) {
+      const probeResult = await opPage.evaluate(layoutProbeExpression(layoutProbeSource));
+      console.log(`layout probe ${width}px: ${JSON.stringify(probeResult)}`);
+    }
+    const geo = await opPage.evaluate(() => {
+      const vw = window.innerWidth;
+      const offenders = [];
+      const tooSmall = [];
+      for (const el of document.querySelectorAll(
+        '.app, .schedule, .schedule-panel, .notice, .schedule-settings-group, .setup-step-list, a, button, input, select, textarea',
+      )) {
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.left < -1 || r.right > vw + 1) {
+          offenders.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} [${r.left.toFixed(1)},${r.right.toFixed(1)}]`);
+        }
+        if (el.matches('input:not([type="checkbox"]):not([type="radio"]), select, textarea, button')) {
+          if (r.height < 44) tooSmall.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} h=${r.height.toFixed(1)}`);
+          if (parseFloat(style.fontSize) < 16) tooSmall.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} font=${style.fontSize}`);
+        }
+      }
+      return {
+        docOverflow: document.documentElement.scrollWidth - vw,
+        bodyOverflow: document.body.scrollWidth - vw,
+        offenders,
+        tooSmall,
+      };
+    });
+    assert(
+      geo.docOverflow <= 1 && geo.bodyOverflow <= 1 && geo.offenders.length === 0 && geo.tooSmall.length === 0,
+      `ux campaign geometry ${width}px: ${JSON.stringify(geo)}`,
+    );
+  }
+  await opPage.setViewportSize({ width: 1440, height: 900 });
+  const signedOutCtx = await browser.newContext();
+  try {
+    const signedOutPage = await signedOutCtx.newPage();
+    await signedOutPage.goto(`${cfg.origin}/`, { waitUntil: 'domcontentloaded' });
+    await signedOutPage.getByRole('link', { name: 'Sign in with test provider' }).waitFor({ timeout: 10000 });
+  } finally {
+    await signedOutCtx.close();
+  }
+  pass('campaign home/Schedule share records; New campaign setup/reopen, error next steps, draft preservation, loopback sign-in label, and 320/390/768/1440 geometry');
 
   verifyManifest();
   pass('source manifest unchanged');

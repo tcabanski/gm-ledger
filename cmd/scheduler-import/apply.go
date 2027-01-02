@@ -112,6 +112,7 @@ type projSettings struct {
 	Mode             string `json:"mode"`
 	UpdateNextTitle  bool   `json:"updateNextTitle"`
 	UpdateNextTeaser bool   `json:"updateNextTeaser"`
+	GenerateTeaser   *bool  `json:"generateTeaser,omitempty"`
 	FoundryPosting   bool   `json:"foundryPosting"`
 	PrepDelivery     bool   `json:"prepDelivery"`
 	NotesDelivery    bool   `json:"notesDelivery"`
@@ -626,6 +627,7 @@ func buildApplyExpected(report *report) (applyExpected, error) {
 			Mode:             campaign.Settings.Mode,
 			UpdateNextTitle:  campaign.Settings.UpdateNextTitle,
 			UpdateNextTeaser: campaign.Settings.UpdateNextTeaser,
+			GenerateTeaser:   campaign.Settings.GenerateTeaser,
 			FoundryPosting:   false,
 			PrepDelivery:     false,
 			NotesDelivery:    false,

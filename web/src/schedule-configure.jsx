@@ -767,12 +767,15 @@ function MetadataPanel({ campaign, csrf, onUnauthorized, onCampaignPatch, onRevi
 
 function settingsFormFrom(settings) {
   return {
-    mode: settings.mode || 'off',
     updateNextTitle: Boolean(settings.updateNextTitle),
     updateNextTeaser: Boolean(settings.updateNextTeaser),
+    generateTeaser: Boolean(settings.generateTeaser),
+    calendarPosting: Boolean(settings.calendarPosting),
+    calendarId: settings.calendarId || '',
+    calendarSeriesId: settings.calendarSeriesId || '',
+    autoPublish: Boolean(settings.autoPublish),
     foundryPosting: Boolean(settings.foundryPosting),
     prepDelivery: Boolean(settings.prepDelivery),
-    notesDelivery: Boolean(settings.notesDelivery),
     titlePrefix: settings.titlePrefix || '',
     fixedTeaser: settings.fixedTeaser || '',
     documentFolder: settings.documentFolder || '',
@@ -784,9 +787,15 @@ function settingsFormFrom(settings) {
   };
 }
 
-function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLatest }) {
+function SettingsPanel({ campaign, me, csrf, onUnauthorized, onRevision, onReloadLatest }) {
   const idPrefix = useId();
   const [loadState, setLoadState] = useState({ loading: true, error: '' });
+  const [folderState, setFolderState] = useState({
+    loading: true,
+    error: '',
+    worker: null,
+    folders: [],
+  });
   const [form, setForm] = useState(() => settingsFormFrom({}));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -812,14 +821,42 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
         setLoadState({ loading: false, error: actionErrorMessage(err) });
       }
     },
-    [campaign.id, onUnauthorized, setForm],
+    [campaign.id, onUnauthorized],
+  );
+
+  const loadFolders = useCallback(
+    async (signal) => {
+      setFolderState((previous) => ({ ...previous, loading: true, error: '' }));
+      try {
+        const data = await scheduleRequest('/api/folders', { signal });
+        setFolderState({
+          loading: false,
+          error: '',
+          worker: data?.worker || null,
+          folders: Array.isArray(data?.folders) ? data.folders : [],
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        if (err instanceof ScheduleActionError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        setFolderState((previous) => ({
+          ...previous,
+          loading: false,
+          error: actionErrorMessage(err),
+        }));
+      }
+    },
+    [onUnauthorized],
   );
 
   useEffect(() => {
     const controller = new AbortController();
     loadSettings(controller.signal);
+    loadFolders(controller.signal);
     return () => controller.abort();
-  }, [loadSettings]);
+  }, [loadSettings, loadFolders]);
 
   function update(field, value) {
     setForm((previous) => ({ ...previous, [field]: value }));
@@ -829,7 +866,28 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
     event.preventDefault();
     if (saving || conflict) return;
     if (form.foundryPosting && !form.foundryWorld.trim()) {
-      setError('Foundry world is required when Foundry posting is enabled.');
+      setError(
+        'Foundry posting needs a Foundry world name. Enter the world name or turn Foundry posting off, then save. Your draft is still here.',
+      );
+      return;
+    }
+    if (form.calendarPosting && (!form.calendarId.trim() || !form.calendarSeriesId.trim())) {
+      setError(
+        'Calendar posting needs both a calendar ID and a calendar series ID. Fill both or turn calendar posting off, then save. Your draft is still here.',
+      );
+      return;
+    }
+    const recordingChannelId = form.recordingChannelId.trim();
+    const schedulingChannelId = form.schedulingChannelId.trim();
+    const notesChannelId = form.notesChannelId.trim();
+    if (
+      recordingChannelId &&
+      ((schedulingChannelId && recordingChannelId === schedulingChannelId) ||
+        (notesChannelId && recordingChannelId === notesChannelId))
+    ) {
+      setError(
+        'Recording voice channel ID must be different from the scheduling and session recap channel IDs. Update it, then save. Your draft is still here.',
+      );
       return;
     }
     setSaving(true);
@@ -842,15 +900,20 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
         {
           method: 'PATCH',
           body: {
-            mode: form.mode,
+            mode: 'full',
             updateNextTitle: Boolean(form.updateNextTitle),
             updateNextTeaser: Boolean(form.updateNextTeaser),
+            generateTeaser: Boolean(form.generateTeaser),
+            calendarPosting: Boolean(form.calendarPosting),
+            calendarId: form.calendarId.trim(),
+            calendarSeriesId: form.calendarSeriesId.trim(),
+            autoPublish: Boolean(form.autoPublish),
             foundryPosting: Boolean(form.foundryPosting),
             prepDelivery: Boolean(form.prepDelivery),
-            notesDelivery: Boolean(form.notesDelivery),
+            notesDelivery: true,
             titlePrefix: form.titlePrefix,
             fixedTeaser: form.fixedTeaser,
-            documentFolder: form.documentFolder.trim(),
+            documentFolder: form.documentFolder,
             foundryWorld: form.foundryWorld.trim(),
             guildId: form.guildId.trim(),
             schedulingChannelId: form.schedulingChannelId.trim(),
@@ -867,11 +930,24 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
       setStatus('Campaign settings saved.');
     } catch (err) {
       if (needsReload(err)) setConflict(true);
-      setError(actionErrorMessage(err));
+      setError(
+        err instanceof ScheduleActionError && err.code === 'invalid_request'
+          ? 'Check Campaign settings and try again: Discord IDs must be 17–20 digits, the document folder must come from the list, calendar and Foundry pairs must be complete, and the recording voice channel must differ from the scheduling and session recap channels. Your draft is still here.'
+          : actionErrorMessage(err),
+      );
     } finally {
       setSaving(false);
     }
   }
+
+  const folderLabels = new Set(folderState.folders.map((folder) => folder.label));
+  const folderUnavailable =
+    Boolean(form.documentFolder) &&
+    !folderState.loading &&
+    !folderState.error &&
+    !folderLabels.has(form.documentFolder);
+  const workerOnline = folderState.worker?.online === true;
+  const controlsDisabled = saving || conflict;
 
   return (
     <section className="schedule-action" aria-labelledby={`${idPrefix}-settings-heading`}>
@@ -879,6 +955,15 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
       <p className="hint">
         These settings are private administrator configuration and are not shown on the public
         calendar.
+      </p>
+      <p className="notice">
+        Publishing is disabled by default at installation. Saving this form records campaign
+        configuration only; it does not publish, post to Discord or Foundry, or send session notes.
+      </p>
+      <p role="status" className="hint">
+        {typeof me?.hostedNotifications === 'boolean' && typeof me?.hostedPublishing === 'boolean'
+          ? `Hosted notifications: ${me.hostedNotifications ? 'available' : 'not available'}. Hosted publishing: ${me.hostedPublishing ? 'available' : 'not available'}.`
+          : 'Hosted notification and publishing availability is shown only to a live operator.'}
       </p>
       {loadState.loading && <p role="status">Loading settings…</p>}
       {loadState.error && (
@@ -891,94 +976,197 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
       )}
       {!loadState.loading && !loadState.error && (
         <form onSubmit={handleSubmit} aria-label="Campaign settings">
-          <div className="schedule-action-grid">
-            <div className="field">
-              <label htmlFor={`${idPrefix}-mode`}>Processing mode</label>
-              <select
-                id={`${idPrefix}-mode`}
-                value={form.mode}
-                onChange={(event) => update('mode', event.target.value)}
-                disabled={saving || conflict}
-              >
-                <option value="off">Off</option>
-                <option value="full">Full</option>
-                <option value="recording-cleanup-only">Recording cleanup only</option>
-              </select>
+          <fieldset className="schedule-settings-group">
+            <legend>Processing and document folder</legend>
+            <p className="hint">
+              Campaigns always use full processing and notes delivery. These are fixed, not user
+              toggles.
+            </p>
+            <div className="schedule-action-grid">
+              <div className="field">
+                <label htmlFor={`${idPrefix}-document-folder`}>Document folder</label>
+                <select
+                  id={`${idPrefix}-document-folder`}
+                  value={form.documentFolder}
+                  onChange={(event) => update('documentFolder', event.target.value)}
+                  disabled={controlsDisabled || folderState.loading}
+                >
+                  <option value="">
+                    {folderState.loading ? 'Loading folders…' : 'Select a document folder'}
+                  </option>
+                  {form.documentFolder && !folderLabels.has(form.documentFolder) && (
+                    <option value={form.documentFolder}>
+                      {form.documentFolder}
+                      {!folderState.loading && !folderState.error
+                        ? ' (unavailable — choose another)'
+                        : ''}
+                    </option>
+                  )}
+                  {folderState.folders.map((folder) => (
+                    <option key={folder.id} value={folder.label}>
+                      {folder.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="actions">
+                  <button
+                    type="button"
+                    onClick={() => loadFolders()}
+                    disabled={folderState.loading || controlsDisabled}
+                  >
+                    {folderState.loading ? 'Refreshing…' : 'Refresh folders'}
+                  </button>
+                </div>
+                {folderState.error && (
+                  <div role="alert" className="error">
+                    <p>{folderState.error} Your settings draft is still here.</p>
+                    <button type="button" onClick={() => loadFolders()}>
+                      Retry folders
+                    </button>
+                  </div>
+                )}
+                {!folderState.loading && !folderState.error && !workerOnline && (
+                  <p role="status" className="hint">
+                    Document worker is offline. Saved folder label:{' '}
+                    {form.documentFolder || 'not set'}. Reconnect the worker, then refresh folders.
+                  </p>
+                )}
+                {!folderState.loading &&
+                  !folderState.error &&
+                  workerOnline &&
+                  folderState.folders.length === 0 && (
+                    <p className="hint">
+                      No document folders are available yet. Refresh folders after the worker
+                      discovers one.
+                    </p>
+                  )}
+                {folderUnavailable && (
+                  <p role="status" className="hint">
+                    “{form.documentFolder}” is not in the current folder list. Refresh folders or
+                    choose an exact available label; your draft is preserved.
+                  </p>
+                )}
+              </div>
+              <div className="field">
+                <span className="field-label">Processing mode</span>
+                <p className="readonly-value">Full processing, notes delivery on</p>
+              </div>
             </div>
-            <div className="field">
-              <label htmlFor={`${idPrefix}-document-folder`}>Document folder</label>
+          </fieldset>
+
+          <fieldset className="schedule-settings-group">
+            <legend>Discord channels</legend>
+            <p className="hint">
+              Use separate IDs for the Discord server, recording voice channel, scheduling channel,
+              and session recap (notes) channel. The recording voice channel must differ from the
+              scheduling and session recap channels; scheduling and session recap may share a text
+              channel.
+            </p>
+            <div className="schedule-action-grid">
+              <div className="field">
+                <label htmlFor={`${idPrefix}-guild-id`}>Discord server (guild) ID</label>
+                <input
+                  id={`${idPrefix}-guild-id`}
+                  type="text"
+                  inputMode="numeric"
+                  value={form.guildId}
+                  onChange={(event) => update('guildId', event.target.value)}
+                  minLength={17}
+                  maxLength={20}
+                  disabled={controlsDisabled}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`${idPrefix}-recording-channel`}>
+                  Recording voice channel ID
+                </label>
+                <input
+                  id={`${idPrefix}-recording-channel`}
+                  type="text"
+                  inputMode="numeric"
+                  value={form.recordingChannelId}
+                  onChange={(event) => update('recordingChannelId', event.target.value)}
+                  minLength={17}
+                  maxLength={20}
+                  disabled={controlsDisabled}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`${idPrefix}-scheduling-channel`}>Scheduling channel ID</label>
+                <input
+                  id={`${idPrefix}-scheduling-channel`}
+                  type="text"
+                  inputMode="numeric"
+                  value={form.schedulingChannelId}
+                  onChange={(event) => update('schedulingChannelId', event.target.value)}
+                  minLength={17}
+                  maxLength={20}
+                  disabled={controlsDisabled}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`${idPrefix}-notes-channel`}>
+                  Session recap (notes) channel ID
+                </label>
+                <input
+                  id={`${idPrefix}-notes-channel`}
+                  type="text"
+                  inputMode="numeric"
+                  value={form.notesChannelId}
+                  onChange={(event) => update('notesChannelId', event.target.value)}
+                  minLength={17}
+                  maxLength={20}
+                  disabled={controlsDisabled}
+                />
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset className="schedule-settings-group">
+            <legend>Calendar and Foundry</legend>
+            <label className="schedule-choice">
               <input
-                id={`${idPrefix}-document-folder`}
-                type="text"
-                value={form.documentFolder}
-                onChange={(event) => update('documentFolder', event.target.value)}
-                maxLength={120}
-                disabled={saving || conflict}
+                type="checkbox"
+                checked={form.calendarPosting}
+                onChange={(event) => update('calendarPosting', event.target.checked)}
+                disabled={controlsDisabled}
               />
+              Calendar posting
+            </label>
+            <div className="schedule-action-grid">
+              <div className="field">
+                <label htmlFor={`${idPrefix}-calendar-id`}>Calendar ID</label>
+                <input
+                  id={`${idPrefix}-calendar-id`}
+                  type="text"
+                  value={form.calendarId}
+                  onChange={(event) => update('calendarId', event.target.value)}
+                  maxLength={256}
+                  disabled={controlsDisabled}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`${idPrefix}-calendar-series-id`}>Calendar series ID</label>
+                <input
+                  id={`${idPrefix}-calendar-series-id`}
+                  type="text"
+                  value={form.calendarSeriesId}
+                  onChange={(event) => update('calendarSeriesId', event.target.value)}
+                  maxLength={256}
+                  disabled={controlsDisabled}
+                />
+              </div>
             </div>
-            <div className="field">
-              <label htmlFor={`${idPrefix}-guild-id`}>Discord guild ID</label>
+            <p className="hint">Both IDs are required when calendar posting is enabled.</p>
+            <label className="schedule-choice">
               <input
-                id={`${idPrefix}-guild-id`}
-                type="text"
-                inputMode="numeric"
-                value={form.guildId}
-                onChange={(event) => update('guildId', event.target.value)}
-                minLength={17}
-                maxLength={20}
-                disabled={saving || conflict}
+                type="checkbox"
+                checked={form.foundryPosting}
+                onChange={(event) => update('foundryPosting', event.target.checked)}
+                disabled={controlsDisabled}
               />
-            </div>
-            <div className="field">
-              <label htmlFor={`${idPrefix}-scheduling-channel`}>Scheduling channel ID</label>
-              <input
-                id={`${idPrefix}-scheduling-channel`}
-                type="text"
-                inputMode="numeric"
-                value={form.schedulingChannelId}
-                onChange={(event) => update('schedulingChannelId', event.target.value)}
-                minLength={17}
-                maxLength={20}
-                disabled={saving || conflict}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`${idPrefix}-notes-channel`}>Notes channel ID</label>
-              <input
-                id={`${idPrefix}-notes-channel`}
-                type="text"
-                inputMode="numeric"
-                value={form.notesChannelId}
-                onChange={(event) => update('notesChannelId', event.target.value)}
-                minLength={17}
-                maxLength={20}
-                disabled={saving || conflict}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`${idPrefix}-recording-channel`}>Recording channel ID</label>
-              <input
-                id={`${idPrefix}-recording-channel`}
-                type="text"
-                inputMode="numeric"
-                value={form.recordingChannelId}
-                onChange={(event) => update('recordingChannelId', event.target.value)}
-                minLength={17}
-                maxLength={20}
-                disabled={saving || conflict}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`${idPrefix}-title-prefix`}>Title prefix</label>
-              <input
-                id={`${idPrefix}-title-prefix`}
-                type="text"
-                value={form.titlePrefix}
-                onChange={(event) => update('titlePrefix', event.target.value)}
-                maxLength={200}
-                disabled={saving || conflict}
-              />
-            </div>
+              Foundry posting
+            </label>
             <div className="field">
               <label htmlFor={`${idPrefix}-foundry-world`}>Foundry world</label>
               <input
@@ -987,71 +1175,89 @@ function SettingsPanel({ campaign, csrf, onUnauthorized, onRevision, onReloadLat
                 value={form.foundryWorld}
                 onChange={(event) => update('foundryWorld', event.target.value)}
                 maxLength={200}
-                disabled={saving || conflict}
+                disabled={controlsDisabled}
               />
             </div>
-          </div>
-          <div className="field">
-            <label htmlFor={`${idPrefix}-fixed-teaser`}>Fixed teaser</label>
-            <textarea
-              id={`${idPrefix}-fixed-teaser`}
-              value={form.fixedTeaser}
-              onChange={(event) => update('fixedTeaser', event.target.value)}
-              rows={3}
-              maxLength={10000}
-              disabled={saving || conflict}
-            />
-          </div>
-          <fieldset className="schedule-choice-group">
-            <legend>Delivery and processing options</legend>
+            <p className="hint">A Foundry world is required when Foundry posting is enabled.</p>
+          </fieldset>
+
+          <fieldset className="schedule-settings-group">
+            <legend>Next-session content and automation</legend>
+            <label className="schedule-choice">
+              <input
+                type="checkbox"
+                checked={form.generateTeaser}
+                onChange={(event) => update('generateTeaser', event.target.checked)}
+                disabled={controlsDisabled}
+              />
+              Generate teaser
+            </label>
             <label className="schedule-choice">
               <input
                 type="checkbox"
                 checked={form.updateNextTitle}
                 onChange={(event) => update('updateNextTitle', event.target.checked)}
-                disabled={saving || conflict}
+                disabled={controlsDisabled}
               />
-              Update next title
+              Update next title (internal lock)
             </label>
             <label className="schedule-choice">
               <input
                 type="checkbox"
                 checked={form.updateNextTeaser}
                 onChange={(event) => update('updateNextTeaser', event.target.checked)}
-                disabled={saving || conflict}
+                disabled={controlsDisabled}
               />
-              Update next teaser
+              Update next teaser (internal lock)
             </label>
+            <div className="field">
+              <label htmlFor={`${idPrefix}-title-prefix`}>Title prefix</label>
+              <input
+                id={`${idPrefix}-title-prefix`}
+                type="text"
+                value={form.titlePrefix}
+                onChange={(event) => update('titlePrefix', event.target.value)}
+                maxLength={200}
+                disabled={controlsDisabled}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor={`${idPrefix}-fixed-teaser`}>Fixed teaser</label>
+              <textarea
+                id={`${idPrefix}-fixed-teaser`}
+                value={form.fixedTeaser}
+                onChange={(event) => update('fixedTeaser', event.target.value)}
+                rows={3}
+                maxLength={10000}
+                disabled={controlsDisabled}
+              />
+            </div>
             <label className="schedule-choice">
               <input
                 type="checkbox"
-                checked={form.foundryPosting}
-                onChange={(event) => update('foundryPosting', event.target.checked)}
-                disabled={saving || conflict}
+                checked={form.autoPublish}
+                onChange={(event) => update('autoPublish', event.target.checked)}
+                disabled
               />
-              Foundry posting
+              Auto-publish (not available for hosted use)
             </label>
             <label className="schedule-choice">
               <input
                 type="checkbox"
                 checked={form.prepDelivery}
                 onChange={(event) => update('prepDelivery', event.target.checked)}
-                disabled={saving || conflict}
+                disabled
               />
-              Prep delivery
+              Prep delivery (not available for hosted use)
             </label>
-            <label className="schedule-choice">
-              <input
-                type="checkbox"
-                checked={form.notesDelivery}
-                onChange={(event) => update('notesDelivery', event.target.checked)}
-                disabled={saving || conflict}
-              />
-              Notes delivery
-            </label>
+            <p className="hint">
+              Auto-publish and prep delivery are not available for hosted use. Stored values are
+              preserved when saving; no automatic publication or prep delivery runs.
+            </p>
           </fieldset>
+
           <div className="actions">
-            <button type="submit" disabled={saving || conflict}>
+            <button type="submit" disabled={controlsDisabled}>
               {saving ? 'Saving…' : 'Save settings'}
             </button>
           </div>
@@ -1098,6 +1304,7 @@ export default function ScheduleConfigure({
           />
           <SettingsPanel
             campaign={campaign}
+            me={me}
             csrf={csrf}
             onUnauthorized={onUnauthorized}
             onRevision={onRevision}

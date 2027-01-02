@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -47,7 +48,8 @@ func isLowerHexDigest(s string) bool {
 }
 
 func safeWorkerLabel(s string) bool {
-	if s == "" || len([]rune(s)) > 120 || strings.Trim(s, " ") != s || s == "." || s == ".." {
+	if s == "" || !utf8.ValidString(s) || len([]rune(s)) > 120 ||
+		strings.Trim(s, " ") != s || s == "." || s == ".." || strings.HasPrefix(s, ".") {
 		return false
 	}
 	for _, r := range s {
@@ -123,7 +125,7 @@ func (a App) heartbeat(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	if a.WorkerFolderID == "" || in.FolderID != a.WorkerFolderID {
+	if !a.workerFolderAllowed(in.FolderID) || !workerFolderMatchesDigest(a.Store.Environment, in.FolderID, in.Label) {
 		fail(w, http.StatusUnprocessableEntity, "invalid_folder")
 		return
 	}
@@ -197,6 +199,11 @@ func (a App) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	validFolders, err := validWorkerFolders(ctx, tx, a.Store.Environment, a.workerFolderIDs())
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	var jobID, input string
 	err = tx.QueryRowContext(ctx, `
 		select j.id, j.input::text
@@ -207,8 +214,8 @@ func (a App) claim(w http.ResponseWriter, r *http.Request) {
 		where j.worker_id = $1
 			and c.worker_id = $1
 			and w.environment = $2
-			and f.id = $3
-			and c.folder_id = $3
+			and f.id = ANY($3::text[])
+			and c.folder_id = ANY($3::text[])
 			and j.revision = c.revision
 			and (
 				j.status = 'queued'
@@ -217,7 +224,7 @@ func (a App) claim(w http.ResponseWriter, r *http.Request) {
 		order by j.created_at, j.id
 		for update of j skip locked
 		limit 1`,
-		campaignWorkerID, a.Store.Environment, a.WorkerFolderID,
+		campaignWorkerID, a.Store.Environment, validFolders,
 	).Scan(&jobID, &input)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Persist JSON null so a replayed empty poll returns the same outcome.

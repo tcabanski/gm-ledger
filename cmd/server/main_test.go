@@ -156,6 +156,70 @@ func TestHostedEditorialOptInValidation(t *testing.T) {
 	}
 }
 
+func TestHostedNotificationConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, enabled, tokenPath string
+		wantPath                 string
+		wantErr                  string
+	}{
+		{"absent", "", "", "", ""},
+		{"enabled", "1", "/run/secrets/gm-ledger-discord-bot-token", "/run/secrets/gm-ledger-discord-bot-token", ""},
+		{"invalid flag", "true", "/run/secrets/gm-ledger-discord-bot-token", "", "LEDGER_HOSTED_NOTIFICATIONS"},
+		{"missing token file", "1", "", "", "LEDGER_DISCORD_BOT_TOKEN_FILE"},
+		{"token without opt-in", "", "/run/secrets/gm-ledger-discord-bot-token", "", "LEDGER_HOSTED_NOTIFICATIONS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearHostedConfigEnv(t)
+			t.Setenv("LEDGER_HOSTED_NOTIFICATIONS", tc.enabled)
+			t.Setenv("LEDGER_DISCORD_BOT_TOKEN_FILE", tc.tokenPath)
+			got, err := hostedNotificationConfig()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("notification config error = %v, want %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.wantPath {
+				t.Fatalf("notification config = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestHostedPublishConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, enabled, managed, tokenPath string
+		wantErr                           string
+	}{
+		{"absent", "", "1", "", ""},
+		{"invalid flag", "true", "1", "", "LEDGER_HOSTED_PUBLISH"},
+		{"requires managed", "1", "0", "/run/secrets/token", "managed editorial"},
+		{"missing token", "1", "1", "", "LEDGER_DISCORD_BOT_TOKEN_FILE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearHostedConfigEnv(t)
+			t.Setenv("LEDGER_HOSTED_PUBLISH", tc.enabled)
+			t.Setenv("LEDGER_DISCORD_BOT_TOKEN_FILE", tc.tokenPath)
+			got, err := hostedPublishConfig(tc.managed == "1")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("publish config error = %v, want %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != nil {
+				t.Fatalf("publish config = %v, %v", got, err)
+			}
+		})
+	}
+	clearHostedConfigEnv(t)
+	t.Setenv("LEDGER_HOSTED_PUBLISH", "1")
+	t.Setenv("LEDGER_FOUNDRY_TOKEN_FILE", "/run/secrets/foundry")
+	if _, err := hostedPublishConfig(true); err == nil || !strings.Contains(err.Error(), "LEDGER_DISCORD_BOT_TOKEN_FILE") {
+		t.Fatalf("foundry without discord token error = %v", err)
+	}
+}
+
 func TestHostedManagedEditorialRequiresFolderID(t *testing.T) {
 	clearHostedConfigEnv(t)
 	t.Setenv("LEDGER_ENV", "hosted-test")
@@ -197,6 +261,31 @@ func TestHostedCommandGuards(t *testing.T) {
 	}
 }
 
+func TestEditorialScanZoneConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want, wantErr string
+	}{
+		{"default", "", "UTC", ""},
+		{"explicit", "America/New_York", "America/New_York", ""},
+		{"local rejected", "Local", "", "LEDGER_EDITORIAL_SCAN_TZ"},
+		{"invalid rejected", "Not/AZone", "", "LEDGER_EDITORIAL_SCAN_TZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LEDGER_EDITORIAL_SCAN_TZ", tc.value)
+			got, err := editorialScanZone()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("scan zone error = %v, want %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("scan zone = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func clearHostedConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
@@ -210,13 +299,21 @@ func clearHostedConfigEnv(t *testing.T) {
 		"LEDGER_SYNTHETIC_EDITORIAL",
 		"LEDGER_MODEL_EDITORIAL",
 		"LEDGER_MANAGED_EDITORIAL",
+		"LEDGER_EDITORIAL_SCAN_TZ",
 		"LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY",
 		"LEDGER_DISCORD_SYNTHETIC_APP_ID",
 		"LEDGER_EDITORIAL_DRIVE_TEST_ORIGIN",
 		"LEDGER_EDITORIAL_DRIVE_TEST_TOKEN_ORIGIN",
 		"LEDGER_WORKER_FOLDER_ID",
+		"LEDGER_WORKER_FOLDER_IDS",
 		"LEDGER_DISCORD_CLIENT_ID_FILE",
 		"LEDGER_DISCORD_CLIENT_SECRET_FILE",
+		"LEDGER_DISCORD_BOT_TOKEN_FILE",
+		"LEDGER_HOSTED_NOTIFICATIONS",
+		"LEDGER_HOSTED_PUBLISH",
+		"LEDGER_CALENDAR_TOKEN_FILE",
+		"LEDGER_FOUNDRY_TOKEN_FILE",
+		"LEDGER_FOUNDRY_BASE",
 	} {
 		t.Setenv(name, "")
 	}

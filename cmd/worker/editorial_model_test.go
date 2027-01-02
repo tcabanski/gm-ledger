@@ -23,6 +23,32 @@ func modelTestEdition() editorial.Edition {
 	return editorial.Edition{Documents: documents}
 }
 
+func TestModelEditorialPreviewAllowsGatedFiveDocuments(t *testing.T) {
+	gated := modelTestEdition()
+	gated.Documents = gated.Documents[:5]
+	if !editorial.ValidPreviewEdition(&gated) || !validModelEditorialEdition(&gated) {
+		t.Fatal("gated five-document edition rejected")
+	}
+	result := modelTestResult(gated, nil)
+	projected, ok := projectModelEditorialEdition(result.RunID, result, true)
+	if !ok || len(projected.Documents) != 5 {
+		t.Fatalf("gated projection = %d documents, %v", len(projected.Documents), ok)
+	}
+	for _, doc := range projected.Documents {
+		if doc.Kind == "teaser" {
+			t.Fatal("gated projection included teaser")
+		}
+	}
+	bad := modelTestEdition()
+	bad.Documents = append(append([]editorial.PreviewDocument(nil), bad.Documents[:4]...), bad.Documents[5])
+	if editorial.ValidPreviewEdition(&bad) || validModelEditorialEdition(&bad) {
+		t.Fatal("five-document edition with teaser accepted")
+	}
+	if _, ok := projectModelEditorialEdition(result.RunID, modelTestResult(bad, nil), true); ok {
+		t.Fatal("projection accepted five-document edition with teaser")
+	}
+}
+
 func TestModelProjectionPreservesEngineFindings(t *testing.T) {
 	description := strings.Repeat("a", 600)
 	source := chronicler.Review{Verdict: "major", Findings: []chronicler.ReviewFinding{{

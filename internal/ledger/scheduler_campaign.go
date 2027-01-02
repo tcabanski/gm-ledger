@@ -393,8 +393,8 @@ func (a App) createScheduleCampaign(w http.ResponseWriter, r *http.Request) {
 	out, err := scanScheduleCampaign(tx.QueryRowContext(ctx, `
 		insert into campaign (
 			id, owner_id, name, revision, worker_id, folder_id, gm_id,
-			status, system, short_name, description, start_number, status_at
-		) values ($1, $2, $3, 1, null, null, $4, 'setup', $5, $6, $7, $8, $9)
+			status, system, short_name, description, start_number, status_at, settings
+		) values ($1, $2, $3, 1, null, null, $4, 'setup', $5, $6, $7, $8, $9, '{"generateTeaser":false}'::jsonb)
 		returning `+scheduleCampaignColumns,
 		campaignID, scheduleActorID(actor), name, gmID,
 		system, shortName, description, startNumber, now))
@@ -555,6 +555,13 @@ func (a App) patchScheduleCampaign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if a.hostedMode() && (current.Status == "active" || current.Status == "paused") &&
+		(next.GMID != current.GMID || next.StartNumber != current.StartNumber) {
+		if err := a.validateHostedReadiness(ctx, tx, current.ID, current.Status, time.Now().UTC(), false); err != nil {
+			failSchedule(w, err)
+			return
+		}
+	}
 	if err := recordScheduleAudit(ctx, tx, current.ID, actor, "campaign.updated"); err != nil {
 		failSchedule(w, err)
 		return
@@ -652,6 +659,7 @@ func (a App) setScheduleCampaignStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	now := time.Now().UTC()
 	if current.Status != "active" && nextStatus == "active" {
 		settings, err := loadScheduleSettings(ctx, tx, current.ID)
 		if err != nil {
@@ -670,9 +678,13 @@ func (a App) setScheduleCampaignStatus(w http.ResponseWriter, r *http.Request) {
 			failSchedule(w, err)
 			return
 		}
+		if a.hostedMode() {
+			if err := a.validateHostedReadiness(ctx, tx, current.ID, current.Status, now, true); err != nil {
+				failSchedule(w, err)
+				return
+			}
+		}
 	}
-
-	now := time.Now().UTC()
 	out, err := scanScheduleCampaign(tx.QueryRowContext(ctx, `
 		update campaign
 		set status = $1, status_at = $2, revision = $3
@@ -698,4 +710,254 @@ func (a App) setScheduleCampaignStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	send(w, http.StatusOK, out)
+}
+
+func (a App) hostedMode() bool {
+	return a.DiscordOAuth != nil || (a.Store != nil && a.Store.Hosted)
+}
+
+func invalidScheduleFolder() error {
+	return &apiError{status: http.StatusUnprocessableEntity, code: "invalid_folder"}
+}
+
+func (a App) resolveHostedFolderBinding(ctx context.Context, tx *sql.Tx, campaignID, label string) (string, string, error) {
+	if err := lockScheduleSettingsScope(ctx, tx); err != nil {
+		return "", "", err
+	}
+	if label == "" {
+		return "", "", nil
+	}
+	allowed := a.workerFolderIDs()
+	if len(allowed) == 0 {
+		return "", "", invalidScheduleFolder()
+	}
+	var folderID string
+	rows, err := tx.QueryContext(ctx, `
+		select f.id
+		from worker_folder f
+		join worker w on w.id = f.worker_id
+		where f.worker_id = $1 and w.environment = $2 and f.label = $3
+			and f.id = ANY($4::text[])
+		order by f.id`, campaignWorkerID, a.Store.Environment, label, allowed)
+	if err != nil {
+		return "", "", err
+	}
+	var matches []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return "", "", err
+		}
+		if a.workerFolderAllowed(id) && workerFolderMatchesDigest(a.Store.Environment, id, label) {
+			matches = append(matches, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return "", "", err
+	}
+	_ = rows.Close()
+	if len(matches) != 1 {
+		return "", "", invalidScheduleFolder()
+	}
+	folderID = matches[0]
+	var conflict bool
+	if err := tx.QueryRowContext(ctx, `
+		select exists (
+			select 1 from campaign
+			where worker_id = $1 and folder_id = $2 and id <> $3
+		)`, campaignWorkerID, folderID, campaignID).Scan(&conflict); err != nil {
+		return "", "", err
+	}
+	if conflict {
+		return "", "", scheduleConflict("folder_conflict")
+	}
+	return campaignWorkerID, folderID, nil
+}
+
+func validateHostedWorkflowSettings(settings scheduleSettings) error {
+	if settings.Mode != "full" {
+		return scheduleConflict("workflow_required")
+	}
+	if !settings.NotesDelivery {
+		return scheduleConflict("notes_delivery_required")
+	}
+	if settings.GuildID == "" {
+		return scheduleConflict("guild_required")
+	}
+	if settings.RecordingChannelID == "" {
+		return scheduleConflict("voice_route_required")
+	}
+	if settings.SchedulingChannelID == "" {
+		return scheduleConflict("text_route_required")
+	}
+	if settings.NotesChannelID == "" {
+		return scheduleConflict("notes_route_required")
+	}
+	if settings.RecordingChannelID == settings.SchedulingChannelID ||
+		settings.RecordingChannelID == settings.NotesChannelID {
+		return scheduleConflict("route_conflict")
+	}
+	return nil
+}
+
+func calendarHasPlayableSchedule(stored []CalendarSlot, desired map[string]CalendarSlot, now time.Time) bool {
+	byDate := make(map[string]CalendarSlot, len(stored))
+	for _, slot := range stored {
+		byDate[slot.Date] = slot
+		if !slot.Cancelled && !slot.Skipped && slot.Start.After(now) {
+			return true
+		}
+	}
+	for date, slot := range desired {
+		if !slot.Start.After(now) {
+			continue
+		}
+		if _, exists := byDate[date]; !exists {
+			return true
+		}
+	}
+	return false
+}
+
+func scheduleHasPlayableSchedule(ctx context.Context, tx *sql.Tx, campaignID string, now time.Time) (bool, error) {
+	slots, err := listCalendarSlots(ctx, tx, campaignID)
+	if err != nil {
+		return false, err
+	}
+	if calendarHasPlayableSchedule(slots, nil, now) {
+		return true, nil
+	}
+	rules, err := listRules(ctx, tx, campaignID)
+	if err != nil {
+		return false, err
+	}
+	if len(rules) == 0 {
+		return false, nil
+	}
+	desired, err := DesiredSlots(rules, now)
+	if err != nil {
+		return false, invalidInput()
+	}
+	return calendarHasPlayableSchedule(slots, desired, now), nil
+}
+
+func hostedCastRosterReady(active, gmSeats, players, invalidDiscordIDs int, gmAligned bool) bool {
+	return active >= 1 && gmSeats == 1 && players >= 1 && invalidDiscordIDs == 0 && gmAligned
+}
+
+func (a App) validateHostedReadiness(ctx context.Context, tx *sql.Tx, campaignID, campaignStatus string, now time.Time, requireFreshWorker bool) error {
+	settings, err := loadScheduleSettings(ctx, tx, campaignID)
+	if err != nil {
+		return err
+	}
+	if err := validateScheduleSettings(&settings); err != nil {
+		return err
+	}
+	if err := validateHostedWorkflowSettings(settings); err != nil {
+		return err
+	}
+
+	var gmID, status string
+	var workerID, folderID sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		select coalesce(gm_id, ''), worker_id, folder_id, status
+		from campaign where id = $1`, campaignID).Scan(&gmID, &workerID, &folderID, &status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &apiError{status: http.StatusNotFound, code: "not_found"}
+		}
+		return err
+	}
+	if campaignStatus == "" {
+		campaignStatus = status
+	}
+
+	if gmID == "" {
+		return scheduleConflict("gm_required")
+	}
+	var gmExists bool
+	if err := tx.QueryRowContext(ctx,
+		`select exists (select 1 from account where id = $1)`, gmID).Scan(&gmExists); err != nil {
+		return err
+	}
+	if !gmExists {
+		return scheduleConflict("gm_required")
+	}
+
+	var active, gmSeats, players, invalidDiscordIDs int
+	var gmAligned bool
+	if err := tx.QueryRowContext(ctx, `
+		select
+			count(*) filter (where retired_at is null),
+			count(*) filter (where retired_at is null and is_gm),
+			count(*) filter (where retired_at is null and not is_gm),
+			count(*) filter (where retired_at is null and coalesce(discord_id, '') !~ '^[0-9]+$'),
+			coalesce(bool_or(retired_at is null and is_gm and lower(coalesce(discord_id, '')) = lower($2)), false)
+		from cast_member
+		where campaign_id = $1`, campaignID, gmID).Scan(
+		&active, &gmSeats, &players, &invalidDiscordIDs, &gmAligned); err != nil {
+		return err
+	}
+	if !hostedCastRosterReady(active, gmSeats, players, invalidDiscordIDs, gmAligned) {
+		return scheduleConflict("cast_required")
+	}
+
+	if campaignStatus != "active" {
+		playable, err := scheduleHasPlayableSchedule(ctx, tx, campaignID, now)
+		if err != nil {
+			return err
+		}
+		if !playable {
+			return scheduleConflict("schedule_required")
+		}
+	}
+
+	if settings.DocumentFolder == "" {
+		return scheduleConflict("folder_required")
+	}
+	if !workerID.Valid || workerID.String != campaignWorkerID ||
+		!folderID.Valid || folderID.String == "" {
+		return scheduleConflict("folder_required")
+	}
+	if !a.workerFolderAllowed(folderID.String) ||
+		!workerFolderMatchesDigest(a.Store.Environment, folderID.String, settings.DocumentFolder) {
+		return scheduleConflict("folder_unavailable")
+	}
+	var exact, fresh bool
+	if err := tx.QueryRowContext(ctx, `
+		select
+			exists (
+				select 1
+				from worker_folder f
+				join worker w on w.id = f.worker_id
+				where f.worker_id = $1 and f.id = $2
+					and w.environment = $3 and f.label = $4
+			),
+			exists (
+				select 1
+				from worker_folder f
+				join worker w on w.id = f.worker_id
+				where f.worker_id = $1 and f.id = $2
+					and w.environment = $3 and f.label = $4
+					and w.last_seen > now() - interval '8 seconds'
+					and f.seen_at > now() - interval '8 seconds'
+			)`,
+		campaignWorkerID, folderID.String, a.Store.Environment, settings.DocumentFolder).Scan(&exact, &fresh); err != nil {
+		return err
+	}
+	if !exact {
+		return scheduleConflict("folder_unavailable")
+	}
+	if requireFreshWorker && !fresh {
+		return scheduleConflict("worker_offline")
+	}
+	return nil
+}
+
+func (a App) enforceHostedEditReadiness(st *scheduleTx) error {
+	if !a.hostedMode() || (st.campaign.Status != "active" && st.campaign.Status != "paused") {
+		return nil
+	}
+	return a.validateHostedReadiness(st.ctx, st.tx, st.campaign.ID, st.campaign.Status, st.now, false)
 }

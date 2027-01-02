@@ -244,6 +244,10 @@ func (a App) putScheduleRule(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, scheduleConflict("invalid_transition"))
 		return
 	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
+		failSchedule(w, err)
+		return
+	}
 
 	updated, err := scanScheduleCampaign(st.tx.QueryRowContext(st.ctx, `
 		update campaign

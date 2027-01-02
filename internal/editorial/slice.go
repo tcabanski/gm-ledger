@@ -37,6 +37,7 @@ type Input struct {
 	GMID               string              `json:"gmID"`
 	GuildID            string              `json:"guildID"`
 	RecordingChannelID string              `json:"recordingChannelID"`
+	FolderID           string              `json:"folderID,omitempty"`
 	Start              time.Time           `json:"start"`
 	DurationMinutes    int                 `json:"durationMinutes"`
 	Cast               []CastMember        `json:"cast"`
@@ -47,6 +48,8 @@ type Input struct {
 	Timezone           string              `json:"timezone,omitempty"`
 	Number             int                 `json:"number,omitempty"`
 	Recording          *RecordingSelection `json:"recording,omitempty"`
+	GenerateTeaser     *bool               `json:"generateTeaser,omitempty"`
+	FixedTeaser        string              `json:"fixedTeaser,omitempty"`
 }
 
 func (in *Input) UnmarshalJSON(data []byte) error {
@@ -218,10 +221,10 @@ func ValidPreviewEdition(edition *Edition) bool {
 	if edition.Evidence != nil && !ValidPreviewEvidence(edition.Evidence) {
 		return false
 	}
-	if len(edition.Documents) != 6 {
+	if len(edition.Documents) != 6 && len(edition.Documents) != 5 {
 		return false
 	}
-	seen := make(map[string]bool, 6)
+	seen := make(map[string]bool, len(edition.Documents))
 	for _, doc := range edition.Documents {
 		if !supportedPreviewKind(doc.Kind) || seen[doc.Kind] {
 			return false
@@ -246,7 +249,10 @@ func ValidPreviewEdition(edition *Edition) bool {
 			return false
 		}
 	}
-	return len(seen) == 6
+	if len(edition.Documents) == 6 {
+		return true
+	}
+	return !seen["teaser"]
 }
 
 func supportedPreviewKind(kind string) bool {

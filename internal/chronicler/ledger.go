@@ -64,6 +64,8 @@ type Spec struct {
 	Cast               []Seat
 	Mapping            map[string]string
 	StrictHistory      bool
+	GenerateTeaser     *bool
+	FixedTeaser        string
 	Library            []LedgerLibrarySource
 	StopRequested      <-chan struct{} `json:"-"`
 }
@@ -711,6 +713,8 @@ func adapterRunData(spec Spec) RunData {
 			ObsidianFolder:     spec.Folder,
 			GuildID:            spec.GuildID,
 			RecordingChannelID: spec.RecordingChannelID,
+			GenerateTeaser:     spec.GenerateTeaser,
+			FixedTeaser:        spec.FixedTeaser,
 		},
 		Cast:       adapterCast(spec.Cast),
 		StartsAt:   spec.Start.UTC().Format(time.RFC3339),

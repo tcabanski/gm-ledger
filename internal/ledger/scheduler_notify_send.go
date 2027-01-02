@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -460,6 +459,10 @@ func notificationDeliveryStale(ctx context.Context, tx *sql.Tx, row notification
 				normalizeNotificationValue(payload.ChannelID) != jobChannel) {
 			return "stale_payload", nil
 		}
+		if strings.HasPrefix(job.IdempotencyID, job.Kind+":") &&
+			job.IdempotencyID != upcomingNotificationID(payload) {
+			return "stale_payload", nil
+		}
 		foundSlot, start, skipped, cancelled, err := loadNotificationSlotState(ctx, tx, job.CampaignID, job.SlotID)
 		if err != nil {
 			return "", err
@@ -529,17 +532,14 @@ func notificationDeliveryStale(ctx context.Context, tx *sql.Tx, row notification
 				return "stale_route", nil
 			}
 			if strings.HasPrefix(job.IdempotencyID, notificationKindWeeklyDigest+":") {
-				expected := notificationIdempotencyID(
-					notificationKindWeeklyDigest,
-					jobGuild,
-					jobChannel,
-					routeTimezone,
-					strconv.Itoa(routeHour),
-					windowStart.Format(time.RFC3339Nano),
-					windowEnd.Format(time.RFC3339Nano),
-				)
+				expected := weeklyDigestNotificationID(notificationRoute{
+					GuildID:   jobGuild,
+					ChannelID: jobChannel,
+					Timezone:  routeTimezone,
+					Hour:      routeHour,
+				}, windowStart, windowEnd)
 				if job.IdempotencyID != expected {
-					return "stale_route", nil
+					return "stale_payload", nil
 				}
 			}
 		}
@@ -629,6 +629,10 @@ func classifyNotificationSend(receipt string, err error) (string, string, string
 			return "held", "", "invalid_receipt"
 		}
 		return "sent", receipt, ""
+	}
+	var held interface{ HeldCode() string }
+	if errors.As(err, &held) {
+		return "held", "", notificationFailureCode(held.HeldCode())
 	}
 	var failure *NotificationFailure
 	if errors.As(err, &failure) || errors.Is(err, ErrNotificationDefiniteFailure) {

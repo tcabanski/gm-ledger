@@ -22,10 +22,18 @@ func accepted(d Document) bool {
 	return d.State == "accepted" || d.State == "accepted with warnings" || d.State == "omitted" && optional(d.Kind)
 }
 func allAccepted(r Run) bool {
-	if len(r.Documents) == 0 || findDoc(&r, "full") == nil || findDoc(&r, "teaser") == nil || editionTeaserError(r) != nil {
+	if len(r.Documents) == 0 || findDoc(&r, "full") == nil {
 		return false
 	}
-	if data, err := runData(r); err == nil && !outlineReady(data) {
+	data, dataErr := runData(r)
+	if dataErr == nil && !outlineReady(data) {
+		return false
+	}
+	gated := dataErr == nil && teaserGated(data.Settings)
+	if !gated && findDoc(&r, "teaser") == nil {
+		return false
+	}
+	if editionTeaserError(r) != nil {
 		return false
 	}
 	for _, d := range r.Documents {

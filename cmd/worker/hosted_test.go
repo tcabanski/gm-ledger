@@ -150,6 +150,7 @@ func TestHostedRejectsSyntheticFeatureFlags(t *testing.T) {
 		"LEDGER_WORKER_TOKEN",
 		"LEDGER_M4_REHEARSAL",
 		"LEDGER_M4_REHEARSAL_ENV",
+		hostedTranscribeEnv,
 		"LEDGER_PROVIDER_ORIGIN",
 		"LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY",
 		"LEDGER_DISCORD_SYNTHETIC_APP_ID",
@@ -215,6 +216,72 @@ func TestHostedManagedEditorialPairStillRejectsSyntheticAndMockDrive(t *testing.
 				t.Fatalf("hosted pair accepted %s", name)
 			} else if !strings.Contains(err.Error(), name) {
 				t.Fatalf("hosted pair rejection for %s = %v", name, err)
+			}
+		})
+	}
+}
+
+func TestHostedTranscribeOptInAndMarkerValidation(t *testing.T) {
+	root := resolveTestRoot(t, t.TempDir())
+	marker := filepath.Join(root, hostedMarkerName)
+	if err := os.WriteFile(marker, []byte("hosted-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clearWorkerHostedEnv(t)
+	t.Setenv("LEDGER_RUNTIME", "hosted")
+	t.Setenv("LEDGER_ENV", "hosted-test")
+	t.Setenv("LEDGER_SANDBOX", root)
+	t.Setenv(hostedTranscribeEnv, "1")
+	if err := runHosted(context.Background(), "run"); err == nil {
+		t.Fatal("hosted accepted non-transcribe subcommand")
+	}
+	t.Setenv(hostedTranscribeEnv, "")
+	if err := runHosted(context.Background(), "transcribe", "--campaign", "Campaign", "--audio", "a", "--out", "o"); err == nil || !strings.Contains(err.Error(), hostedTranscribeEnv) {
+		t.Fatalf("hosted transcribe without opt-in = %v", err)
+	}
+	t.Setenv(hostedTranscribeEnv, "1")
+	t.Setenv("LEDGER_M4_REHEARSAL", "1")
+	if err := runHosted(context.Background(), "transcribe", "--campaign", "Campaign", "--audio", "a", "--out", "o"); err == nil || !strings.Contains(err.Error(), "LEDGER_M4_REHEARSAL") {
+		t.Fatalf("hosted transcribe accepted rehearsal flag = %v", err)
+	}
+	t.Setenv("LEDGER_M4_REHEARSAL", "")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, markerName), []byte("hosted-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runHosted(context.Background(), "transcribe", "--campaign", "Campaign", "--audio", "a", "--out", "o"); err == nil || !strings.Contains(err.Error(), "hosted marker") {
+		t.Fatalf("hosted transcribe accepted synthetic marker = %v", err)
+	}
+}
+
+func TestTranscribeRejectsHostedEnvironmentOutsideHostedOptIn(t *testing.T) {
+	root := resolveTestRoot(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(root, hostedMarkerName), []byte("hosted-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"--campaign", "Campaign", "--input", "audio.zip", "--output", "out",
+		"--guild", "100000000000000001", "--channel", "100000000000000002",
+		"--recording", "rec-1", "--digest", strings.Repeat("a", 64),
+		"--start", "2026-01-01T00:00:00Z",
+	}
+	for _, tc := range []struct {
+		name, runtime, optIn, want string
+	}{
+		{"nonhosted runtime with opt-in", "synthetic", "1", "LEDGER_RUNTIME=hosted"},
+		{"missing runtime with opt-in", "", "1", "LEDGER_RUNTIME=hosted"},
+		{"hosted runtime without opt-in", "hosted", "", hostedTranscribeEnv},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearWorkerHostedEnv(t)
+			t.Setenv("LEDGER_ENV", "hosted-test")
+			t.Setenv("LEDGER_SANDBOX", root)
+			t.Setenv("LEDGER_RUNTIME", tc.runtime)
+			t.Setenv(hostedTranscribeEnv, tc.optIn)
+			if err := runTranscribe(context.Background(), args); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runTranscribe = %v, want rejection containing %q", err, tc.want)
 			}
 		})
 	}
@@ -358,6 +425,7 @@ func clearWorkerHostedEnv(t *testing.T) {
 		"LEDGER_SANDBOX",
 		"LEDGER_ENV",
 		"LEDGER_FOLDER_LABEL",
+		"LEDGER_FOLDER_LABELS",
 		"LEDGER_ORIGIN",
 		workerTokenFileEnv,
 		"LEDGER_WORKER_TOKEN",
@@ -372,6 +440,7 @@ func clearWorkerHostedEnv(t *testing.T) {
 		"LEDGER_EDITORIAL_DRIVE_TEST_TOKEN_ORIGIN",
 		"LEDGER_M4_REHEARSAL",
 		"LEDGER_M4_REHEARSAL_ENV",
+		hostedTranscribeEnv,
 		"LEDGER_PROVIDER_ORIGIN",
 		"LEDGER_DISCORD_SYNTHETIC_PUBLIC_KEY",
 		"LEDGER_DISCORD_SYNTHETIC_APP_ID",

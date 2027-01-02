@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gm-ledger/internal/editorial"
 )
 
 func TestManagedScanDueDayClock(t *testing.T) {
@@ -118,12 +120,12 @@ func TestManagedEditorialScanScheduleIntegration(t *testing.T) {
 		mainPlayer            = "synthetic-scan-main-player"
 		futureGM              = "synthetic-scan-future-gm"
 		futurePlayer          = "synthetic-scan-future-player"
-		mainFolderID          = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		futureFolderID        = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		heldRunID             = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 		heldRunReason         = "uncertain"
 		mainPolicyDisabledMsg = "disabled policy tick"
 	)
+	mainFolderID := digest(testEnvironment + "\nSynthetic Scan Main")
+	futureFolderID := digest(testEnvironment + "\nSynthetic Scan Future")
 	cutoff := time.Date(2025, time.June, 1, 0, 0, 0, 0, time.UTC)
 	now := time.Date(2025, time.June, 15, 12, 0, 0, 0, time.UTC)
 	t.Cleanup(func() {
@@ -277,6 +279,46 @@ func TestManagedEditorialScanScheduleIntegration(t *testing.T) {
 	}
 	if heldRuns != 1 {
 		t.Fatalf("held fixture run count = %d, want 1", heldRuns)
+	}
+
+	loadInput := func(folderIDs []string) (editorial.Input, error) {
+		t.Helper()
+		tx, err := store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		return loadEditorialInput(ctx, tx, mainCampaign, slotOldest, folderIDs, environment, true)
+	}
+	input, err := loadInput(app.workerFolderIDs())
+	if err != nil {
+		t.Fatalf("load admission input: %v", err)
+	}
+	if input.Mode != "model" || input.GenerateTeaser == nil || !*input.GenerateTeaser || input.FixedTeaser != "" {
+		t.Fatalf("legacy absent generateTeaser default = %+v", input)
+	}
+	scanScheduleTestExec(t, store.DB, `
+		update campaign
+		set settings = settings || '{"generateTeaser":false,"fixedTeaser":"  Prepared teaser  "}'::jsonb
+		where id = $1`, mainCampaign)
+	input, err = loadInput(app.workerFolderIDs())
+	if err != nil || input.GenerateTeaser == nil || *input.GenerateTeaser ||
+		input.FixedTeaser != "Prepared teaser" {
+		t.Fatalf("saved teaser policy admission = %+v, %v", input, err)
+	}
+	scanScheduleTestExec(t, store.DB, `update campaign set status = 'paused' where id = $1`, mainCampaign)
+	if _, err := loadInput(app.workerFolderIDs()); testAPIErrorCode(err) != "state_unavailable" {
+		t.Fatalf("inactive campaign admission error = %v", err)
+	}
+	scanScheduleTestExec(t, store.DB, `update campaign set status = 'active' where id = $1`, mainCampaign)
+	if _, err := loadInput([]string{}); testAPIErrorCode(err) != "invalid_folder" {
+		t.Fatalf("unapproved folder admission error = %v", err)
+	}
+	scanScheduleTestExec(t, store.DB, `
+		update cast_member set retired_at = now()
+		where campaign_id = $1 and id = $2`, mainCampaign, mainPlayer)
+	if _, err := loadInput(app.workerFolderIDs()); testAPIErrorCode(err) != "state_unavailable" {
+		t.Fatalf("retired full cast admission error = %v", err)
 	}
 }
 

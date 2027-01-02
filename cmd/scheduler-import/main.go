@@ -610,6 +610,7 @@ type outSettings struct {
 	Mode                string `json:"mode"`
 	UpdateNextTitle     bool   `json:"updateNextTitle"`
 	UpdateNextTeaser    bool   `json:"updateNextTeaser"`
+	GenerateTeaser      *bool  `json:"generateTeaser,omitempty"`
 	FoundryPosting      bool   `json:"foundryPosting"`
 	PrepDelivery        bool   `json:"prepDelivery"`
 	NotesDelivery       bool   `json:"notesDelivery"`
@@ -774,7 +775,7 @@ func decodeSettings(v any, path string) (outSettings, error) {
 		return outSettings{}, err
 	}
 	if err := allowKeys(o, path,
-		"mode", "updateNextTitle", "updateNextTeaser", "foundryPosting",
+		"mode", "updateNextTitle", "updateNextTeaser", "generateTeaser", "foundryPosting",
 		"prepDelivery", "notesDelivery", "titlePrefix", "fixedTeaser",
 		"obsidianFolder", "documentFolder", "foundryWorld", "guildId",
 		"schedulingChannelId", "notesChannelId", "recordingChannelId",
@@ -794,6 +795,13 @@ func decodeSettings(v any, path string) (outSettings, error) {
 	}
 	if out.UpdateNextTeaser, err = optBool(o, path, "updateNextTeaser"); err != nil {
 		return outSettings{}, err
+	}
+	if value, present := o["generateTeaser"]; present {
+		enabled, ok := value.(bool)
+		if !ok {
+			return outSettings{}, fmt.Errorf("%s.generateTeaser: must be a boolean", path)
+		}
+		out.GenerateTeaser = &enabled
 	}
 	if out.FoundryPosting, err = optBool(o, path, "foundryPosting"); err != nil {
 		return outSettings{}, err

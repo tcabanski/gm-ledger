@@ -170,7 +170,9 @@ function normalizePreview(data) {
   const documents = previewField(edition, 'documents', 'Documents');
   if (documents !== undefined && documents !== null && !Array.isArray(documents)) invalid();
   if (Array.isArray(documents) && documents.length > 0) {
-    if (documents.length !== PREVIEW_KINDS.length) invalid();
+    if (documents.length !== PREVIEW_KINDS.length && documents.length !== PREVIEW_KINDS.length - 1) {
+      invalid();
+    }
     const seen = new Set();
     const normalized = documents.map((document) => {
       if (!document || typeof document !== 'object' || Array.isArray(document)) invalid();
@@ -197,7 +199,9 @@ function normalizePreview(data) {
         review: normalizeReview({ verdict, findings }),
       };
     });
-    if (seen.size !== PREVIEW_KINDS.length) invalid();
+    if (seen.size !== documents.length || (documents.length < PREVIEW_KINDS.length && seen.has('teaser'))) {
+      invalid();
+    }
     return {
       legacy: false,
       documents: normalized,
@@ -221,6 +225,193 @@ function normalizePreview(data) {
     ],
     evidence: null,
   };
+}
+
+const PUBLISH_DESTINATION_LABELS = {
+  discord: 'Discord notes',
+  next: 'Next session content',
+  calendar: 'Calendar',
+  foundry: 'Foundry',
+};
+const PUBLISH_REASON_LABELS = {
+  disabled: 'disabled in campaign settings',
+  not_configured: 'integration not configured',
+  waiting: 'waiting for a target session',
+  unavailable: 'target unavailable',
+  calendar_required: 'requires calendar posting',
+  manual: 'manual lock preserved',
+  unchanged: 'no changes needed',
+  none: 'nothing to change',
+};
+const PUBLISH_ACTION_LABELS = {
+  update: 'Will update',
+  unchanged: 'No change',
+  manual: 'Manual lock preserved',
+  disabled: 'Writing disabled',
+  waiting: 'Waiting',
+  none: 'No change proposed',
+};
+
+function publishDestinationLabel(name) {
+  return PUBLISH_DESTINATION_LABELS[name] || name || 'Destination';
+}
+
+function publishReasonLabel(reason) {
+  return PUBLISH_REASON_LABELS[reason] || reason || 'unavailable';
+}
+
+function publishActionLabel(action) {
+  return PUBLISH_ACTION_LABELS[action] || action || 'Unknown';
+}
+
+function normalizePublishSummary(data) {
+  const invalid = () => {
+    throw new EditorialError(502, 'invalid_publish_preview');
+  };
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.enabled !== true) invalid();
+  if (typeof data.intentHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(data.intentHash)) invalid();
+  const text = (value) => (typeof value === 'string' ? value : '');
+  const files = Array.isArray(data.files)
+    ? data.files
+        .filter((file) => file && typeof file === 'object' && !Array.isArray(file))
+        .map((file) => ({
+          kind: text(file.kind),
+          filename: text(file.filename),
+          destination: text(file.destination),
+        }))
+    : [];
+  const destinations = Array.isArray(data.destinations)
+    ? data.destinations
+        .filter(
+          (dest) =>
+            dest && typeof dest === 'object' && !Array.isArray(dest) && typeof dest.name === 'string',
+        )
+        .map((dest) => ({
+          name: dest.name,
+          enabled: dest.enabled === true,
+          reason: text(dest.reason),
+        }))
+    : [];
+  const target =
+    data.nextTarget && typeof data.nextTarget === 'object' && !Array.isArray(data.nextTarget)
+      ? data.nextTarget
+      : {};
+  return {
+    intentHash: data.intentHash,
+    notesChannelId: text(data.notesChannelId),
+    foundryWorld: text(data.foundryWorld),
+    calendarId: text(data.calendarId),
+    files,
+    destinations,
+    target: {
+      state: text(target.state),
+      slotId: text(target.slotId),
+      number: Number.isInteger(target.number) ? target.number : 0,
+      start: text(target.start),
+      timezone: text(target.timezone),
+      title: typeof target.title === 'string' ? target.title : null,
+      teaser: typeof target.teaser === 'string' ? target.teaser : null,
+      titleAction: text(target.titleAction),
+      teaserAction: text(target.teaserAction),
+    },
+  };
+}
+
+function normalizePublishResult(data) {
+  const invalid = () => {
+    throw new EditorialError(502, 'invalid_publish_result');
+  };
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !Array.isArray(data.effects)
+  ) {
+    invalid();
+  }
+  return {
+    intentHash: typeof data.intentHash === 'string' ? data.intentHash : '',
+    effects: data.effects
+      .filter(
+        (effect) =>
+          effect &&
+          typeof effect === 'object' &&
+          !Array.isArray(effect) &&
+          typeof effect.name === 'string',
+      )
+      .map((effect) => ({
+        name: effect.name,
+        status: typeof effect.status === 'string' ? effect.status : 'unknown',
+        reason: typeof effect.reason === 'string' ? effect.reason : '',
+      })),
+  };
+}
+
+function publishRouteLabel(summary, name) {
+  if (name === 'discord') {
+    return summary.notesChannelId ? `Channel ${summary.notesChannelId}` : 'Notes channel not set';
+  }
+  if (name === 'calendar') {
+    return summary.calendarId ? `Calendar ${summary.calendarId}` : 'Calendar not set';
+  }
+  if (name === 'foundry') {
+    return summary.foundryWorld ? `World ${summary.foundryWorld}` : 'Foundry world not set';
+  }
+  if (name === 'next') {
+    if (summary.target.number) return `Session #${summary.target.number}`;
+    return summary.target.state === 'waiting'
+      ? 'Waiting for next session'
+      : 'Next session target not set';
+  }
+  return '';
+}
+
+function publishErrorMessage(err, confirming) {
+  if (!(err instanceof EditorialError)) {
+    return confirming
+      ? 'Connection lost while confirming hosted publish. The outcome is uncertain. Check the destinations and audit; do not retry blindly.'
+      : 'Network error while loading the hosted publish preview. Check your connection.';
+  }
+  if (err.status === 401) return 'Your session has ended. Sign in again to continue.';
+  if (err.status === 403) return 'Only a live operator can publish hosted content.';
+  if (err.status === 404) return 'Hosted publishing is not available for this session.';
+  if (err.code === 'publish_disabled') return 'Hosted publishing is disabled for this installation.';
+  if (
+    err.code === 'stale_preview' ||
+    err.code === 'stale_revision' ||
+    err.code === 'invalid_if_match' ||
+    err.code === 'state_unavailable'
+  ) {
+    return 'This publish preview is stale because the campaign changed. Reload the latest campaign and review a fresh preview before confirming.';
+  }
+  if (err.code === 'publish_uncertain' || err.status === 502) {
+    return 'Hosted publish outcome is uncertain. Check the destinations and audit before doing anything else; do not retry blindly.';
+  }
+  if (err.code === 'publish_replay') {
+    return 'This hosted publish was already recorded. Reload the latest campaign to review the published result.';
+  }
+  if (err.status === 503) return 'The hosted publishing worker is unavailable. Try again later.';
+  if (err.status === 409) {
+    return 'That publish conflicts with the latest campaign. Reload the latest campaign and review a fresh preview.';
+  }
+  if (err.status === 422 || err.status === 400) {
+    return 'Check the campaign state, approved files, and routing before reviewing publish again.';
+  }
+  return `Hosted publish failed (${err.status}).`;
+}
+
+function publishNeedsReload(err) {
+  return (
+    err instanceof EditorialError &&
+    (err.status === 409 ||
+      err.status === 502 ||
+      err.code === 'publish_uncertain' ||
+      err.code === 'publish_replay' ||
+      err.code === 'stale_preview' ||
+      err.code === 'stale_revision' ||
+      err.code === 'invalid_if_match' ||
+      err.code === 'state_unavailable')
+  );
 }
 
 function editorialDownloadFilename(disposition, fallback) {
@@ -343,9 +534,17 @@ export function EditorialPanel({
   const [modelRoutingOpen, setModelRoutingOpen] = useState(false);
   const [intakeReset, setIntakeReset] = useState(0);
   const [actionReload, setActionReload] = useState(false);
+  const [publishPreview, setPublishPreview] = useState(null);
+  const [publishBusy, setPublishBusy] = useState(false);
+  const [publishConfirming, setPublishConfirming] = useState(false);
+  const [publishError, setPublishError] = useState('');
+  const [publishResult, setPublishResult] = useState(null);
+  const [publishReload, setPublishReload] = useState(false);
   const actionControllers = useRef(new Set());
   const previewController = useRef(null);
   const previewHeadingRef = useRef(null);
+  const publishController = useRef(null);
+  const publishHeadingRef = useRef(null);
 
   const abortActions = useCallback(() => {
     for (const controller of actionControllers.current) controller.abort();
@@ -359,6 +558,23 @@ export function EditorialPanel({
     }
   }, []);
 
+  const abortPublish = useCallback(() => {
+    if (publishController.current) {
+      publishController.current.abort();
+      publishController.current = null;
+    }
+  }, []);
+
+  const clearPublish = useCallback(() => {
+    abortPublish();
+    setPublishPreview(null);
+    setPublishBusy(false);
+    setPublishConfirming(false);
+    setPublishError('');
+    setPublishResult(null);
+    setPublishReload(false);
+  }, [abortPublish]);
+
   const beginAction = useCallback(() => {
     const controller = new AbortController();
     actionControllers.current.add(controller);
@@ -366,22 +582,28 @@ export function EditorialPanel({
   }, []);
 
   const clearDraft = useCallback(() => {
+    clearPublish();
     setPreview(null);
     setSelectedIndex(0);
     setPreviewError('');
     setDownloadError('');
-  }, []);
+  }, [clearPublish]);
 
   useEffect(() => {
     if (preview && previewHeadingRef.current) previewHeadingRef.current.focus();
   }, [preview]);
 
   useEffect(() => {
+    if (publishPreview && publishHeadingRef.current) publishHeadingRef.current.focus();
+  }, [publishPreview]);
+
+  useEffect(() => {
     return () => {
       abortActions();
       abortPreview();
+      abortPublish();
     };
-  }, [abortActions, abortPreview, base, revision]);
+  }, [abortActions, abortPreview, abortPublish, base, revision]);
 
   useEffect(() => {
     if (!base) {
@@ -409,6 +631,7 @@ export function EditorialPanel({
     setSelection(null);
     setModelRoutingOpen(false);
     setActionReload(false);
+    clearPublish();
 
     editorialRequest(base, { signal: controller.signal })
       .then((data) => {
@@ -435,7 +658,7 @@ export function EditorialPanel({
       active = false;
       controller.abort();
     };
-  }, [base, revision, reloadToken, onUnauthorized]);
+  }, [base, revision, reloadToken, onUnauthorized, clearPublish]);
 
   const activeStatus = activeEditorialStatus(status);
   const statusMode = status?.mode || '';
@@ -508,6 +731,7 @@ export function EditorialPanel({
   useEffect(() => {
     function clearPreview() {
       clearDraft();
+      clearPublish();
       abortPreview();
       setPreviewing(false);
     }
@@ -534,7 +758,7 @@ export function EditorialPanel({
       window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [abortActions, abortPreview, clearDraft]);
+  }, [abortActions, abortPreview, clearDraft, clearPublish]);
 
   async function queueRecap() {
     if (!base || queueing) return;
@@ -760,6 +984,7 @@ export function EditorialPanel({
 
   async function refreshPreview(kind) {
     if (!base) return null;
+    clearPublish();
     abortPreview();
     const controller = new AbortController();
     previewController.current = controller;
@@ -861,6 +1086,91 @@ export function EditorialPanel({
 
   function hideRecap() {
     clearDraft();
+  }
+
+  async function previewPublish() {
+    if (!base || publishBusy || publishConfirming) return;
+    abortPublish();
+    const controller = new AbortController();
+    publishController.current = controller;
+    setPublishBusy(true);
+    setPublishError('');
+    setPublishReload(false);
+    setPublishResult(null);
+    setPublishPreview(null);
+    try {
+      const data = await editorialRequest(`${base}/publish/preview`, {
+        method: 'POST',
+        csrf,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || publishController.current !== controller) return;
+      setPublishPreview(normalizePublishSummary(data));
+    } catch (err) {
+      if (
+        err?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        publishController.current !== controller
+      ) {
+        return;
+      }
+      setPublishPreview(null);
+      if (err instanceof EditorialError && err.status === 401) {
+        setPublishError('');
+        onUnauthorized();
+        return;
+      }
+      setPublishReload(publishNeedsReload(err));
+      setPublishError(publishErrorMessage(err, false));
+    } finally {
+      if (publishController.current === controller) {
+        publishController.current = null;
+        setPublishBusy(false);
+      }
+    }
+  }
+
+  async function confirmPublish() {
+    if (!base || !publishPreview || publishBusy || publishConfirming) return;
+    abortPublish();
+    const controller = new AbortController();
+    publishController.current = controller;
+    setPublishConfirming(true);
+    setPublishError('');
+    setPublishReload(false);
+    try {
+      const data = await editorialRequest(`${base}/publish/confirm`, {
+        method: 'POST',
+        csrf,
+        signal: controller.signal,
+        body: { intentHash: publishPreview.intentHash },
+      });
+      if (controller.signal.aborted || publishController.current !== controller) return;
+      const result = normalizePublishResult(data);
+      setPublishPreview(null);
+      setPublishResult(result);
+    } catch (err) {
+      if (
+        err?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        publishController.current !== controller
+      ) {
+        return;
+      }
+      setPublishPreview(null);
+      if (err instanceof EditorialError && err.status === 401) {
+        setPublishError('');
+        onUnauthorized();
+        return;
+      }
+      setPublishReload(publishNeedsReload(err) || !(err instanceof EditorialError));
+      setPublishError(publishErrorMessage(err, true));
+    } finally {
+      if (publishController.current === controller) {
+        publishController.current = null;
+        setPublishConfirming(false);
+      }
+    }
   }
 
   if (hidden) return null;
@@ -1162,6 +1472,204 @@ export function EditorialPanel({
                 <button type="button" onClick={showRecap} disabled={previewing}>
                   {previewing ? 'Loading private recap…' : 'Show private recap'}
                 </button>
+              )}
+              {managed && preview && (
+                <section className="editorial-publish" aria-labelledby="hosted-publish-heading">
+                  <h3 id="hosted-publish-heading" ref={publishHeadingRef} tabIndex={-1}>
+                    Hosted publish
+                  </h3>
+                  <p className="hint">
+                    Review approved files, player-facing text, and routes before confirming.
+                    Confirmation publishes once and is never retried automatically.
+                  </p>
+                  {publishError &&
+                    (publishReload ? (
+                      <div role="alert" className="error">
+                        <p>{publishError}</p>
+                        <button type="button" onClick={() => window.location.reload()}>
+                          Reload latest campaign
+                        </button>
+                      </div>
+                    ) : (
+                      <p role="alert" className="error">
+                        {publishError}
+                      </p>
+                    ))}
+                  {publishResult && (
+                    <div
+                      role="status"
+                      className="status"
+                      style={{ display: 'grid', gap: '0.5rem', minWidth: 0 }}
+                    >
+                      <p style={{ margin: 0 }}>Hosted publish finished. Results:</p>
+                      {publishResult.effects.length > 0 ? (
+                        <ul
+                          className="editorial-findings"
+                          aria-label="Hosted publish effects"
+                          style={{ margin: 0 }}
+                        >
+                          {publishResult.effects.map((effect, index) => (
+                            <li
+                              key={`${effect.name}-${index}`}
+                              style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                            >
+                              <strong>{publishDestinationLabel(effect.name)}</strong>:{' '}
+                              {effect.status}
+                              {effect.reason ? ` — ${publishReasonLabel(effect.reason)}` : ''}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p style={{ margin: 0 }}>No destination effects were recorded.</p>
+                      )}
+                    </div>
+                  )}
+                  {publishPreview && (
+                    <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <h4 style={{ margin: '0 0 0.35rem' }}>Approved files</h4>
+                        {publishPreview.files.length > 0 ? (
+                          <ul
+                            className="editorial-findings"
+                            aria-label="Approved publish files"
+                            style={{ margin: 0 }}
+                          >
+                            {publishPreview.files.map((file, index) => (
+                              <li
+                                key={`${file.kind}-${file.filename}-${index}`}
+                                style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                              >
+                                <strong>{file.kind || 'File'}</strong>: {file.filename || 'Unnamed file'}
+                                {file.destination
+                                  ? ` → ${publishDestinationLabel(file.destination)}`
+                                  : ''}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="hint" style={{ margin: 0 }}>
+                            No approved files listed.
+                          </p>
+                        )}
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <h4 style={{ margin: '0 0 0.35rem' }}>Target player-facing text</h4>
+                        <p className="hint" style={{ margin: 0 }}>
+                          {publishPreview.target.number
+                            ? `Session #${publishPreview.target.number}`
+                            : publishPreview.target.state === 'waiting'
+                              ? 'Waiting for a target session'
+                              : 'No target session'}
+                          {publishPreview.target.start
+                            ? ` · ${publishPreview.target.start}`
+                            : ''}
+                          {publishPreview.target.timezone
+                            ? ` (${publishPreview.target.timezone})`
+                            : ''}
+                        </p>
+                        <dl style={{ display: 'grid', gap: '0.5rem', margin: '0.5rem 0 0', minWidth: 0 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <dt>Title</dt>
+                            <dd
+                              style={{
+                                overflowWrap: 'anywhere',
+                                wordBreak: 'break-word',
+                                whiteSpace: 'pre-wrap',
+                              }}
+                            >
+                              {publishPreview.target.title
+                                ? publishPreview.target.title
+                                : 'No title set'}
+                            </dd>
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <dt>Teaser</dt>
+                            <dd
+                              style={{
+                                overflowWrap: 'anywhere',
+                                wordBreak: 'break-word',
+                                whiteSpace: 'pre-wrap',
+                              }}
+                            >
+                              {publishPreview.target.teaser
+                                ? publishPreview.target.teaser
+                                : 'No teaser set'}
+                            </dd>
+                          </div>
+                        </dl>
+                        <p className="hint" style={{ margin: '0.45rem 0 0' }}>
+                          Ledger title: <strong>{publishActionLabel(publishPreview.target.titleAction)}</strong>{' '}
+                          · Teaser: <strong>{publishActionLabel(publishPreview.target.teaserAction)}</strong>
+                        </p>
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <h4 style={{ margin: '0 0 0.35rem' }}>Routes</h4>
+                        <p className="hint" style={{ margin: 0, overflowWrap: 'anywhere' }}>
+                          Discord notes channel:{' '}
+                          <strong>{publishPreview.notesChannelId || 'not set'}</strong> · Calendar:{' '}
+                          <strong>{publishPreview.calendarId || 'not set'}</strong> · Foundry world:{' '}
+                          <strong>{publishPreview.foundryWorld || 'not set'}</strong>
+                        </p>
+                        {publishPreview.destinations.length > 0 ? (
+                          <ul
+                            className="editorial-findings"
+                            aria-label="Hosted publish routes"
+                            style={{ margin: '0.4rem 0 0' }}
+                          >
+                            {publishPreview.destinations.map((destination) => (
+                              <li
+                                key={destination.name}
+                                style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                              >
+                                <strong>{publishDestinationLabel(destination.name)}</strong> —{' '}
+                                {publishRouteLabel(publishPreview, destination.name)} —{' '}
+                                {destination.enabled
+                                  ? 'included'
+                                  : `skipped (${publishReasonLabel(destination.reason)})`}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="hint" style={{ margin: '0.35rem 0 0' }}>
+                            No publish destinations configured.
+                          </p>
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: '0.6rem',
+                          minWidth: 0,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={confirmPublish}
+                          disabled={publishConfirming || publishBusy}
+                        >
+                          {publishConfirming ? 'Publishing…' : 'Confirm hosted publish'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={previewPublish}
+                          disabled={publishBusy || publishConfirming}
+                        >
+                          {publishBusy ? 'Loading preview…' : 'Refresh preview'}
+                        </button>
+                      </div>
+                      <p className="hint" style={{ margin: 0 }}>
+                        Confirming publishes to enabled destinations now. This action is sent once
+                        and is never retried automatically.
+                      </p>
+                    </div>
+                  )}
+                  {!publishPreview && !publishReload && !publishResult && (
+                    <button type="button" onClick={previewPublish} disabled={publishBusy}>
+                      {publishBusy ? 'Loading publish preview…' : 'Preview hosted publish'}
+                    </button>
+                  )}
+                </section>
               )}
             </>
           )}

@@ -93,6 +93,27 @@ func (a App) MaterializeSchedulerNotifications(ctx context.Context, now time.Tim
 	return a.materializeSchedulerNotifications(ctx, now)
 }
 
+// RunSchedulerNotificationTick materializes due notifications and dispatches
+// pending deliveries when a sender is configured.
+func (a App) RunSchedulerNotificationTick(ctx context.Context, now time.Time) error {
+	if err := a.MaterializeSchedulerNotifications(ctx, now); err != nil {
+		return err
+	}
+	if a.Notify == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	_, err := a.dispatchNotificationBatch(ctx, now)
+	return err
+}
+
 func (a App) reconcileSchedulerCampaign(ctx context.Context, campaignID string, now time.Time) error {
 	txCtx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()

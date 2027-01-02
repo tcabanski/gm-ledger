@@ -85,7 +85,7 @@ BEGIN
      WHERE c."settings" IS NOT NULL
        AND k NOT IN (
          'mode', 'updateNextTitle', 'updateNextTeaser', 'foundryPosting',
-         'prepDelivery', 'notesDelivery', 'titlePrefix', 'fixedTeaser',
+         'prepDelivery', 'notesDelivery', 'titlePrefix', 'generateTeaser', 'fixedTeaser',
          'obsidianFolder', 'documentFolder', 'foundryWorld', 'guildId',
          'schedulingChannelId', 'notesChannelId', 'recordingChannelId'
        )

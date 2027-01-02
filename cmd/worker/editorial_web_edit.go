@@ -378,6 +378,11 @@ func (w *worker) processEditorialWebEdit(ctx context.Context, setup *managedEdit
 		}
 		return
 	}
+	if binding, ok := setup.bindings[claim.Input.CampaignID]; !ok || !w.managedFolderMatches(binding, claim.Input) {
+		w.logger.Printf("editorial edit rejected")
+		_ = w.postEditorialWebEditOutcome(ctx, claim.ID, "rejected")
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}

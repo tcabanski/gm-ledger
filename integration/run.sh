@@ -195,7 +195,7 @@ sha256_hex() {
 }
 
 init_socket_pg() {
-    local root=$1 log_prefix=$2
+    local root=$1 log_prefix=$2 target_db=${3:-$db_name}
     local data="$root/pgdata" sock="$root/pgsock"
     mkdir -p "$root" "$sock"
     chmod 0700 "$root" "$sock"
@@ -221,15 +221,15 @@ EOF
         fatal "PostgreSQL failed to start"
     fi
     [ -S "$sock/.s.PGSQL.5432" ] || fatal "PostgreSQL socket was not created at $sock/.s.PGSQL.5432"
-    run_logged "${log_prefix}createdb" createdb --no-password -h "$sock" -p 5432 -U "$db_user" "$db_name"
+    run_logged "${log_prefix}createdb" createdb --no-password -h "$sock" -p 5432 -U "$db_user" "$target_db"
     local identity expected_identity
-    if ! identity=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$sock" -p 5432 -U "$db_user" -d "$db_name" \
+    if ! identity=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -h "$sock" -p 5432 -U "$db_user" -d "$target_db" \
         -c "select current_database() || '|' || current_user || '|' || coalesce(inet_server_addr()::text, 'unix')" \
         2>"$scratch/logs/${log_prefix}identity.log"); then
         cat "$scratch/logs/${log_prefix}identity.log" >&2 || true
         fatal "could not verify PostgreSQL identity"
     fi
-    expected_identity="$db_name|$db_user|unix"
+    expected_identity="$target_db|$db_user|unix"
     [ "$identity" = "$expected_identity" ] ||
         fatal "PostgreSQL identity mismatch: got '$identity', expected '$expected_identity'"
     echo "ok: PostgreSQL identity $identity (socket-only)"
@@ -246,6 +246,34 @@ run_db_check() {
         unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST LEDGER_IMPORT_BACKUP_TEST
         export LEDGER_SANDBOX="$sandbox" LEDGER_ENV="$environment" LEDGER_DB_USER="$db_user"
         export "$opt_in=1"
+        go test "$package" -run "^${test_name}$" -count=1 -v
+    ) >"$log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$log" >&2 || true
+        fatal "$test_name failed (exit $rc)"
+    fi
+    if grep -Eq -- "^--- SKIP: ${test_name}([[:space:]]|$)" "$log"; then
+        cat "$log" >&2 || true
+        fatal "$test_name was skipped"
+    fi
+    if ! grep -Eq -- "^--- PASS: ${test_name}([[:space:]]|$)" "$log"; then
+        cat "$log" >&2 || true
+        fatal "$test_name did not run and pass"
+    fi
+    echo "ok: $test_name"
+}
+
+run_hosted_check() {
+    local dir=$1 environment=$2 test_name=$3 package=${4:-./internal/ledger}
+    local sandbox="$scratch/$dir"
+    init_socket_pg "$sandbox" "$dir-" gm_ledger
+    printf '%s\n' "$environment" >"$sandbox/.gm-ledger-hosted"
+    chmod 0600 "$sandbox/.gm-ledger-hosted"
+    local log="$scratch/logs/${dir}-test.log" rc=0
+    (
+        unset LEDGER_NOTIFY_TEST LEDGER_EDITORIAL_SCAN_TEST LEDGER_M4_NEXT_TEST LEDGER_M4_REHEARSAL_TEST LEDGER_IMPORT_REHEARSAL_TEST LEDGER_IMPORT_BACKUP_TEST LEDGER_HOSTED_TEST
+        export LEDGER_SANDBOX="$sandbox" LEDGER_ENV="$environment" LEDGER_DB_USER="$db_user"
+        export LEDGER_HOSTED_TEST=1
         go test "$package" -run "^${test_name}$" -count=1 -v
     ) >"$log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -362,6 +390,8 @@ if [ "$mode" = db-check ]; then
     run_db_check r synthetic-m4-rehearsal-test LEDGER_M4_REHEARSAL_TEST TestM4ReleaseOperatorRehearsalIntegration ./cmd/server
     run_db_check i synthetic-importer LEDGER_IMPORT_REHEARSAL_TEST TestApplyRehearsalIntegration ./cmd/scheduler-import
     run_db_check f synthetic-m5-calendar-test LEDGER_IMPORT_BACKUP_TEST TestApplyBackupFutureCalendarIntegration ./cmd/scheduler-import
+    run_hosted_check h hosted-store-test TestHostedStoreIntegration
+    run_hosted_check hr hosted-readiness-test TestHostedSchedulerReadinessIntegration
 
     m4_sock="$scratch/m/pgsock"
     dump="$scratch/m4-next.dump"

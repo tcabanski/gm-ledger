@@ -558,6 +558,10 @@ func (a App) createScheduleSlot(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, err)
 		return
 	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
+		failSchedule(w, err)
+		return
+	}
 	if err := recordScheduleAudit(st.ctx, st.tx, st.campaign.ID, actor, "slot.created"); err != nil {
 		failSchedule(w, err)
 		return
@@ -718,6 +722,10 @@ func (a App) patchScheduleSlot(w http.ResponseWriter, r *http.Request) {
 		failSchedule(w, err)
 		return
 	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
+		failSchedule(w, err)
+		return
+	}
 	if err := recordScheduleAudit(st.ctx, st.tx, st.campaign.ID, actor, "slot.updated"); err != nil {
 		failSchedule(w, err)
 		return
@@ -797,6 +805,10 @@ func (a App) skipScheduleSlot(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := bumpScheduleCampaignRevision(st)
 	if err != nil {
+		failSchedule(w, err)
+		return
+	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
 		failSchedule(w, err)
 		return
 	}
@@ -1055,6 +1067,10 @@ func (a App) restoreScheduleSlot(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := bumpScheduleCampaignRevision(st)
 	if err != nil {
+		failSchedule(w, err)
+		return
+	}
+	if err := a.enforceHostedEditReadiness(st); err != nil {
 		failSchedule(w, err)
 		return
 	}

@@ -681,6 +681,19 @@ async function main() {
   const outsiderCtx = await browser.newContext();
   try {
     const outsidePage = await oauthLogin(outsiderCtx, 'outsider');
+    for (const [route, heading] of [
+      ['/', 'Campaigns'],
+      ['/schedule', 'Schedule campaigns'],
+      ['/schedule/outsider-visible', 'Schedule'],
+    ]) {
+      await outsidePage.goto(`${cfg.origin}${route}`, { waitUntil: 'domcontentloaded' });
+      await outsidePage.getByRole('heading', { name: heading, exact: true }).waitFor({ timeout: 10000 });
+      assert(
+        (await outsidePage.getByText('Access denied. This account does not have operator access.').count()) === 0,
+        `outsider denied legitimate Schedule UI route ${route}`,
+      );
+    }
+    await outsidePage.goto(`${cfg.origin}/campaigns/local`, { waitUntil: 'domcontentloaded' });
     await outsidePage
       .getByText('Access denied. This account does not have operator access.')
       .waitFor({ timeout: 10000 });
@@ -739,8 +752,8 @@ async function main() {
   assert(foldersOnline.folders.length === 1, 'unexpected discovered folder count');
   pass(`worker online discovery (${cfg.label})`);
 
-  // Operator creates one campaign through the browser.
-  await opPage.locator('nav').getByRole('link', { name: 'New campaign' }).click();
+  // Operator creates one synthetic campaign through the browser test-only harness.
+  await opPage.goto(`${cfg.origin}/campaigns/new`, { waitUntil: 'domcontentloaded' });
   await opPage.getByRole('heading', { name: 'Configure new campaign' }).waitFor();
   await waitUntil(
     async () =>
@@ -1299,7 +1312,7 @@ async function main() {
   await roleSelect.waitFor({ state: 'visible', timeout: 10000 });
   await reopened
     .locator('nav[aria-label="Primary"]')
-    .getByRole('link', { name: 'New campaign' })
+    .getByRole('link', { name: 'Schedule' })
     .focus();
   await reopened.keyboard.press('Tab');
   const readFocusProof = () =>
@@ -1362,8 +1375,8 @@ async function main() {
   }
   pass('keyboard Tab focused Act as GM selector and campaign Name with visible outlines');
 
-  await reopened.locator('nav').getByRole('link', { name: 'Campaigns' }).click();
-  await reopened.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+  await reopened.goto(`${cfg.origin}/campaigns/local`, { waitUntil: 'domcontentloaded' });
+  await reopened.waitForURL(`${cfg.origin}/campaigns/local`, { timeout: 10000 });
   await reopened.getByRole('heading', { name: 'Campaigns' }).waitFor();
   const listLink = reopened.getByRole('link', { name: 'Saved from Tab B' });
   await listLink.waitFor();
@@ -1371,7 +1384,7 @@ async function main() {
   await reopened.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });
   await reopened.getByRole('heading', { name: 'Campaign summary' }).waitFor();
   await reopened.goBack();
-  await reopened.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+  await reopened.waitForURL(`${cfg.origin}/campaigns/local`, { timeout: 10000 });
   await reopened.getByRole('link', { name: 'Saved from Tab B' }).waitFor();
   assert(!reopened.url().includes(`/campaigns/${campaignId}`), 'Back did not return to list');
   pass('reload and Back navigation kept session and verified view');
@@ -2158,7 +2171,7 @@ async function main() {
 
     // Browser Back from a visible preview, then Forward, must require an explicit reopen.
     await reopened.goBack();
-    await reopened.waitForURL(`${cfg.origin}/`, { timeout: 10000 });
+    await reopened.waitForURL(`${cfg.origin}/campaigns/local`, { timeout: 10000 });
     await reopened.getByRole('heading', { name: 'Campaigns' }).waitFor({ timeout: 10000 });
     await reopened.goForward();
     await reopened.waitForURL(`${cfg.origin}/campaigns/${campaignId}`, { timeout: 10000 });

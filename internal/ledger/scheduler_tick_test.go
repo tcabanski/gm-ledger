@@ -25,3 +25,9 @@ func TestRunSchedulerTickRequiresStore(t *testing.T) {
 		t.Fatal("tick without store must fail")
 	}
 }
+
+func TestRunSchedulerNotificationTickRequiresStore(t *testing.T) {
+	if err := (App{}).RunSchedulerNotificationTick(nil, time.Time{}); err == nil {
+		t.Fatal("notification tick without store must fail")
+	}
+}

@@ -486,3 +486,53 @@ func TestPreviewEvidenceValidationAndCompatibility(t *testing.T) {
 		t.Fatal("unknown evidence field accepted")
 	}
 }
+
+func TestTeaserGateCompatibilityAndPreviewKinds(t *testing.T) {
+	var legacy Input
+	if err := json.Unmarshal([]byte(`{"gmID":"1","guildID":"2","recordingChannelID":"3","start":"2026-01-02T19:00:00Z","durationMinutes":30}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.GenerateTeaser != nil || legacy.FixedTeaser != "" {
+		t.Fatalf("legacy input policy changed: %+v", legacy)
+	}
+	enabled, disabled := true, false
+	for _, tc := range []struct {
+		name  string
+		raw   string
+		want  *bool
+		fixed string
+	}{
+		{"legacy missing", `{}`, nil, ""},
+		{"enabled", `{"generateTeaser":true}`, &enabled, ""},
+		{"disabled", `{"generateTeaser":false}`, &disabled, ""},
+		{"fixed", `{"generateTeaser":true,"fixedTeaser":"Prepared"}`, &enabled, "Prepared"},
+	} {
+		var in Input
+		if err := json.Unmarshal([]byte(tc.raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		hasWant, hasGot := tc.want != nil, in.GenerateTeaser != nil
+		if hasWant != hasGot || hasGot && *in.GenerateTeaser != *tc.want || in.FixedTeaser != tc.fixed {
+			t.Fatalf("%s: input policy = %+v", tc.name, in)
+		}
+	}
+	documents := []string{"full", "dramatic", "snarky", "limerick", "campaign so far", "teaser"}
+	build := func(kinds []string) Edition {
+		edition := Edition{}
+		for _, kind := range kinds {
+			edition.Documents = append(edition.Documents, PreviewDocument{
+				Kind: kind, Draft: "Draft", State: "accepted", Revision: 1,
+				Review: Review{Verdict: "clean", Findings: []ReviewFinding{}},
+			})
+		}
+		return edition
+	}
+	gated := build(documents[:5])
+	if !ValidPreviewEdition(&gated) {
+		t.Fatal("gated five-document preview rejected")
+	}
+	withTeaser := build(append(append([]string(nil), documents[:4]...), "teaser"))
+	if ValidPreviewEdition(&withTeaser) {
+		t.Fatal("five-document preview with teaser accepted")
+	}
+}

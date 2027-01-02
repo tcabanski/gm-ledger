@@ -332,6 +332,11 @@ func preserveFrozenCueMarks(data RunData, cues []SourceCue) []SourceCue {
 	}
 	return cues
 }
+func teaserGated(settings CampaignSettings) bool {
+	return strings.TrimSpace(settings.FixedTeaser) != "" ||
+		settings.GenerateTeaser != nil && !*settings.GenerateTeaser
+}
+
 func (a *App) usage(r Run, u UsageReceipt) {
 	if escapedSecret(u.Model, a.clientSecret) || escapedSecret(u.Endpoint, a.clientSecret) {
 		u.Model, u.Endpoint = "", ""
@@ -407,11 +412,15 @@ func (a *App) generate(r *Run) error {
 			}
 		}
 	}
+	teaser := !teaserGated(data.Settings)
 	kinds := []string{"full", "snarky", "limerick"}
 	if data.Dramatic {
 		kinds = append(kinds, "dramatic")
 	}
-	kinds = append(kinds, "campaign so far", "teaser")
+	kinds = append(kinds, "campaign so far")
+	if teaser {
+		kinds = append(kinds, "teaser")
+	}
 	if data.Outline != nil && data.Outline.Accepted != nil {
 		proceed, err := a.generateSerialKind(r, "full", m, cues, evidence, data)
 		if err != nil {
@@ -427,7 +436,11 @@ func (a *App) generate(r *Run) error {
 		if !proceed {
 			return nil
 		}
-		for _, kind := range []string{"campaign so far", "teaser"} {
+		serial := []string{"campaign so far"}
+		if teaser {
+			serial = append(serial, "teaser")
+		}
+		for _, kind := range serial {
 			proceed, err = a.generateSerialKind(r, kind, m, cues, evidence, data)
 			if err != nil {
 				return err

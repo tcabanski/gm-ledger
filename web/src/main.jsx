@@ -20,12 +20,22 @@ const STATUS_LABELS = {
 };
 
 class ApiError extends Error {
-  constructor(status, code) {
+  constructor(status, code, hosted) {
     super(code || `HTTP ${status}`);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.hosted = typeof hosted === 'boolean' ? hosted : undefined;
   }
+}
+
+function signInLabel(hosted) {
+  if (hosted === true) return 'Sign in with Discord';
+  const loopback =
+    typeof window !== 'undefined' &&
+    ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(window.location.hostname);
+  if (hosted === false && loopback) return 'Sign in with test provider';
+  return 'Sign in';
 }
 
 function errorMessage(err) {
@@ -76,7 +86,11 @@ async function api(path, { method = 'GET', body, csrf, revision, signal } = {}) 
     }
   }
   if (!response.ok) {
-    throw new ApiError(response.status, data && typeof data.error === 'string' ? data.error : '');
+    throw new ApiError(
+      response.status,
+      data && typeof data.error === 'string' ? data.error : '',
+      data && typeof data.hosted === 'boolean' ? data.hosted : undefined,
+    );
   }
   return data;
 }
@@ -954,7 +968,6 @@ function CampaignList({ onUnauthorized }) {
     <section aria-labelledby="campaigns-heading">
       <div className="section-head">
         <h2 id="campaigns-heading">Campaigns</h2>
-        <Link to="/campaigns/new">New campaign</Link>
       </div>
 
       {state.loading && <p role="status">Loading campaigns…</p>}
@@ -1030,6 +1043,18 @@ function CampaignRoute({ pathname, me, csrf, onUnauthorized }) {
 }
 
 function ScheduleRoute({ pathname, me, csrf, onUnauthorized }) {
+  if (pathname === '/' || pathname === '') {
+    return (
+      <SchedulePage
+        campaignId={null}
+        heading="Campaigns"
+        Link={Link}
+        onUnauthorized={onUnauthorized}
+        me={me}
+        csrf={csrf}
+      />
+    );
+  }
   if (pathname === '/schedule/new' || pathname === '/schedule/new/') {
     return (
       <NewScheduleCampaign
@@ -1218,26 +1243,51 @@ function RoleSwitcher({ me, onRoleUpdated, onUnauthorized }) {
 
 function App() {
   const pathname = usePathname();
-  const [auth, setAuth] = useState({ state: 'loading', me: null, message: '' });
+  const [auth, setAuth] = useState({
+    state: 'loading',
+    me: null,
+    message: '',
+    hosted: undefined,
+  });
 
   useEffect(() => {
     let active = true;
     api('/api/me')
       .then((me) => {
         if (!active) return;
-        setAuth({ state: 'ready', me, message: '' });
+        setAuth({
+          state: 'ready',
+          me,
+          message: '',
+          hosted: typeof me.hosted === 'boolean' ? me.hosted : undefined,
+        });
       })
       .catch((err) => {
         if (!active) return;
         if (err instanceof ApiError && err.status === 401) {
-          setAuth({ state: 'signedOut', me: null, message: '' });
+          setAuth({
+            state: 'signedOut',
+            me: null,
+            message: '',
+            hosted: err.hosted,
+          });
           return;
         }
         if (err instanceof ApiError && err.status === 403) {
-          setAuth({ state: 'forbidden', me: null, message: errorMessage(err) });
+          setAuth({
+            state: 'forbidden',
+            me: null,
+            message: errorMessage(err),
+            hosted: err.hosted,
+          });
           return;
         }
-        setAuth({ state: 'error', me: null, message: errorMessage(err) });
+        setAuth({
+          state: 'error',
+          me: null,
+          message: errorMessage(err),
+          hosted: err instanceof ApiError ? err.hosted : undefined,
+        });
       });
     return () => {
       active = false;
@@ -1245,17 +1295,37 @@ function App() {
   }, []);
 
   const onUnauthorized = useCallback(() => {
-    setAuth({
+    setAuth((previous) => ({
       state: 'signedOut',
       me: null,
       message: 'Your session has ended. Sign in again to continue.',
-    });
+      hosted: previous.hosted ?? previous.me?.hosted,
+    }));
   }, []);
 
   const onRoleUpdated = useCallback((nextMe) => {
-    setAuth({ state: 'ready', me: nextMe, message: '' });
+    setAuth((previous) => ({
+      state: 'ready',
+      me: {
+        ...nextMe,
+        hosted:
+          typeof nextMe?.hosted === 'boolean'
+            ? nextMe.hosted
+            : previous.hosted ?? previous.me?.hosted,
+      },
+      message: '',
+      hosted:
+        typeof nextMe?.hosted === 'boolean'
+          ? nextMe.hosted
+          : previous.hosted ?? previous.me?.hosted,
+    }));
     const path = window.location.pathname;
-    if (!nextMe?.account?.operator && path !== '/schedule' && !/^\/schedule\/[^/]+$/.test(path)) {
+    if (
+      !nextMe?.account?.operator &&
+      path !== '/' &&
+      path !== '/schedule' &&
+      !/^\/schedule\/[^/]+$/.test(path)
+    ) {
       navigate('/schedule');
     }
   }, []);
@@ -1269,6 +1339,8 @@ function App() {
     );
   }
 
+  const signIn = signInLabel(auth.hosted);
+
   if (auth.state === 'signedOut') {
     return (
       <main>
@@ -1279,7 +1351,7 @@ function App() {
           </p>
         )}
         <p>Sign in to manage campaigns.</p>
-        <a href="/auth/login">Sign in with test provider</a>
+        <a href="/auth/login">{signIn}</a>
       </main>
     );
   }
@@ -1291,7 +1363,7 @@ function App() {
         <p role="alert" className="error">
           {auth.message || 'Access denied.'}
         </p>
-        <a href="/auth/login">Sign in with test provider</a>
+        <a href="/auth/login">{signIn}</a>
       </main>
     );
   }
@@ -1318,13 +1390,21 @@ function App() {
           Player seats record their own attendance through signed Discord commands. Browser
           schedule and control panels are not available.
         </p>
-        <a href="/auth/login">Sign in with test provider</a>
+        <a href="/auth/login">{signIn}</a>
       </main>
     );
   }
 
   const isOperator = isScheduleAdminUser(auth.me);
-  const isScheduleRoute = pathname === '/schedule' || /^\/schedule\/[^/]+$/.test(pathname);
+  const isHosted = auth.hosted === true || auth.me?.hosted === true;
+  const isScheduleRoute =
+    pathname === '/' ||
+    pathname === '/schedule' ||
+    /^\/schedule\/[^/]+$/.test(pathname);
+  const isLegacyCampaignRoute =
+    pathname === '/campaigns/new' ||
+    pathname === '/campaigns/local' ||
+    /^\/campaigns\/[^/]+$/.test(pathname);
   if (!isOperator && !isScheduleRoute) {
     return (
       <main>
@@ -1332,7 +1412,7 @@ function App() {
         <p role="alert" className="error">
           Access denied. This account does not have operator access.
         </p>
-        <a href="/auth/login">Sign in with test provider</a>
+        <a href="/auth/login">{signIn}</a>
       </main>
     );
   }
@@ -1342,18 +1422,8 @@ function App() {
       <header className="app-header">
         <h1>GM Ledger</h1>
         <nav aria-label="Primary">
-          {isOperator && (
-            <>
-              <Link to="/">Campaigns</Link>{' '}
-            </>
-          )}
+          {isOperator && <Link to="/">Campaigns</Link>}{' '}
           <Link to="/schedule">Schedule</Link>
-          {isOperator && (
-            <>
-              {' '}
-              <Link to="/campaigns/new">New campaign</Link>
-            </>
-          )}
         </nav>
         <p className="who">Signed in as {auth.me.account.name}</p>
         <RoleSwitcher
@@ -1363,15 +1433,6 @@ function App() {
         />
       </header>
       <main>
-        {pathname === '/' && <CampaignList onUnauthorized={onUnauthorized} />}
-        {pathname === '/campaigns/new' && (
-          <CampaignEditor
-            mode="new"
-            me={auth.me}
-            csrf={auth.me.csrf}
-            onUnauthorized={onUnauthorized}
-          />
-        )}
         {isScheduleRoute && (
           <ScheduleRoute
             key={`${auth.me.mode}:${auth.me.effectiveAccountId}`}
@@ -1381,7 +1442,38 @@ function App() {
             onUnauthorized={onUnauthorized}
           />
         )}
-        {pathname !== '/' && pathname !== '/campaigns/new' && !isScheduleRoute && (
+        {!isScheduleRoute && isLegacyCampaignRoute && isHosted && (
+          <section>
+            <h2>Page not found</h2>
+            <p>
+              <Link to="/">Back to campaigns</Link>
+            </p>
+          </section>
+        )}
+        {!isScheduleRoute && !isHosted && pathname === '/campaigns/local' && (
+          <CampaignList onUnauthorized={onUnauthorized} />
+        )}
+        {!isScheduleRoute && !isHosted && pathname === '/campaigns/new' && (
+          <CampaignEditor
+            mode="new"
+            me={auth.me}
+            csrf={auth.me.csrf}
+            onUnauthorized={onUnauthorized}
+          />
+        )}
+        {!isScheduleRoute &&
+          !isHosted &&
+          pathname !== '/campaigns/new' &&
+          pathname !== '/campaigns/local' &&
+          /^\/campaigns\/[^/]+$/.test(pathname) && (
+            <CampaignRoute
+              pathname={pathname}
+              me={auth.me}
+              csrf={auth.me.csrf}
+              onUnauthorized={onUnauthorized}
+            />
+          )}
+        {!isScheduleRoute && !isLegacyCampaignRoute && (
           <CampaignRoute
             pathname={pathname}
             me={auth.me}

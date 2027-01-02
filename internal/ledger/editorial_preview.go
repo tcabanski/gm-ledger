@@ -131,7 +131,7 @@ func editorialPreviewAccess(actor sessionInfo, _ scheduleCampaign) bool {
 	return editorialOperator(actor)
 }
 
-func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID string, actor sessionInfo, environment, folderID, expectedRunID string) (string, string, error) {
+func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID string, actor sessionInfo, environment string, folderIDs []string, expectedRunID string) (string, string, error) {
 	campaign, err := loadScheduleCampaign(ctx, tx, campaignID, false)
 	if err != nil {
 		return "", "", err
@@ -139,36 +139,46 @@ func loadEditorialPreviewRun(ctx context.Context, tx *sql.Tx, campaignID, slotID
 	if !editorialPreviewAccess(actor, campaign) {
 		return "", "", scheduleForbidden()
 	}
-	if folderID == "" {
+	if len(folderIDs) == 0 {
 		return "", "", previewUnavailable()
 	}
 
-	var runID, status, mode string
+	var runID, status, mode, folderID, folderLabel string
 	var revisionMatch, designated, workerReady bool
 	err = tx.QueryRowContext(ctx, `
 		select r.id, r.status,
 			case when r.input->>'mode' = 'model' then 'model' else '' end,
 			r.revision = c.revision,
-			r.worker_id = $3 and coalesce(c.worker_id, '') = $3 and coalesce(c.folder_id, '') = $5,
+			r.worker_id = $3 and coalesce(c.worker_id, '') = $3 and coalesce(c.folder_id, '') = ANY($5::text[]),
 			exists (
 				select 1
 				from worker w
-				join worker_folder f on f.worker_id = w.id and f.id = $5
+				join worker_folder f on f.worker_id = w.id and f.id = c.folder_id
 				where w.id = $3
 					and w.environment = $4
 					and w.last_seen > now() - interval '8 seconds'
-			)
+			),
+			coalesce(c.folder_id, ''),
+			coalesce((
+				select f.label
+				from worker_folder f
+				where f.worker_id = $3 and f.id = c.folder_id
+			), '')
 		from editorial_run r
 		join campaign c on c.id = r.campaign_id
 		join slot s on s.campaign_id = r.campaign_id and s.id = r.slot_id
 		where r.campaign_id = $1 and r.slot_id = $2`,
-		campaignID, slotID, campaignWorkerID, environment, folderID,
-	).Scan(&runID, &status, &mode, &revisionMatch, &designated, &workerReady)
+		campaignID, slotID, campaignWorkerID, environment, folderIDs,
+	).Scan(&runID, &status, &mode, &revisionMatch, &designated, &workerReady, &folderID, &folderLabel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", editorialUnavailable()
 	}
 	if err != nil {
 		return "", "", err
+	}
+	if !workerFolderIn(folderIDs, folderID) ||
+		!workerFolderMatchesDigest(environment, folderID, folderLabel) {
+		return "", "", previewUnavailable()
 	}
 	if expectedRunID != "" && runID != expectedRunID {
 		return "", "", editorialUnavailable()
@@ -193,7 +203,7 @@ func (a App) checkEditorialPreview(r *http.Request, campaignID, slotID string, a
 		return "", "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	runID, mode, err := loadEditorialPreviewRun(ctx, tx, campaignID, slotID, actor, a.Store.Environment, a.WorkerFolderID, expectedRunID)
+	runID, mode, err := loadEditorialPreviewRun(ctx, tx, campaignID, slotID, actor, a.Store.Environment, a.workerFolderIDs(), expectedRunID)
 	if err != nil {
 		return "", "", err
 	}

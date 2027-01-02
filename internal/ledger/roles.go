@@ -57,6 +57,17 @@ func meView(s sessionInfo) map[string]any {
 	}
 }
 
+// addMeView adds session information and operator-only hosted availability
+// flags. The flags expose no credentials or endpoints.
+func (a App) addMeView(view map[string]any, s sessionInfo) {
+	view["hosted"] = a.hostedMode()
+	view["managedEditorial"] = a.ManagedEditorial
+	if s.mode == "normal" && s.operator && s.liveGrant {
+		view["hostedNotifications"] = a.hostedMode() && a.Notify != nil
+		view["hostedPublishing"] = a.hostedMode() && a.HostedPublish != nil
+	}
+}
+
 func (a App) listActAs(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.liveRole(w, r, false)
 	if !ok {
@@ -198,7 +209,7 @@ func (a App) actAs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	setRotatedSessionCookie(w, token, expires, a.DiscordOAuth != nil)
-	send(w, http.StatusOK, meView(sessionInfo{
+	view := meView(sessionInfo{
 		real:      realID,
 		realName:  realName,
 		effective: in.AccountID,
@@ -207,7 +218,9 @@ func (a App) actAs(w http.ResponseWriter, r *http.Request) {
 		csrf:      csrf,
 		liveGrant: true,
 		expires:   expires,
-	}))
+	})
+	a.addMeView(view, sessionInfo{mode: "acting", liveGrant: true})
+	send(w, http.StatusOK, view)
 }
 
 func (a App) stopActing(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +312,7 @@ func (a App) stopActing(w http.ResponseWriter, r *http.Request) {
 	}
 
 	setRotatedSessionCookie(w, token, expires, a.DiscordOAuth != nil)
-	send(w, http.StatusOK, meView(sessionInfo{
+	stopped := sessionInfo{
 		real:      realID,
 		realName:  realName,
 		effective: realID,
@@ -309,7 +322,10 @@ func (a App) stopActing(w http.ResponseWriter, r *http.Request) {
 		operator:  true,
 		liveGrant: true,
 		expires:   expires,
-	}))
+	}
+	view := meView(stopped)
+	a.addMeView(view, stopped)
+	send(w, http.StatusOK, view)
 }
 
 func setRotatedSessionCookie(w http.ResponseWriter, token string, expires time.Time, secure ...bool) {

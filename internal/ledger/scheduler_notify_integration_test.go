@@ -447,6 +447,79 @@ func TestSchedulerNotifyIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("PlannerEndToEnd", func(t *testing.T) {
+		const (
+			campaignID = "synthetic-planner-campaign"
+			slotID     = "synthetic-planner-slot"
+			gmID       = "synthetic-planner-gm"
+			channelID  = "888888888888888888"
+		)
+		insertNotifyCampaign(t, store.DB, campaignID, gmID, guildID, channelID)
+		now := time.Now().UTC().Truncate(time.Second)
+		start := now.Add(50 * time.Minute)
+		insertNotifySlot(t, store.DB, campaignID, slotID, 3, start)
+
+		tx, err := store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		persisted, err := persistNotificationPlan(ctx, tx, now)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if persisted.Upcoming < 1 {
+			t.Fatalf("planner persisted = %+v", persisted)
+		}
+
+		var calls []NotificationOutbound
+		app := App{Store: store, Notify: func(_ context.Context, out NotificationOutbound) (string, error) {
+			captured := out
+			captured.Payload = append(json.RawMessage(nil), out.Payload...)
+			calls = append(calls, captured)
+			return "msg-" + out.IdempotencyID, nil
+		}}
+		result, err := app.dispatchNotificationBatch(ctx, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Sent < 1 {
+			t.Fatalf("planner dispatch = %+v", result)
+		}
+		found := false
+		for _, out := range calls {
+			if out.CampaignID != campaignID || out.ChannelID != channelID {
+				continue
+			}
+			found = true
+			if out.Method != http.MethodPost || out.Kind != notificationKindUpcoming1h ||
+				out.RouteScope != notificationRouteCampaign || out.GuildID != guildID ||
+				out.ChannelID != channelID || out.GMID != gmID || out.SlotID != slotID ||
+				out.DestinationKind != "channel" || out.DestinationID != channelID {
+				t.Fatalf("planner outbound = %+v", out)
+			}
+			var payload upcomingNotification
+			if err := json.Unmarshal(out.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			expectedID := upcomingNotificationID(payload)
+			if out.IdempotencyID != expectedID || payload.IdempotencyID != expectedID ||
+				payload.Kind != notificationKindUpcoming1h || payload.RouteScope != notificationRouteCampaign ||
+				payload.CampaignID != campaignID || payload.CampaignName != "Synthetic "+campaignID ||
+				payload.SlotID != slotID || payload.GuildID != guildID || payload.ChannelID != channelID ||
+				payload.GMID != gmID || payload.Number == nil || *payload.Number != 3 ||
+				!payload.Start.Equal(start) || payload.Date != start.UTC().Format("2006-01-02") {
+				t.Fatalf("planner payload = %+v (outbound id %q, expected %q)", payload, out.IdempotencyID, expectedID)
+			}
+		}
+		if !found {
+			t.Fatalf("planner did not dispatch campaign %s: %+v", campaignID, calls)
+		}
+	})
+
 	t.Run("PublicReasonMasking", func(t *testing.T) {
 		const (
 			sharedText = "synthetic-shared-reason"

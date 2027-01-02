@@ -36,6 +36,7 @@ import (
 const (
 	markerName             = ".gm-ledger-synthetic"
 	hostedMarkerName       = ".gm-ledger-hosted"
+	hostedTranscribeEnv    = "LEDGER_HOSTED_TRANSCRIBE"
 	workerTokenFileEnv     = "LEDGER_WORKER_TOKEN_FILE"
 	maxWorkerTokenFileSize = 1 << 10
 	heartbeatPeriod        = time.Second
@@ -96,16 +97,123 @@ type castMember struct {
 	DiscordID *string `json:"discordId"`
 }
 
+type workerFolderSpec struct {
+	label    string
+	folderID string
+}
+
 type worker struct {
 	base     string
 	token    string
 	env      string
 	label    string
 	folderID string
+	folders  []workerFolderSpec
 	rootPath string
 	root     *os.Root
 	client   *http.Client
 	logger   *log.Logger
+}
+
+func (w *worker) knownFolders() []workerFolderSpec {
+	if len(w.folders) > 0 {
+		return w.folders
+	}
+	if w.label == "" {
+		return nil
+	}
+	folderID := w.folderID
+	if folderID == "" && w.env != "" {
+		folderID = digest(w.env + "\n" + w.label)
+	}
+	return []workerFolderSpec{{label: w.label, folderID: folderID}}
+}
+
+func (w *worker) folderForID(folderID string) (workerFolderSpec, bool) {
+	if folderID == "" {
+		return workerFolderSpec{}, false
+	}
+	for _, folder := range w.knownFolders() {
+		if folder.folderID != folderID || !validLabel(folder.label) {
+			continue
+		}
+		if w.env != "" && folder.folderID != digest(w.env+"\n"+folder.label) {
+			continue
+		}
+		return folder, true
+	}
+	return workerFolderSpec{}, false
+}
+
+func (w *worker) folderForLabel(label string) (workerFolderSpec, bool) {
+	for _, folder := range w.knownFolders() {
+		if folder.label != label || !validLabel(folder.label) {
+			continue
+		}
+		if w.env != "" && folder.folderID != digest(w.env+"\n"+folder.label) {
+			continue
+		}
+		return folder, true
+	}
+	return workerFolderSpec{}, false
+}
+
+func (w *worker) claimedFolder(folderID, label string) (workerFolderSpec, bool) {
+	if folderID != "" {
+		folder, ok := w.folderForID(folderID)
+		if !ok || (label != "" && folder.label != label) {
+			return workerFolderSpec{}, false
+		}
+		return folder, true
+	}
+	// Legacy single-folder workers omit folder IDs. Multi-folder workers must
+	// always be routed by the server-supplied exact folder ID.
+	if len(w.folders) > 0 {
+		return workerFolderSpec{}, false
+	}
+	folder, ok := w.folderForLabel(w.label)
+	if !ok || (label != "" && folder.label != label) {
+		return workerFolderSpec{}, false
+	}
+	return folder, true
+}
+
+func workerFolderLabels(primary, rawExtra string) ([]string, error) {
+	if !validLabel(primary) {
+		return nil, fail("config", "LEDGER_FOLDER_LABEL must be a single safe path component")
+	}
+	labels := []string{primary}
+	if rawExtra == "" {
+		return labels, nil
+	}
+	trimmed := strings.TrimSpace(rawExtra)
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, fail("config", "LEDGER_FOLDER_LABELS must be a JSON array of safe path components")
+	}
+	var extra []string
+	if err := json.Unmarshal([]byte(rawExtra), &extra); err != nil || extra == nil {
+		return nil, fail("config", "LEDGER_FOLDER_LABELS must be a JSON array of safe path components")
+	}
+	seen := map[string]bool{primary: true}
+	for _, label := range extra {
+		if !validLabel(label) || seen[label] {
+			return nil, fail("config", "LEDGER_FOLDER_LABELS must be a JSON array of unique safe path components")
+		}
+		seen[label] = true
+		labels = append(labels, label)
+	}
+	return labels, nil
+}
+
+func buildWorkerFolders(environment string, labels []string, root *os.Root) ([]workerFolderSpec, error) {
+	specs := make([]workerFolderSpec, 0, len(labels))
+	for _, label := range labels {
+		if err := validateFolder(root, label); err != nil {
+			return nil, err
+		}
+		specs = append(specs, workerFolderSpec{label: label, folderID: digest(environment + "\n" + label)})
+	}
+	return specs, nil
 }
 
 type fatalError struct {
@@ -356,10 +464,14 @@ func rosterConsistent(cast []castMember) bool {
 }
 
 func (w *worker) inspect(cast []castMember) (*inspectionResultInput, error) {
-	if err := validateFolder(w.root, w.label); err != nil {
+	return w.inspectFolder(w.label, cast)
+}
+
+func (w *worker) inspectFolder(label string, cast []castMember) (*inspectionResultInput, error) {
+	if err := validateFolder(w.root, label); err != nil {
 		return nil, err
 	}
-	folderRel := path.Join("source", w.label)
+	folderRel := path.Join("source", label)
 	glossary, err := presentRegular(w.root, path.Join(folderRel, "Glossary.md"))
 	if err != nil {
 		return nil, err
@@ -470,18 +582,21 @@ func (w *worker) doOnceWithHeaders(ctx context.Context, method, requestPath stri
 }
 
 func (w *worker) heartbeat(ctx context.Context) error {
-	payload, err := json.Marshal(workerHeartbeat{FolderID: w.folderID, Label: w.label})
-	if err != nil {
-		return err
+	var firstErr error
+	for _, folder := range w.knownFolders() {
+		payload, err := json.Marshal(workerHeartbeat{FolderID: folder.folderID, Label: folder.label})
+		if err != nil {
+			return err
+		}
+		status, _, err := w.do(ctx, http.MethodPost, "/api/worker/v1/heartbeat", payload)
+		if err == nil && status != http.StatusNoContent {
+			err = fmt.Errorf("heartbeat status %d", status)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	status, _, err := w.do(ctx, http.MethodPost, "/api/worker/v1/heartbeat", payload)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusNoContent {
-		return fmt.Errorf("heartbeat status %d", status)
-	}
-	return nil
+	return firstErr
 }
 
 func (w *worker) claim(ctx context.Context) (*workerJob, error) {
@@ -522,7 +637,8 @@ func (w *worker) processJob(ctx context.Context, job *workerJob) {
 		w.logger.Printf("job rejected: invalid input")
 		return
 	}
-	if input.FolderID != w.folderID {
+	folder, ok := w.folderForID(input.FolderID)
+	if !ok {
 		w.logger.Printf("job rejected: folder mismatch")
 		return
 	}
@@ -547,7 +663,7 @@ func (w *worker) processJob(ctx context.Context, job *workerJob) {
 		return
 	}
 
-	result, err := w.inspect(input.Cast)
+	result, err := w.inspectFolder(folder.label, input.Cast)
 	if err != nil {
 		w.logger.Printf("inspection rejected: unsafe or unavailable source")
 		return
@@ -628,8 +744,9 @@ func runSynthetic(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !validLabel(label) {
-		return fail("config", "LEDGER_FOLDER_LABEL must be a single safe path component")
+	labels, err := workerFolderLabels(label, os.Getenv("LEDGER_FOLDER_LABELS"))
+	if err != nil {
+		return err
 	}
 	origin, err := requireEnv("LEDGER_ORIGIN")
 	if err != nil {
@@ -654,7 +771,8 @@ func runSynthetic(ctx context.Context) error {
 		return fail("config", "cannot open sandbox root")
 	}
 	defer func() { _ = root.Close() }()
-	if err := validateFolder(root, label); err != nil {
+	folders, err := buildWorkerFolders(environment, labels, root)
+	if err != nil {
 		return err
 	}
 
@@ -686,8 +804,9 @@ func runSynthetic(ctx context.Context) error {
 		base:     origin,
 		token:    token,
 		env:      environment,
-		label:    label,
-		folderID: digest(environment + "\n" + label),
+		label:    folders[0].label,
+		folderID: folders[0].folderID,
+		folders:  folders,
 		rootPath: rootPath,
 		root:     root,
 		client:   client,
@@ -944,9 +1063,36 @@ func newHostedWorkerClient(target string) (*http.Client, func()) {
 	return client, transport.CloseIdleConnections
 }
 
+func runHostedTranscribe(ctx context.Context, args []string) error {
+	if os.Getenv(hostedTranscribeEnv) != "1" {
+		return fail("config", hostedTranscribeEnv+" must be 1 for hosted transcribe")
+	}
+	if err := rejectHostedSyntheticEnv(); err != nil {
+		return err
+	}
+	environment := os.Getenv("LEDGER_ENV")
+	if !hostedEnvironmentPattern.MatchString(environment) {
+		return fail("config", "LEDGER_ENV must be hosted-<lowercase>")
+	}
+	rootPath := os.Getenv("LEDGER_SANDBOX")
+	if _, err := validateHostedRoot(rootPath, environment); err != nil {
+		return err
+	}
+	return runTranscribe(ctx, args)
+}
+
 func runHosted(ctx context.Context, args ...string) error {
 	if len(args) > 0 {
-		return fail("config", "hosted worker supports no subcommands")
+		if args[0] != "transcribe" || len(args) < 2 {
+			return fail("config", "hosted worker supports only transcribe subcommand")
+		}
+		if os.Getenv(hostedTranscribeEnv) != "1" {
+			return fail("config", hostedTranscribeEnv+" must be 1 for hosted transcribe")
+		}
+		return runHostedTranscribe(ctx, args[1:])
+	}
+	if os.Getenv(hostedTranscribeEnv) != "" {
+		return fail("config", hostedTranscribeEnv+" is not supported with LEDGER_RUNTIME=hosted daemon")
 	}
 	managedEditorial, err := hostedManagedOptIn()
 	if err != nil {
@@ -970,8 +1116,9 @@ func runHosted(ctx context.Context, args ...string) error {
 	if err != nil {
 		return err
 	}
-	if !validLabel(label) {
-		return fail("config", "LEDGER_FOLDER_LABEL must be a single safe path component")
+	labels, err := workerFolderLabels(label, os.Getenv("LEDGER_FOLDER_LABELS"))
+	if err != nil {
+		return err
 	}
 	origin, err := requireEnv("LEDGER_ORIGIN")
 	if err != nil {
@@ -997,7 +1144,8 @@ func runHosted(ctx context.Context, args ...string) error {
 		return fail("config", "cannot open sandbox root")
 	}
 	defer func() { _ = root.Close() }()
-	if err := validateFolder(root, label); err != nil {
+	folders, err := buildWorkerFolders(environment, labels, root)
+	if err != nil {
 		return err
 	}
 
@@ -1007,8 +1155,9 @@ func runHosted(ctx context.Context, args ...string) error {
 		base:     origin,
 		token:    token,
 		env:      environment,
-		label:    label,
-		folderID: digest(environment + "\n" + label),
+		label:    folders[0].label,
+		folderID: folders[0].folderID,
+		folders:  folders,
 		rootPath: rootPath,
 		root:     root,
 		client:   client,
@@ -1025,11 +1174,17 @@ func main() {
 	args := os.Args[1:]
 	var err error
 	if os.Getenv("LEDGER_RUNTIME") == "hosted" && len(args) > 0 {
-		err = fail("config", "hosted worker supports no subcommands")
+		if args[0] == "transcribe" && len(args) >= 2 {
+			err = runHosted(ctx, args...)
+		} else {
+			err = fail("config", "hosted worker supports only transcribe subcommand")
+		}
 	} else {
 		switch {
 		case len(args) == 0:
 			err = run(ctx)
+		case len(args) >= 2 && args[0] == "transcribe":
+			err = runTranscribe(ctx, args[1:])
 		case len(args) == 2 && args[0] == "editorial":
 			err = runEditorial(ctx, args[1])
 		case len(args) == 2 && args[0] == "release-preview":
@@ -1041,7 +1196,7 @@ func main() {
 			}
 			err = runReleaseApply(args[1], args[2], edition)
 		default:
-			fmt.Fprintln(os.Stderr, "worker: usage: worker [editorial <absolute-manifest.json>] [release-preview <absolute-manifest.json>] [release-apply <absolute-manifest.json> <preview-hash> [edition]]")
+			fmt.Fprintln(os.Stderr, "worker: usage: worker [transcribe --campaign <label> --input <audio.zip> --output <new-dir> --guild <id> --channel <id> --recording <id> --digest <sha256> --start <RFC3339>] [editorial <absolute-manifest.json>] [release-preview <absolute-manifest.json>] [release-apply <absolute-manifest.json> <preview-hash> [edition]]")
 			os.Exit(2)
 		}
 	}

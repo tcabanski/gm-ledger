@@ -31,6 +31,7 @@ type App struct {
 	Store                    *Store
 	Origin, Provider         string
 	WorkerFolderID           string
+	WorkerFolderIDs          []string
 	Assets                   fs.FS
 	DiscordOAuth             *DiscordOAuthConfig
 	DiscordPublicKey         string
@@ -40,6 +41,7 @@ type App struct {
 	EditorialModel           bool
 	ModelEditorial           bool
 	ManagedEditorial         bool
+	HostedPublish            *HostedPublishConfig
 	editorialRelay           *editorialRelay
 	editorialModelViewRelay  *editorialModelViewRelay
 	editorialEditRelay       *editorialEditRelay
@@ -56,6 +58,14 @@ func (a *App) Handler() (http.Handler, error) {
 	}
 	if a.ManagedEditorial && !a.editorialModelMode() {
 		return nil, errors.New("ledger: managed editorial requires model editorial")
+	}
+	if a.HostedPublish != nil {
+		if !a.ManagedEditorial {
+			return nil, errors.New("ledger: hosted publish requires managed editorial")
+		}
+		if err := a.HostedPublish.Validate(); err != nil {
+			return nil, err
+		}
 	}
 	if a.Assets == nil {
 		return nil, errors.New("ledger: web assets are required")
@@ -92,8 +102,10 @@ func (a *App) Handler() (http.Handler, error) {
 			return nil, errors.New("ledger: Origin and Provider must differ")
 		}
 	}
-	if a.WorkerFolderID != "" && !ValidDigest(a.WorkerFolderID) {
-		return nil, errors.New("ledger: worker folder ID must be 64 lowercase hex")
+	for _, folderID := range append([]string{a.WorkerFolderID}, a.WorkerFolderIDs...) {
+		if folderID != "" && !ValidDigest(folderID) {
+			return nil, errors.New("ledger: worker folder ID must be 64 lowercase hex")
+		}
 	}
 	if !hosted && a.DiscordPublicKey != "" {
 		if _, err := parseDiscordPublicKey(a.DiscordPublicKey); err != nil {
@@ -124,9 +136,17 @@ func (a *App) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /api/roles/act-as", app.listActAs)
 	mux.HandleFunc("POST /api/roles/act-as", app.actAs)
 	mux.HandleFunc("POST /api/roles/stop", app.stopActing)
-	mux.HandleFunc("GET /api/campaigns", app.listCampaigns)
+	legacyNotFound := func(w http.ResponseWriter, _ *http.Request) {
+		fail(w, http.StatusNotFound, "not_found")
+	}
+	if hosted {
+		mux.HandleFunc("GET /api/campaigns", legacyNotFound)
+		mux.HandleFunc("GET /api/campaigns/{id}", legacyNotFound)
+	} else {
+		mux.HandleFunc("GET /api/campaigns", app.listCampaigns)
+		mux.HandleFunc("GET /api/campaigns/{id}", app.getCampaign)
+	}
 	mux.HandleFunc("POST /api/campaigns", app.createCampaign)
-	mux.HandleFunc("GET /api/campaigns/{id}", app.getCampaign)
 	mux.HandleFunc("PUT /api/campaigns/{id}", app.updateCampaign)
 	app.mountScheduleCampaigns(mux)
 	app.mountScheduleSettings(mux)
@@ -138,6 +158,7 @@ func (a *App) Handler() (http.Handler, error) {
 	app.mountScheduleNotifySend(mux)
 	app.mountScheduleKeys(mux)
 	app.mountScheduleLegacy(mux)
+	app.mountHostedPublish(mux)
 	if app.Editorial || app.editorialModelMode() {
 		app.editorialRelay = newEditorialRelay()
 		app.mountEditorialQueue(mux)
@@ -158,8 +179,10 @@ func (a *App) Handler() (http.Handler, error) {
 	if !hosted && app.DiscordPublicKey != "" {
 		mux.HandleFunc("POST /api/discord/interactions", app.discordInteraction)
 	}
-	mux.HandleFunc("GET /api/campaigns/{id}/inspection", app.getInspection)
-	mux.HandleFunc("POST /api/campaigns/{id}/inspection", app.enqueueInspection)
+	if !hosted {
+		mux.HandleFunc("GET /api/campaigns/{id}/inspection", app.getInspection)
+		mux.HandleFunc("POST /api/campaigns/{id}/inspection", app.enqueueInspection)
+	}
 	mux.HandleFunc("GET /api/folders", app.listFolders)
 	mux.HandleFunc("POST /api/worker/v1/heartbeat", app.heartbeat)
 	mux.HandleFunc("POST /api/worker/v1/claim", app.claim)
